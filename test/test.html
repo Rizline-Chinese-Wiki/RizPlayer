@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>RizPlayer Export Test</title>
+<link rel="stylesheet" href="../resources/css/style.css">
+<style>body{background:#222;color:#fff;font-family:sans-serif;padding:20px}</style>
+</head>
+<body>
+<script>window.showSaveFilePicker = undefined; window.__exportLogs = []; ['log','warn','error'].forEach(k=>{const o=console[k].bind(console);console[k]=(...a)=>{window.__exportLogs.push(k+': '+a.map(x=>{try{return typeof x==='object'?JSON.stringify(x):String(x)}catch(e){return String(x)}}).join(' '));o(...a)}}); window.addEventListener('error', e=>window.__exportLogs.push('error: '+e.message)); window.addEventListener('unhandledrejection', e=>window.__exportLogs.push('unhandled: '+(e.reason&&e.reason.message||e.reason)));
+(() => { const m = location.search.match(/range=(\d+)/); if (!m) return; const range = parseInt(m[1]);
+  setInterval(() => { const c = document.querySelector('.rizplayer-container'); const p = c && c.rizPlayerInstance;
+    if (p && p.exporter) { p.exporter.startTime = 0; p.exporter.endTime = range;
+      const cb = document.querySelector('.rizplayer-export-full');
+      if (cb && cb.checked) cb.click(); } }, 300); })();</script>
+<h3>RizPlayer 导出复现页</h3>
+<div id="rizplayer-test" class="rizplayer-container" data-song="LAIGN" data-chart-name="" data-audio-name="" data-chart="../resources/test/LAIGN_IN.json" data-audio="../resources/test/LAIGN.mp3?v=trimmed3" data-diffs='["IN"]' data-speed="10" data-scale="1" data-ratio="9:16" data-assets="../resources">
+<table class="rizplayer-table"><tbody>
+<tr><td class="rizplayer-diff-bar" colspan="2" style="background-color: #FE8661;">IN</td></tr>
+<tr style="height:300px">
+<td width="15%" class="rizplayer-ratio-cell" style="text-align:center; background-color:#ABCDEF; cursor:pointer;"><div class="rizplayer-ratio-div" data-ratio="9:16" style="height:100%;">9:16</div></td>
+<td class="rizplayer-stage-cell" style="height:100%; position:relative">
+<div class="rizplayer-stage">
+<div class="rizplayer-overlay">
+<button class="rizplayer-play-btn"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>
+<div class="rizplayer-loading" style="display:none"><div class="rizplayer-spinner"></div><span>加载中...</span></div>
+</div>
+<canvas class="rizplayer-canvas"></canvas>
+<div class="rizplayer-buffering" style="display:none"><div class="rizplayer-spinner"></div></div>
+</div>
+</td></tr>
+</tbody></table>
+<div class="rizplayer-controls-wrapper">
+<div class="rizplayer-progress"><input type="range" class="rizplayer-progress-slider" min="0" max="100" value="0" step="0.1"></div>
+<div class="rizplayer-controls">
+<div class="rizplayer-ctrl-left">
+<button class="rizplayer-btn rizplayer-pause-btn" title="播放/暂停"><svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg><svg class="icon-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>
+<button class="rizplayer-btn rizplayer-restart-btn" title="重新开始"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/></svg></button>
+<span class="rizplayer-time">0:00 / 0:00</span>
+</div>
+<div class="rizplayer-ctrl-right">
+<div class="rizplayer-mixer-group">
+<button class="rizplayer-btn rizplayer-mixer-btn" title="混音器"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg></button>
+<div class="rizplayer-mixer-panel">
+<div class="rizplayer-mixer-row"><span>音量</span><input type="range" class="rizplayer-master-vol" min="0" max="100" step="1" value="100"><span class="rizplayer-mixer-val">100</span></div>
+<div class="rizplayer-mixer-row"><span>打击音</span><input type="range" class="rizplayer-hit-vol" min="0" max="100" step="5" value="50"><span class="rizplayer-mixer-val">50</span></div>
+</div>
+</div>
+<div class="rizplayer-drawer-group">
+<button class="rizplayer-btn rizplayer-drawer-btn" title="设置"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg></button>
+<div class="rizplayer-drawer-panel">
+<div class="rizplayer-mixer-row"><span>流速</span><input type="range" class="rizplayer-speed-slider" min="1" max="20" step="0.5" value="10"><span class="rizplayer-mixer-val">10</span></div>
+<div class="rizplayer-mixer-row"><span>倍速</span><input type="range" class="rizplayer-rate-slider" min="0.25" max="2" step="0.25" value="1"><span class="rizplayer-mixer-val">1</span></div>
+</div>
+</div>
+<button class="rizplayer-btn rizplayer-fullscreen-btn" title="全屏"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg></button>
+<button class="rizplayer-btn rizplayer-lock-btn" title="锁定屏幕"><svg class="icon-unlocked" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h1.9c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z"/></svg><svg class="icon-locked" viewBox="0 0 24 24" fill="currentColor"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg></button>
+<button class="rizplayer-btn rizplayer-export-btn" title="导出视频"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="8" fill="#ff4444"/><circle cx="12" cy="12" r="4" fill="#fff"/></svg></button>
+</div>
+</div>
+</div>
+</div>
+<script src="../resources/js/sfx.js"></script>
+<script src="../resources/js/player.js"></script>
+<script src="../resources/js/exporter.js?v=perf2"></script>
+</body>
+</html>

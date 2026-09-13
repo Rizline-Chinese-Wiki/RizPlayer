@@ -1,0 +1,47 @@
+{
+	"name": "RizPlayer",
+	"version": "2.0.2",
+	"author": ["RizWiki Team"],
+	"url": "https://rizwiki.cn",
+	"descriptionmsg": "rizplayer-desc",
+	"license-name": "MIT",
+	"type": "parserhook",
+	"requires": {
+		"MediaWiki": ">= 1.39.0"
+	},
+	"MessagesDirs": {
+		"RizPlayer": ["i18n"]
+	},
+	"AutoloadNamespaces": {
+		"MediaWiki\\Extension\\RizPlayer\\": "src/"
+	},
+	"HookHandlers": {
+		"main": {
+			"class": "MediaWiki\\Extension\\RizPlayer\\Hooks"
+		}
+	},
+	"Hooks": {
+		"ParserFirstCallInit": "main"
+	},
+	"ResourceModules": {
+		"ext.rizplayer.core": {
+		"scripts": [
+			"resources/js/sfx.js",
+			"resources/js/player.js",
+			"resources/js/exporter.js"
+		],
+			"styles": [
+				"resources/css/style.css"
+			],
+			"dependencies": [
+				"mediawiki.api"
+			],
+			"targets": ["desktop", "mobile"]
+		}
+	},
+	"ResourceFileModulePaths": {
+		"localBasePath": "",
+		"remoteExtPath": "RizPlayer"
+	},
+	"manifest_version": 2
+}

@@ -1,0 +1,1133 @@
+/* Font Face */
+@font-face {
+	font-family: "rizline";
+	src: url("../fonts/rizline.ttf") format("truetype");
+	font-display: swap;
+}
+
+/* ==================== Container ==================== */
+.rizplayer-container {
+	position: relative;
+	max-width: 800px;
+	margin: 2em auto;
+	border-radius: 12px;
+	overflow: hidden;
+	font-family: "rizline", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	background: #0a0a0a;
+	user-select: none;
+	-webkit-user-select: none;
+	box-shadow: 0 8px 25px rgba(0, 0, 0, 0.15);
+	border: 1px solid rgba(0, 0, 0, 0.05);
+}
+
+/* ==================== Table Layout ==================== */
+.rizplayer-table {
+	width: 100%;
+	border-collapse: collapse;
+	border-spacing: 0;
+	border: none;
+}
+
+.rizplayer-table td {
+	border: none;
+	padding: 0;
+	vertical-align: middle;
+}
+
+/* Difficulty bar */
+td.rizplayer-diff-bar {
+	text-align: center;
+	font-weight: 700;
+	font-size: 1.1em;
+	color: #fff;
+	padding: 12px 15px;
+	cursor: pointer;
+	text-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+	transition: background-color 0.3s ease;
+	user-select: none;
+}
+
+.rizplayer-diff-bar:hover {
+	filter: brightness(1.1);
+}
+
+/* Ratio cell */
+.rizplayer-ratio-cell {
+	width: 15%;
+	background: #ABCDEF;
+	vertical-align: middle;
+	text-align: center;
+}
+
+.rizplayer-ratio-div {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	height: 100%;
+	font-weight: 700;
+	color: #333;
+	cursor: pointer;
+	transition: background-color 0.3s ease;
+	user-select: none;
+}
+
+.rizplayer-ratio-div:hover {
+	background-color: #9ac2e2 !important;
+}
+
+/* Stage cell */
+.rizplayer-stage-cell {
+	background: #000;
+	vertical-align: middle;
+	height: 100%;
+	position: relative;
+}
+
+/* Locked state */
+.rizplayer-container.locked .rizplayer-controls-wrapper {
+	opacity: 0 !important;
+	pointer-events: none !important;
+}
+
+.rizplayer-container.locked .rizplayer-canvas {
+	cursor: default;
+}
+
+/* Floating unlock button */
+.rizplayer-unlock-btn {
+	position: absolute;
+	bottom: 20px;
+	right: 20px;
+	z-index: 100;
+	width: 44px;
+	height: 44px;
+	background: rgba(255, 255, 255, 0.08);
+	border: 1px solid rgba(255, 255, 255, 0.12);
+	border-radius: 12px;
+	cursor: pointer;
+	display: none;
+	align-items: center;
+	justify-content: center;
+	color: rgba(255, 255, 255, 0.7);
+	transition: all 0.2s ease;
+	backdrop-filter: blur(12px);
+	-webkit-backdrop-filter: blur(12px);
+}
+
+.rizplayer-unlock-btn:hover {
+	background: rgba(255, 255, 255, 0.14);
+	color: #fff;
+}
+
+.rizplayer-unlock-btn svg {
+	width: 20px;
+	height: 20px;
+}
+
+.rizplayer-container.locked .rizplayer-unlock-btn {
+	display: flex;
+}
+
+/* Lock indicator */
+.rizplayer-lock-indicator {
+	position: absolute;
+	top: 50%;
+	left: 50%;
+	transform: translate(-50%, -50%);
+	background: rgba(0, 0, 0, 0.65);
+	backdrop-filter: blur(16px);
+	-webkit-backdrop-filter: blur(16px);
+	padding: 10px 18px;
+	border-radius: 10px;
+	color: rgba(255, 255, 255, 0.9);
+	font-size: 0.85em;
+	opacity: 0;
+	pointer-events: none;
+	transition: opacity 0.3s ease;
+	z-index: 100;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.rizplayer-lock-indicator.show {
+	opacity: 1;
+}
+
+.rizplayer-lock-indicator svg {
+	width: 18px;
+	height: 18px;
+}
+
+/* ==================== Stage ==================== */
+.rizplayer-stage {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: #000;
+	height: 300px;
+	overflow: hidden;
+	line-height: 0;
+}
+
+.rizplayer-canvas {
+	display: block;
+	height: 100%;
+	width: auto;
+	aspect-ratio: 9/16;
+	object-fit: contain;
+	background: #000;
+	cursor: pointer;
+}
+
+.rizplayer-canvas[data-ratio="3:4"] {
+	aspect-ratio: 3/4;
+}
+
+.rizplayer-canvas[data-ratio="9:16"] {
+	aspect-ratio: 9/16;
+}
+
+.rizplayer-canvas[data-ratio="pc"] {
+	aspect-ratio: 16/9;
+	width: 100%;
+	height: auto;
+	max-height: none;
+}
+
+/* ==================== Overlay ==================== */
+.rizplayer-overlay {
+	position: absolute;
+	inset: 0;
+	background: rgba(0, 0, 0, 0.45);
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	z-index: 15;
+	transition: opacity 0.3s ease;
+}
+
+.rizplayer-overlay.hidden {
+	opacity: 0;
+	pointer-events: none;
+}
+
+/* Play button */
+.rizplayer-play-btn {
+	width: 64px;
+	height: 64px;
+	background: rgba(255, 255, 255, 0.1);
+	backdrop-filter: blur(20px);
+	-webkit-backdrop-filter: blur(20px);
+	border: 1px solid rgba(255, 255, 255, 0.15);
+	border-radius: 50%;
+	cursor: pointer;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	transition: all 0.2s ease;
+}
+
+.rizplayer-play-btn:hover {
+	background: rgba(255, 255, 255, 0.18);
+	transform: scale(1.05);
+}
+
+.rizplayer-play-btn svg {
+	width: 28px;
+	height: 28px;
+	color: #fff;
+	margin-left: 3px;
+}
+
+/* Loading indicator */
+.rizplayer-loading {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 12px;
+	color: rgba(255, 255, 255, 0.8);
+	font-size: 0.85em;
+}
+
+.rizplayer-spinner {
+	width: 36px;
+	height: 36px;
+	border: 3px solid rgba(255, 255, 255, 0.15);
+	border-top-color: #fff;
+	border-radius: 50%;
+	animation: rizplayer-spin 0.8s linear infinite;
+}
+
+@keyframes rizplayer-spin {
+	to { transform: rotate(360deg); }
+}
+
+/* Buffering indicator */
+.rizplayer-buffering {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	z-index: 12;
+	background: rgba(0, 0, 0, 0.25);
+	pointer-events: none;
+}
+
+/* ==================== Controls Wrapper ==================== */
+.rizplayer-controls-wrapper {
+	position: absolute;
+	bottom: 0;
+	left: 15%;
+	right: 0;
+	z-index: 20;
+	background: linear-gradient(0deg, rgba(0, 0, 0, 0.7) 0%, transparent 100%);
+	padding-top: 40px;
+	opacity: 0;
+	pointer-events: none;
+	transition: opacity 0.3s ease;
+}
+
+/* Show controls when chart is loaded (playing or paused) */
+.rizplayer-container.playing .rizplayer-controls-wrapper,
+.rizplayer-container.paused .rizplayer-controls-wrapper {
+	opacity: 1;
+	pointer-events: auto;
+}
+
+/* Auto-hide when actively playing */
+.rizplayer-container.playing:not(.paused) .rizplayer-controls-wrapper {
+	opacity: 0;
+	pointer-events: none;
+}
+
+.rizplayer-container.playing:not(.paused).show-controls .rizplayer-controls-wrapper {
+	opacity: 1;
+	pointer-events: auto;
+}
+
+@media (hover: hover) {
+	.rizplayer-controls-wrapper:hover {
+		opacity: 1;
+		pointer-events: auto;
+	}
+}
+
+/* Progress bar */
+.rizplayer-progress {
+	padding: 0 14px;
+	margin-bottom: 4px;
+}
+
+.rizplayer-progress-slider {
+	width: 100%;
+	height: 3px;
+	-webkit-appearance: none;
+	appearance: none;
+	background: rgba(255, 255, 255, 0.15);
+	border-radius: 2px;
+	cursor: pointer;
+	transition: height 0.15s ease;
+}
+
+.rizplayer-progress-slider:hover {
+	height: 5px;
+}
+
+.rizplayer-progress-slider::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	width: 12px;
+	height: 12px;
+	background: #fff;
+	border-radius: 50%;
+	cursor: pointer;
+	transition: transform 0.15s ease;
+}
+
+.rizplayer-progress-slider:hover::-webkit-slider-thumb {
+	transform: scale(1.2);
+}
+
+.rizplayer-progress-slider::-moz-range-thumb {
+	width: 12px;
+	height: 12px;
+	background: #fff;
+	border-radius: 50%;
+	border: none;
+	cursor: pointer;
+}
+
+/* Controls toolbar */
+.rizplayer-controls {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	padding: 6px 10px 10px;
+}
+
+.rizplayer-ctrl-left,
+.rizplayer-ctrl-right {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+}
+
+/* Control buttons */
+.rizplayer-btn {
+	width: 36px;
+	height: 36px;
+	background: transparent;
+	border: none;
+	border-radius: 8px;
+	cursor: pointer;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: rgba(255, 255, 255, 0.7);
+	transition: all 0.15s ease;
+}
+
+.rizplayer-btn:hover {
+	background: rgba(255, 255, 255, 0.1);
+	color: #fff;
+}
+
+.rizplayer-btn svg {
+	width: 20px;
+	height: 20px;
+}
+
+/* Pause button icon states */
+.rizplayer-pause-btn .icon-play {
+	display: none;
+}
+
+.rizplayer-pause-btn.paused .icon-pause {
+	display: none;
+}
+
+.rizplayer-pause-btn.paused .icon-play {
+	display: block;
+}
+
+/* Time display */
+.rizplayer-time {
+	color: rgba(255, 255, 255, 0.55);
+	font-size: 0.72em;
+	margin-left: 6px;
+	font-variant-numeric: tabular-nums;
+}
+
+/* ==================== Mixer Panel ==================== */
+.rizplayer-mixer-group {
+	position: relative;
+}
+
+.rizplayer-mixer-panel {
+	position: absolute;
+	bottom: 100%;
+	right: 0;
+	background: rgba(20, 20, 20, 0.92);
+	backdrop-filter: blur(16px);
+	-webkit-backdrop-filter: blur(16px);
+	border: 1px solid rgba(255, 255, 255, 0.08);
+	border-radius: 10px;
+	padding: 12px 14px;
+	margin-bottom: 8px;
+	opacity: 0;
+	visibility: hidden;
+	transition: all 0.2s ease;
+	min-width: 200px;
+}
+
+.rizplayer-mixer-group.open .rizplayer-mixer-panel {
+	opacity: 1;
+	visibility: visible;
+}
+
+.rizplayer-mixer-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-bottom: 8px;
+}
+
+.rizplayer-mixer-row:last-child {
+	margin-bottom: 0;
+}
+
+.rizplayer-mixer-row > span:first-child {
+	font-size: 0.72em;
+	color: rgba(255, 255, 255, 0.5);
+	min-width: 38px;
+	text-align: right;
+}
+
+.rizplayer-mixer-row input[type="range"] {
+	flex: 1;
+	height: 3px;
+	-webkit-appearance: none;
+	appearance: none;
+	background: rgba(255, 255, 255, 0.15);
+	border-radius: 2px;
+	cursor: pointer;
+}
+
+.rizplayer-mixer-row input[type="range"]::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	width: 12px;
+	height: 12px;
+	background: #fff;
+	border-radius: 50%;
+	cursor: pointer;
+}
+
+.rizplayer-mixer-row input[type="range"]::-moz-range-thumb {
+	width: 12px;
+	height: 12px;
+	background: #fff;
+	border-radius: 50%;
+	border: none;
+	cursor: pointer;
+}
+
+.rizplayer-mixer-val {
+	font-size: 0.68em;
+	color: rgba(255, 255, 255, 0.7);
+	min-width: 24px;
+	text-align: center;
+}
+
+/* ==================== Settings Drawer ==================== */
+.rizplayer-drawer-group {
+	position: relative;
+}
+
+.rizplayer-drawer-panel {
+	position: absolute;
+	bottom: 100%;
+	right: 0;
+	background: rgba(20, 20, 20, 0.92);
+	backdrop-filter: blur(16px);
+	-webkit-backdrop-filter: blur(16px);
+	border: 1px solid rgba(255, 255, 255, 0.08);
+	border-radius: 10px;
+	padding: 12px 14px;
+	margin-bottom: 8px;
+	opacity: 0;
+	visibility: hidden;
+	transition: all 0.2s ease;
+	min-width: 220px;
+}
+
+.rizplayer-drawer-group.open .rizplayer-drawer-panel {
+	opacity: 1;
+	visibility: visible;
+}
+
+/* Anomaly toggle button */
+.rizplayer-anomaly-btn {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	width: 100%;
+	padding: 6px 10px;
+	background: rgba(255, 255, 255, 0.08);
+	border: 1px solid rgba(255, 255, 255, 0.12);
+	border-radius: 6px;
+	color: rgba(255, 255, 255, 0.75);
+	font-size: 0.78em;
+	cursor: pointer;
+	transition: background 0.15s ease, color 0.15s ease;
+}
+
+.rizplayer-anomaly-btn:hover {
+	background: rgba(255, 255, 255, 0.15);
+	color: #fff;
+}
+
+.rizplayer-anomaly-btn svg {
+	width: 16px;
+	height: 16px;
+}
+
+.rizplayer-anomaly-btn.active {
+	background: rgba(183, 110, 255, 0.25);
+	border-color: #B76EFF;
+	color: #B76EFF;
+}
+
+.rizplayer-anomaly-btn.hidden {
+	display: none;
+}
+
+/* Export button */
+.rizplayer-export-btn {
+	color: rgba(255, 80, 80, 0.8);
+}
+
+.rizplayer-export-btn:hover {
+	background: rgba(255, 80, 80, 0.1);
+	color: #ff5050;
+}
+
+/* Lock button icon states */
+.rizplayer-lock-btn .icon-locked {
+	display: none;
+}
+
+.rizplayer-lock-btn.locked .icon-unlocked {
+	display: none;
+}
+
+.rizplayer-lock-btn.locked .icon-locked {
+	display: block;
+	color: rgba(255, 255, 255, 0.9);
+}
+
+/* ==================== Fullscreen Mode ==================== */
+.rizplayer-container:fullscreen,
+.rizplayer-container:-webkit-full-screen {
+	width: 100vw !important;
+	height: 100vh !important;
+	max-width: none;
+	border-radius: 0;
+	margin: 0;
+	background: #000;
+}
+
+.rizplayer-container:fullscreen .rizplayer-table,
+.rizplayer-container:-webkit-full-screen .rizplayer-table {
+	height: 100vh;
+}
+
+.rizplayer-container:fullscreen .rizplayer-diff-bar,
+.rizplayer-container:-webkit-full-screen .rizplayer-diff-bar,
+.rizplayer-container:fullscreen .rizplayer-ratio-cell,
+.rizplayer-container:-webkit-full-screen .rizplayer-ratio-cell {
+	display: none;
+}
+
+.rizplayer-container:fullscreen .rizplayer-stage-cell,
+.rizplayer-container:-webkit-full-screen .rizplayer-stage-cell {
+	height: 100vh;
+}
+
+.rizplayer-container:fullscreen .rizplayer-stage,
+.rizplayer-container:-webkit-full-screen .rizplayer-stage {
+	width: 100vw;
+	height: 100vh;
+	min-height: auto;
+}
+
+.rizplayer-container:fullscreen .rizplayer-canvas,
+.rizplayer-container:-webkit-full-screen .rizplayer-canvas {
+	max-height: 100vh;
+}
+
+.rizplayer-container:fullscreen .rizplayer-controls-wrapper,
+.rizplayer-container:-webkit-full-screen .rizplayer-controls-wrapper {
+	left: 0;
+}
+
+/* ==================== Mobile Responsive ==================== */
+@media (max-width: 600px) {
+	.rizplayer-container {
+		margin: 1em;
+		border-radius: 8px;
+	}
+
+	/* mobile: stack ratio cell above stage */
+	.rizplayer-table tr:last-child {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.rizplayer-ratio-cell {
+		width: 100% !important;
+		order: -1;
+		height: auto !important;
+		background-color: #e9eef2 !important;
+	}
+
+	.rizplayer-ratio-div {
+		padding: 10px;
+		height: auto !important;
+		font-size: 0.9em;
+	}
+
+	.rizplayer-stage-cell {
+		width: 100%;
+		height: auto !important;
+	}
+
+	.rizplayer-stage {
+		height: 300px;
+		max-height: 300px;
+		overflow: hidden;
+	}
+
+	.rizplayer-canvas {
+		height: 100%;
+		width: auto;
+		aspect-ratio: 9/16;
+	}
+
+	td.rizplayer-diff-bar {
+		font-size: 0.95em;
+		padding: 10px 12px;
+	}
+
+	.rizplayer-controls {
+		padding: 4px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+	}
+
+	.rizplayer-controls-wrapper {
+		left: 0;
+		padding-bottom: env(safe-area-inset-bottom, 0px);
+	}
+
+	.rizplayer-btn {
+		width: 32px;
+		height: 32px;
+	}
+
+	.rizplayer-btn svg {
+		width: 18px;
+		height: 18px;
+	}
+
+	.rizplayer-time {
+		font-size: 0.68em;
+	}
+
+	.rizplayer-play-btn {
+		width: 56px;
+		height: 56px;
+	}
+
+	.rizplayer-play-btn svg {
+		width: 24px;
+		height: 24px;
+	}
+
+	.rizplayer-mixer-panel,
+	.rizplayer-drawer-panel {
+		min-width: 170px;
+		padding: 10px 12px;
+	}
+
+	.rizplayer-mixer-row input[type="range"] {
+		width: 80px;
+	}
+
+	.rizplayer-lock-indicator {
+		padding: 8px 14px;
+		font-size: 0.78em;
+	}
+
+	.rizplayer-unlock-btn {
+		width: 40px;
+		height: 40px;
+		bottom: 15px;
+		right: 15px;
+		border-radius: 10px;
+	}
+
+	.rizplayer-unlock-btn svg {
+		width: 18px;
+		height: 18px;
+	}
+}
+
+/* Fullscreen on mobile */
+@media (max-width: 600px) {
+	.rizplayer-container:fullscreen,
+	.rizplayer-container:-webkit-full-screen {
+		display: block;
+		width: 100vw;
+		height: 100vh;
+		margin: 0;
+		border-radius: 0;
+		border: none;
+	}
+
+	.rizplayer-container:fullscreen .rizplayer-table,
+	.rizplayer-container:-webkit-full-screen .rizplayer-table {
+		display: block;
+		width: 100%;
+		height: 100%;
+	}
+
+	.rizplayer-container:fullscreen .rizplayer-table tbody,
+	.rizplayer-container:-webkit-full-screen .rizplayer-table tbody,
+	.rizplayer-container:fullscreen .rizplayer-table tr:last-child,
+	.rizplayer-container:-webkit-full-screen .rizplayer-table tr:last-child {
+		display: block;
+		width: 100%;
+		height: 100%;
+	}
+
+	.rizplayer-container:fullscreen .rizplayer-stage-cell,
+	.rizplayer-container:-webkit-full-screen .rizplayer-stage-cell {
+		display: block;
+		width: 100% !important;
+		height: 100% !important;
+	}
+
+	.rizplayer-container:fullscreen .rizplayer-stage,
+	.rizplayer-container:-webkit-full-screen .rizplayer-stage {
+		width: 100vw;
+		height: 100vh !important;
+		max-height: 100vh !important;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.rizplayer-container:fullscreen .rizplayer-canvas,
+	.rizplayer-container:-webkit-full-screen .rizplayer-canvas {
+		max-width: 100vw;
+		max-height: 100vh;
+		width: auto;
+		height: auto;
+	}
+}
+
+/* ==================== Export Dialog ==================== */
+.rizplayer-export-dialog {
+	position: fixed;
+	inset: 0;
+	background: rgba(0, 0, 0, 0.6);
+	backdrop-filter: blur(8px);
+	-webkit-backdrop-filter: blur(8px);
+	z-index: 10000;
+	display: none;
+	align-items: center;
+	justify-content: center;
+	padding: 20px;
+	box-sizing: border-box;
+	overflow-y: auto;
+}
+
+.rizplayer-export-dialog.visible {
+	display: flex;
+}
+
+.rizplayer-export-content {
+	background: #161616;
+	border: 1px solid rgba(255, 255, 255, 0.06);
+	border-radius: 16px;
+	width: 100%;
+	max-width: 420px;
+	color: #fff;
+	max-height: calc(100vh - 40px);
+	display: flex;
+	flex-direction: column;
+}
+
+.rizplayer-export-header {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	padding: 18px 22px;
+	border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+	flex-shrink: 0;
+}
+
+.rizplayer-export-header h3 {
+	margin: 0;
+	font-size: 1em;
+	font-weight: 600;
+}
+
+.rizplayer-export-close {
+	background: none;
+	border: none;
+	color: rgba(255, 255, 255, 0.4);
+	font-size: 22px;
+	cursor: pointer;
+	padding: 0;
+	line-height: 1;
+	transition: color 0.15s;
+}
+
+.rizplayer-export-close:hover {
+	color: #fff;
+}
+
+.rizplayer-export-body {
+	padding: 18px 22px;
+	overflow-y: auto;
+	flex: 1;
+	min-height: 0;
+}
+
+.rizplayer-export-section {
+	margin-bottom: 18px;
+}
+
+.rizplayer-export-section-title {
+	font-size: 0.7em;
+	color: rgba(255, 255, 255, 0.35);
+	text-transform: uppercase;
+	letter-spacing: 0.8px;
+	margin-bottom: 10px;
+	font-weight: 600;
+}
+
+.rizplayer-export-row {
+	display: flex;
+	align-items: center;
+	margin-bottom: 10px;
+	gap: 12px;
+}
+
+.rizplayer-export-row > label {
+	min-width: 70px;
+	font-size: 0.85em;
+	color: rgba(255, 255, 255, 0.5);
+}
+
+.rizplayer-export-row select,
+.rizplayer-export-row input[type="text"] {
+	flex: 1;
+	background: rgba(255, 255, 255, 0.05);
+	border: 1px solid rgba(255, 255, 255, 0.08);
+	border-radius: 8px;
+	padding: 8px 12px;
+	color: #fff;
+	font-size: 0.88em;
+	transition: border-color 0.15s;
+}
+
+.rizplayer-export-row select:focus,
+.rizplayer-export-row input[type="text"]:focus {
+	outline: none;
+	border-color: rgba(255, 255, 255, 0.2);
+}
+
+.rizplayer-export-field {
+	flex: 1;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.rizplayer-export-field label {
+	font-size: 0.72em;
+	color: rgba(255, 255, 255, 0.35);
+}
+
+.rizplayer-export-checkbox {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	cursor: pointer;
+	font-size: 0.88em;
+}
+
+.rizplayer-export-checkbox input {
+	accent-color: #eb6ea5;
+}
+
+/* Export mode buttons */
+.rizplayer-export-mode-btns {
+	display: flex;
+	gap: 4px;
+	flex: 1;
+}
+
+.rizplayer-mode-btn {
+	flex: 1;
+	padding: 8px 12px;
+	background: rgba(255, 255, 255, 0.05);
+	border: 1px solid rgba(255, 255, 255, 0.08);
+	border-radius: 8px;
+	color: rgba(255, 255, 255, 0.5);
+	font-size: 0.85em;
+	cursor: pointer;
+	transition: all 0.15s;
+}
+
+.rizplayer-mode-btn:hover {
+	background: rgba(255, 255, 255, 0.08);
+	color: rgba(255, 255, 255, 0.8);
+}
+
+.rizplayer-mode-btn.active {
+	background: rgba(255, 255, 255, 0.12);
+	border-color: rgba(255, 255, 255, 0.15);
+	color: #fff;
+	font-weight: 600;
+}
+
+.rizplayer-mode-btn[data-mode="extreme"].active {
+	background: rgba(255, 80, 80, 0.15);
+	border-color: rgba(255, 80, 80, 0.25);
+	color: #ff6b6b;
+}
+
+/* Export sliders */
+.rizplayer-export-speed-wrap,
+.rizplayer-export-sfx-wrap {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	background: rgba(255, 255, 255, 0.05);
+	border: 1px solid rgba(255, 255, 255, 0.08);
+	border-radius: 8px;
+	padding: 6px 12px;
+	flex: 1;
+}
+
+.rizplayer-export-speed,
+.rizplayer-export-sfx {
+	flex: 1;
+	height: 3px;
+	-webkit-appearance: none;
+	appearance: none;
+	background: rgba(255, 255, 255, 0.12);
+	border-radius: 2px;
+	cursor: pointer;
+}
+
+.rizplayer-export-speed::-webkit-slider-thumb,
+.rizplayer-export-sfx::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	width: 12px;
+	height: 12px;
+	background: #fff;
+	border-radius: 50%;
+	cursor: pointer;
+}
+
+.rizplayer-export-speed::-moz-range-thumb,
+.rizplayer-export-sfx::-moz-range-thumb {
+	width: 12px;
+	height: 12px;
+	background: #fff;
+	border-radius: 50%;
+	border: none;
+	cursor: pointer;
+}
+
+.rizplayer-export-speed-val,
+.rizplayer-export-sfx-val {
+	color: rgba(255, 255, 255, 0.8);
+	font-size: 0.85em;
+	font-weight: 600;
+	min-width: 28px;
+	text-align: center;
+}
+
+/* Time inputs */
+.rizplayer-time-inputs {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex: 1;
+}
+
+.rizplayer-time-inputs input {
+	width: 70px;
+	background: rgba(255, 255, 255, 0.05);
+	border: 1px solid rgba(255, 255, 255, 0.08);
+	border-radius: 8px;
+	padding: 6px 10px;
+	color: #fff;
+	font-size: 0.85em;
+	text-align: center;
+}
+
+.rizplayer-time-inputs span {
+	color: rgba(255, 255, 255, 0.25);
+}
+
+/* Export info badges */
+.rizplayer-export-info {
+	display: flex;
+	gap: 6px;
+	flex-wrap: wrap;
+	margin-bottom: 12px;
+}
+
+.rizplayer-export-info span {
+	background: rgba(255, 255, 255, 0.05);
+	padding: 4px 10px;
+	border-radius: 6px;
+	font-size: 0.78em;
+	color: rgba(255, 255, 255, 0.45);
+}
+
+/* Export progress */
+.rizplayer-export-progress {
+	margin-top: 12px;
+}
+
+.rizplayer-export-progress-bar {
+	height: 4px;
+	background: rgba(255, 255, 255, 0.06);
+	border-radius: 2px;
+	overflow: hidden;
+}
+
+.rizplayer-export-progress-fill {
+	height: 100%;
+	background: #fff;
+	width: 0%;
+	transition: width 0.3s ease;
+}
+
+.rizplayer-export-progress-text {
+	margin-top: 8px;
+	font-size: 0.78em;
+	color: rgba(255, 255, 255, 0.35);
+	text-align: center;
+}
+
+/* Export footer */
+.rizplayer-export-footer {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+	padding: 16px 22px;
+	border-top: 1px solid rgba(255, 255, 255, 0.06);
+	flex-shrink: 0;
+}
+
+.rizplayer-export-footer .rizplayer-btn {
+	width: auto;
+	height: auto;
+	padding: 10px 20px;
+	font-size: 0.88em;
+	background: rgba(255, 255, 255, 0.06);
+	border-radius: 8px;
+	color: rgba(255, 255, 255, 0.8);
+}
+
+.rizplayer-export-footer .rizplayer-btn:hover {
+	background: rgba(255, 255, 255, 0.1);
+	color: #fff;
+}
+
+.rizplayer-export-start {
+	background: rgba(255, 255, 255, 0.12) !important;
+	color: #fff !important;
+	font-weight: 600;
+}
+
+.rizplayer-export-start:hover {
+	background: rgba(255, 255, 255, 0.18) !important;
+}
+
+/* SFX row */
+.rizplayer-sfx-row {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+}
