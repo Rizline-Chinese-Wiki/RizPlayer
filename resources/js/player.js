@@ -3649,7 +3649,10 @@
 			if (typeof change !== 'function') return;
 			try {
 				// 保持在受信任的输入事件内发起请求；只按浏览器确认的元素更新状态。
-				const task = change.call(target);
+				// 触屏设备进入标准全屏时请求隐藏导航栏；退出和旧版接口维持原调用。
+				const task = !owner && change === this.container.requestFullscreen && this.isCoarseInputDevice()
+					? change.call(target, { navigationUI: 'hide' })
+					: change.call(target);
 				if (task?.then) task.then(() => this.syncOwnedFullscreen(), () => {});
 				else this.syncOwnedFullscreen();
 			} catch (_) {
