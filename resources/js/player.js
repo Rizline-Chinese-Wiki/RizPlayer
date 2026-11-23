@@ -982,6 +982,11 @@
 	// 播放器主体
 	// ============================================================
 
+	const FULLSCREEN_MODE_PREF = 'rizplayer-fullscreen-mode';
+	const FULLSCREEN_MODE_CHANGE = 'rizplayer:fullscreen-mode';
+	const FULLSCREEN_MODE_HISTORY = 'rizplayerWebFullscreen';
+	let fullscreenMode, webFullscreenPlayer = null, webFullscreenBackPending = false, webFullscreenSequence = 0;
+
 	class RizPlayer {
 		constructor(container) {
 			this.container = container;
@@ -1121,6 +1126,7 @@
 			this.bindSongProgress();
 			this.bindCustomRatioSetting();
 			this.bindPreviewFpsSetting();
+			this.bindFullscreenModeSetting();
 		}
 
 		bindEvents() {
@@ -1272,7 +1278,10 @@
 
 			// 浏览器可能在全屏舞台稳定前就发出 resize。
 			// 除视口和方向事件外，还监听舞台本身。
-			const fullscreenChanged = () => this.syncOwnedFullscreen();
+			const fullscreenChanged = () => {
+				if (this._webFullscreen && this.getNativeFullscreenOwner()) this.exitWebFullscreen();
+				this.syncOwnedFullscreen();
+			};
 			document.addEventListener('fullscreenchange', fullscreenChanged);
 			document.addEventListener('webkitfullscreenchange', fullscreenChanged);
 			const fullscreenViewportChanged = () => {
@@ -1283,7 +1292,7 @@
 			window.addEventListener('orientationchange', fullscreenViewportChanged);
 			window.visualViewport?.addEventListener('resize', fullscreenViewportChanged);
 			window.visualViewport?.addEventListener('scroll', () => {
-				if (this.isMobileFillFullscreen()) this.scheduleFullscreenLayout();
+				if (this._webFullscreen || this.isMobileFillFullscreen()) this.scheduleFullscreenLayout();
 			}, { passive: true });
 			window.screen?.orientation?.addEventListener?.('change', fullscreenViewportChanged);
 			window.matchMedia?.('(pointer: fine) and (hover: hover)')?.addEventListener?.('change', () => {
@@ -3592,9 +3601,163 @@
 			}
 		}
 
-		getFullscreenOwner() {
+		bindFullscreenModeSetting() {
+			const panel = this.container.querySelector('.rizplayer-drawer-panel');
+			if (!panel) return;
+			if (fullscreenMode == null) {
+				fullscreenMode = 'system';
+				try {
+					if (window.localStorage?.getItem(FULLSCREEN_MODE_PREF) === 'web') fullscreenMode = 'web';
+				} catch (_) {}
+			}
+			const row = document.createElement('label');
+			const name = document.createElement('span');
+			const select = document.createElement('select');
+			row.className = 'rizplayer-fullscreen-mode-setting';
+			name.textContent = '\u5168\u5c4f\u65b9\u5f0f';
+			for (const [value, label] of [
+				['system', '\u7cfb\u7edf\u5168\u5c4f\uff08\u9ed8\u8ba4\uff09'],
+				['web', '\u7f51\u9875\u5185\u5168\u5c4f']
+			]) {
+				const option = document.createElement('option');
+				option.value = value;
+				option.textContent = label;
+				select.appendChild(option);
+			}
+			select.value = fullscreenMode;
+			row.append(name, select);
+			panel.appendChild(row);
+			const updateVisibility = () => { row.hidden = !this.isCoarseInputDevice(); };
+			updateVisibility();
+			window.matchMedia?.('(pointer: coarse), (hover: none) and (any-pointer: coarse)')?.addEventListener?.('change', updateVisibility);
+			select.addEventListener('change', () => {
+				fullscreenMode = select.value === 'web' ? 'web' : 'system';
+				try { window.localStorage?.setItem(FULLSCREEN_MODE_PREF, fullscreenMode); } catch (_) {}
+				window.dispatchEvent(new Event(FULLSCREEN_MODE_CHANGE));
+			});
+			window.addEventListener(FULLSCREEN_MODE_CHANGE, () => { select.value = fullscreenMode; });
+			window.addEventListener('storage', (event) => {
+				if (event.key !== FULLSCREEN_MODE_PREF && event.key !== null) return;
+				fullscreenMode = event.newValue === 'web' ? 'web' : 'system';
+				select.value = fullscreenMode;
+			});
+		}
+
+		getNativeFullscreenOwner() {
 			return document.fullscreenElement || document.webkitFullscreenElement ||
 				document.webkitCurrentFullScreenElement || null;
+		}
+
+		getFullscreenOwner() {
+			return this.getNativeFullscreenOwner() || webFullscreenPlayer?.container || null;
+		}
+
+		enterWebFullscreen() {
+			if (webFullscreenPlayer || webFullscreenBackPending || this.getNativeFullscreenOwner() ||
+				!document.body || !this.container.parentNode || !this.isCoarseInputDevice()) return;
+			const container = this.container;
+			const rect = container.getBoundingClientRect(), css = window.getComputedStyle(container);
+			const slot = document.createElement('div');
+			slot.setAttribute('aria-hidden', 'true');
+			Object.assign(slot.style, {
+				boxSizing: 'border-box', width: rect.width + 'px', maxWidth: '100%',
+				height: rect.height + 'px', margin: css.margin, visibility: 'hidden', pointerEvents: 'none'
+			});
+			const session = {
+				slot, focus: document.activeElement, styles: new Map(),
+				inertSiblings: [], scrollX: window.scrollX, scrollY: window.scrollY, token: Date.now() + ':' + (++webFullscreenSequence)
+			};
+			// Remember the original location so fixed positioning cannot be trapped by Wiki ancestors.
+			container.before(slot);
+			document.body.appendChild(container);
+			for (const sibling of document.body.children) {
+				if (sibling === container || !('inert' in sibling) || sibling.inert) continue;
+				sibling.inert = true;
+				session.inertSiblings.push(sibling);
+			}
+			webFullscreenPlayer = this;
+			this._webFullscreen = session;
+			container.classList.add('rizplayer-web-fullscreen');
+			this.setSavedStyles(session.styles, document.documentElement, {
+				'overflow-x': 'hidden', 'overflow-y': 'hidden', 'overscroll-behavior': 'none'
+			});
+			this.sizeWebFullscreenHost();
+			try {
+				const state = window.history.state;
+				window.history.pushState({
+					...(state && typeof state === 'object' && !Array.isArray(state) ? state : {}),
+					[FULLSCREEN_MODE_HISTORY]: session.token
+				}, '');
+				session.hasHistory = true;
+			} catch (_) {}
+			session.pop = (event) => {
+				if (!session.hasHistory || event.state?.[FULLSCREEN_MODE_HISTORY] !== session.token)
+					this.exitWebFullscreen(false);
+			};
+			session.key = (event) => {
+				if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+				event.preventDefault();
+				this.exitWebFullscreen();
+			};
+			session.hide = () => this.exitWebFullscreen(false);
+			window.addEventListener('popstate', session.pop);
+			window.addEventListener('pagehide', session.hide);
+			document.addEventListener('keydown', session.key, true);
+			this.syncOwnedFullscreen();
+			this.showControls();
+			if (session.focus && container.contains(session.focus))
+				session.focus.focus?.({ preventScroll: true });
+		}
+
+		sizeWebFullscreenHost() {
+			const session = this._webFullscreen;
+			if (!session) return;
+			const view = window.visualViewport, focus = document.activeElement;
+			const editing = focus?.isContentEditable || focus?.tagName === 'TEXTAREA' ||
+				(focus?.tagName === 'INPUT' && !/^(button|checkbox|color|file|image|radio|range|reset|submit)$/i.test(focus.type)) ||
+				window.navigator?.virtualKeyboard?.boundingRect?.height > 0;
+			const { width, height, offsetLeft, offsetTop, scale } = view || {};
+			const trusted = !editing && [width, height, offsetLeft, offsetTop, scale].every(Number.isFinite) &&
+				Math.abs(scale - 1) <= .01 && width >= 160 && height >= 160 && offsetLeft >= -1 && offsetTop >= -1;
+			const rect = trusted ? { width, height, x: Math.max(0, offsetLeft), y: Math.max(0, offsetTop) }
+				: session.rect || { width: window.innerWidth, height: window.innerHeight, x: 0, y: 0 };
+			if (!(rect.width > 0 && rect.height > 0)) return;
+			session.rect = rect;
+			this.setSavedStyles(session.styles, this.container, {
+				width: rect.width + 'px', height: rect.height + 'px',
+				left: rect.x + 'px', top: rect.y + 'px', right: 'auto', bottom: 'auto'
+			});
+		}
+
+		exitWebFullscreen(useHistory = true) {
+			const session = this._webFullscreen;
+			if (!session) return;
+			const popOwnEntry = useHistory && session.hasHistory &&
+				window.history.state?.[FULLSCREEN_MODE_HISTORY] === session.token;
+			this._webFullscreen = null;
+			if (webFullscreenPlayer === this) webFullscreenPlayer = null;
+			window.removeEventListener('popstate', session.pop);
+			window.removeEventListener('pagehide', session.hide);
+			document.removeEventListener('keydown', session.key, true);
+			this.container.classList.remove('rizplayer-web-fullscreen');
+			for (const sibling of session.inertSiblings) sibling.inert = false;
+			this.restoreSavedStyles(session.styles);
+			if (session.slot.parentNode) session.slot.replaceWith(this.container);
+			else this.container.remove();
+			this.syncOwnedFullscreen();
+			if (session.focus?.isConnected) session.focus.focus?.({ preventScroll: true });
+			window.scrollTo(session.scrollX, session.scrollY);
+			if (popOwnEntry) {
+				const release = () => {
+					window.removeEventListener('popstate', release);
+					window.clearTimeout(watchdog);
+					webFullscreenBackPending = false;
+				};
+				webFullscreenBackPending = true;
+				const watchdog = window.setTimeout(release, 750);
+				window.addEventListener('popstate', release);
+				try { window.history.back(); } catch (_) { release(); }
+			}
 		}
 
 		isOwnedFullscreen() {
@@ -3641,7 +3804,15 @@
 		toggleFullscreen() {
 			const owner = this.getFullscreenOwner();
 			// 不接管别的播放器或页面元素的全屏。
+			if (this._webFullscreen) {
+				this.exitWebFullscreen();
+				return;
+			}
 			if (owner && owner !== this.container) return;
+			if (!owner && fullscreenMode === 'web' && this.isCoarseInputDevice()) {
+				this.enterWebFullscreen();
+				return;
+			}
 			const target = owner ? document : this.container;
 			const change = owner
 				? document.exitFullscreen || document.webkitExitFullscreen || document.webkitCancelFullScreen
@@ -4687,7 +4858,7 @@
 
 		sizeNativeFullscreenCanvas(pixelRatio, customAspect = 0) {
 			const host = this.getFullscreenContentBox(this.container);
-			const viewport = !customAspect && this.getMobileFillViewport(host);
+			const viewport = !this._webFullscreen && !customAspect && this.getMobileFillViewport(host);
 			this.positionMobileFillChrome(host, viewport);
 			const fill = viewport?.box || host;
 			if (!(fill.width > 0 && fill.height > 0)) return false;
@@ -4771,6 +4942,7 @@
 		}
 
 		updateCanvasForFullscreen(isFullscreen) {
+			if (isFullscreen && this._webFullscreen) this.sizeWebFullscreenHost();
 			if (this.exportMode) { this._exportPreviewLayoutDeferred = true; return; }
 			if (!isFullscreen) {
 				this.setRatio(this.ratio);
@@ -4784,7 +4956,9 @@
 			} else {
 				const [w, h] = this.pcMode ? [16, 9] : this.ratio.split(':').map(Number);
 				const aspect = w / h;
-				const height = Math.max(1, Math.min(window.innerHeight, window.innerWidth / aspect));
+				const viewport = this._webFullscreen ? this.getFullscreenContentBox(this.container) : null;
+				const height = Math.max(1, Math.min(viewport?.height ?? window.innerHeight,
+					(viewport?.width ?? window.innerWidth) / aspect));
 				this.resizePreview(height * aspect, height, pixelRatio);
 			}
 

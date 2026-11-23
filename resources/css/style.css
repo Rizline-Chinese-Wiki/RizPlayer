@@ -897,6 +897,87 @@ td.rizplayer-diff-bar {
 	}
 }
 
+/* In-page fullscreen is separate from the browser fullscreen selectors. */
+.rizplayer-container.rizplayer-web-fullscreen {
+	position: fixed;
+	inset: 0;
+	z-index: 2147483647;
+	display: block;
+	width: 100%;
+	height: 100%;
+	max-width: none;
+	max-height: none;
+	box-sizing: border-box;
+	border: 0;
+	border-radius: 0;
+	margin: 0;
+	padding: 0;
+	background: #000;
+	overflow: hidden;
+	overscroll-behavior: none;
+}
+
+.rizplayer-web-fullscreen .rizplayer-table,
+.rizplayer-web-fullscreen .rizplayer-table tbody,
+.rizplayer-web-fullscreen .rizplayer-table tr:last-child,
+.rizplayer-web-fullscreen .rizplayer-stage-cell {
+	display: block;
+	position: static !important;
+	width: 100% !important;
+	height: 100% !important;
+}
+
+.rizplayer-web-fullscreen .rizplayer-diff-bar,
+.rizplayer-web-fullscreen .rizplayer-ratio-cell {
+	display: none;
+}
+
+.rizplayer-web-fullscreen .rizplayer-stage {
+	width: 100%;
+	height: 100%;
+	max-height: none;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.rizplayer-web-fullscreen .rizplayer-canvas {
+	width: 100%;
+	height: 100%;
+	max-width: 100%;
+	max-height: 100%;
+	object-fit: contain;
+}
+
+.rizplayer-web-fullscreen > .rizplayer-controls-wrapper {
+	left: 0;
+	padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.rizplayer-fullscreen-mode-setting {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	min-height: 36px;
+}
+
+.rizplayer-fullscreen-mode-setting[hidden] {
+	display: none;
+}
+
+.rizplayer-fullscreen-mode-setting select {
+	min-width: 0;
+	max-width: 100%;
+	font: inherit;
+	color: inherit;
+	background: #262630;
+	color-scheme: dark;
+	border: 1px solid #777;
+	border-radius: 4px;
+	padding: 4px;
+}
+
 /* ==================== Export Dialog ==================== */
 .rizplayer-export-dialog {
 	position: fixed;
