@@ -34,8 +34,34 @@
 	};
 
 	const FIXED_EXPORT_RATIOS = new Set(['9:16', '3:4', 'pc']);
+	const EXPORT_FRAME_RATES = [30, 60, 90, 120, 144, 165, 240];
 	const MAX_CUSTOM_EXPORT_AXIS = 4096;
 	const MAX_CUSTOM_EXPORT_PIXELS = 3840 * 2160;
+	// 浏览器下载异步读取 OPFS 文件，立即删除会让下载失败。
+	const OPFS_DOWNLOAD_LEASE_MS = 30 * 60 * 1000;
+	const OPFS_DOWNLOAD_MARKER = '.download-lease';
+	const OPFS_DOWNLOAD_LEASE_NAME = /^rizplayer_export_[0-9a-f_-]{1,80}[.]mp4[.]download-lease$/i;
+
+	async function removeExportDownloadLease(root, fileName, markerName) {
+		try { await root.removeEntry(fileName); }
+		catch (error) { if (error.name !== 'NotFoundError') return; }
+		try { await root.removeEntry(markerName); } catch (_) {}
+	}
+
+	async function reapExportDownloadLeases(root) {
+		try {
+			const cutoff = Date.now() - OPFS_DOWNLOAD_LEASE_MS;
+			for await (const [name, handle] of root.entries()) {
+				if (!OPFS_DOWNLOAD_LEASE_NAME.test(name) || handle.kind !== 'file') continue;
+				try {
+					const marker = await handle.getFile();
+					if (marker.lastModified <= cutoff) {
+						await removeExportDownloadLease(root, name.slice(0, -OPFS_DOWNLOAD_MARKER.length), name);
+					}
+				} catch (_) {}
+			}
+		} catch (_) {}
+	}
 
 	// 基准码率：1080p / 60 fps 时为 12 Mbps。
 	const BASE_BITRATE = 12000000;
@@ -172,6 +198,94 @@
 		};
 	}
 
+	function videoFrameTimestamp(index, fps) {
+		return Math.round(index * 1000000 / fps);
+	}
+
+	function videoFrameTiming(index, fps) {
+		const timestamp = videoFrameTimestamp(index, fps);
+		return { timestamp, duration: videoFrameTimestamp(index + 1, fps) - timestamp };
+	}
+
+	function incompatibleCfr(message) {
+		return Object.assign(new Error('恒定帧率检查未通过：' + message), { cfrUnsafe: true });
+	}
+
+	function avcDecoderIdentity(config) {
+		const raw = config?.description;
+		if (!raw || !config.codec) return null;
+		const bytes = ArrayBuffer.isView(raw)
+			? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+			: new Uint8Array(raw);
+		if (!bytes.length) return null;
+		return config.codec + ':' + bytes.join(',');
+	}
+
+	function createCfrVerifier(fps, totalFrames) {
+		let index = 0, decoderIdentity = null;
+		return {
+			write(muxer, chunk, meta) {
+				const { timestamp, duration } = videoFrameTiming(index, fps);
+				if (index >= totalFrames || chunk.timestamp !== timestamp || chunk.byteLength === 0) {
+					throw incompatibleCfr('第 ' + (index + 1) + ' 帧丢失、重复或顺序异常。');
+				}
+				const identity = avcDecoderIdentity(meta?.decoderConfig);
+				if (identity && decoderIdentity && identity !== decoderIdentity) {
+					throw incompatibleCfr('编码器在视频中途切换了 H.264 参数。');
+				}
+				decoderIdentity ||= identity;
+				if (index === 0 && chunk.type !== 'key') throw incompatibleCfr('首帧不是关键帧。');
+				if (chunk.duration !== duration) {
+					// 驱动有时不给 duration；按相邻整数时间戳确定，而不累加舍入误差。
+					const data = new Uint8Array(chunk.byteLength);
+					chunk.copyTo(data);
+					chunk = new EncodedVideoChunk({ type: chunk.type, timestamp, duration, data });
+				}
+				muxer.addVideoChunk(chunk, meta);
+				index++;
+			},
+			finish() {
+				if (index !== totalFrames || !decoderIdentity) {
+					throw incompatibleCfr('期望 ' + totalFrames + ' 帧，收到 ' + index + ' 帧，或缺少 H.264 参数。');
+				}
+			}
+		};
+	}
+
+	function verifySegmentPacketOrder(lists, segLen, fps) {
+		let commonIdentity;
+		let firstVideoMeta;
+		for (let w = 0; w < lists.length; w++) {
+			const list = lists[w];
+			let identity = null, lastFrame = -1;
+			for (const packet of list) {
+				const frameNum = Math.round(packet.timestamp * fps / 1000000);
+				if (!Number.isSafeInteger(frameNum) || frameNum <= lastFrame ||
+					packet.timestamp !== videoFrameTimestamp(frameNum, fps) ||
+					Math.floor(frameNum / segLen) % lists.length !== w ||
+					(frameNum % segLen === 0 && packet.kind !== 'key')) {
+					throw incompatibleCfr('分段编码的帧序或关键帧不兼容。');
+				}
+				lastFrame = frameNum;
+				if (packet.meta) {
+					const next = avcDecoderIdentity(packet.meta);
+					if (!next || identity && next !== identity) {
+						throw incompatibleCfr('同一分段编码器的 H.264 参数不一致。');
+					}
+					identity = next;
+					if (frameNum === 0) firstVideoMeta = { decoderConfig: packet.meta };
+				}
+			}
+			if (!list.length) continue;
+			if (!identity || commonIdentity && identity !== commonIdentity) {
+				throw incompatibleCfr('不同分段编码器的 H.264 参数不一致。');
+			}
+			commonIdentity = identity;
+		}
+		if (!firstVideoMeta) throw incompatibleCfr('缺少首段 H.264 参数。');
+		return firstVideoMeta;
+	}
+
 	function closeEncoderQuietly(encoder) {
 		if (encoder && encoder.state !== 'closed') {
 			try { encoder.close(); } catch (_) {}
@@ -296,6 +410,12 @@
 		// 先将本站资源转成绝对 URL，再传入 Blob Worker。
 		const urlsJson = JSON.stringify(mp4MuxerUrls.map(url => new URL(url, document.baseURI).href));
 		const workerCode = `
+			${videoFrameTimestamp.toString()}
+			${videoFrameTiming.toString()}
+			${incompatibleCfr.toString()}
+			${avcDecoderIdentity.toString()}
+			${createCfrVerifier.toString()}
+			let cfr = null, videoFailure = null;
 			let muxer = null;
 			let encoder = null;
 			let audioEncoder = null;
@@ -347,6 +467,7 @@
 
 					const { width, height, bitrate, fps, isLargeExport, audio } = data;
 					totalFrames = data.totalFrames;
+					cfr = createCfrVerifier(fps, totalFrames);
 					reportEvery = data.reportEvery || 4;
 
 					// 小文件使用普通 MP4，大文件使用分片 MP4。
@@ -357,7 +478,8 @@
 						video: {
 							codec: 'avc',
 							width: width,
-							height: height
+							height: height,
+							frameRate: fps
 						},
 						fastStart: isLargeExport ? 'fragmented' : 'in-memory'
 					};
@@ -403,7 +525,12 @@
 					// 创建视频编码器。
 					encoder = new VideoEncoder({
 						output: (chunk, meta) => {
-							muxer.addVideoChunk(chunk, meta);
+							if (videoFailure) return;
+							try { cfr.write(muxer, chunk, meta); }
+							catch (error) {
+								videoFailure = error;
+								self.postMessage({ type: 'error', error: error.message });
+							}
 						},
 						error: (e) => {
 							self.postMessage({ type: 'error', error: e.message });
@@ -534,6 +661,8 @@
 				else if (type === 'finish') {
 					try {
 						await encoder.flush();
+						if (videoFailure) throw videoFailure;
+						cfr.finish();
 						encoder.close();
 						if (audioEncoder) {
 							try {
@@ -567,7 +696,6 @@
 		const workerCode = `
 			let encoder = null;
 			let firstEncoderError = null;
-			let firstMetaSent = false;
 			let submittedCount = 0;
 			let packetBatch = [], packetTransfers = [], packetTimer = null;
 			const flushPackets = () => {
@@ -600,7 +728,7 @@
 								}
 							};
 							const transfer = [bytes.buffer];
-							if (!firstMetaSent && meta && meta.decoderConfig) {
+							if (meta && meta.decoderConfig) {
 								const dc = meta.decoderConfig;
 								let desc = null;
 								if (dc.description) {
@@ -611,7 +739,6 @@
 									transfer.push(desc);
 								}
 								msg.data.meta = { codec: dc.codec, description: desc };
-								firstMetaSent = true;
 							}
 							packetBatch.push(msg.data);
 							for (const bytes of transfer) packetTransfers.push(bytes);
@@ -757,7 +884,8 @@
 	 * 不依赖 SharedArrayBuffer 或旧的 FFmpeg.wasm 合并流程。
 	 */
 	function audioEncoderSupported() {
-		return typeof AudioEncoder !== 'undefined';
+		return typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined' &&
+			typeof AudioBuffer !== 'undefined' && typeof (window.AudioContext || window.webkitAudioContext) === 'function';
 	}
 
 	/**
@@ -879,15 +1007,10 @@
 			this.abortController = null;
 			this.currentWorker = null; // 记录当前 Worker，方便清理。
 
-		// 导出设置。
+		// 导出设置独立于预览设置，打开时读取当前播放器状态作为默认值。
 		this.resolution = '1080p';
-		this.fps = 60;
-		this.includeAudio = audioEncoderSupported();
-		this.sfxVolume = 0.5;  // 打击音量（0–1）。
 		this.artistName = '';
-		this.exportRatio = FIXED_EXPORT_RATIOS.has(player.ratio) ? player.ratio : '9:16';
-		this.customExport = null;
-		this.noteSpeed = player.speed || 10;
+		this.applyPreviewDefaults();
 		this.encodePreference = 'speed'; // 速度档为 0.75 倍码率；画质档保留全码率。两档均不以 realtime 丢帧。
 		this.exportMethod = 'standard'; // standard 为标准导出，streaming 为流式导出。
 
@@ -899,20 +1022,50 @@
 			this.hitSoundEvents = [];
 		}
 
+		applyPreviewDefaults(options) {
+			const player = this.player;
+			const label = options?.customRatio;
+			const previewCustom = typeof label === 'string' && /^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(label)
+				? label.split(':') : null;
+			this.customExport = previewCustom || (player.ratio === '3:4' ? ['3', '4']
+				: player.ratio === 'pc' || (player.ratio === 'auto' && player.pcMode) ? ['16', '9'] : ['9', '16']);
+			this._legacyCustomExport = previewCustom && !this.supportsIndependentCustomRatio() &&
+				typeof options.getCustomFrame === 'function' ? options.getCustomFrame : null;
+			this.exportRatio = previewCustom && (this.supportsIndependentCustomRatio() || this._legacyCustomExport) ? 'custom'
+				: FIXED_EXPORT_RATIOS.has(player.ratio) ? player.ratio
+				: player.ratio === 'auto' && player.pcMode ? 'pc' : '9:16';
+			// 自动预览帧率是设备侧上限，不用它提高导出的编码负担。
+			this.fps = EXPORT_FRAME_RATES.includes(player.previewFpsCap) ? player.previewFpsCap : 60;
+			this.noteSpeed = Number.isFinite(player.speed) && player.speed >= 1 && player.speed <= 20 ? player.speed : 6.5;
+			this.sfxVolume = Number.isFinite(player.hitVolume)
+				? Math.round(Math.min(1, Math.max(0, player.hitVolume)) * 100) / 100 : 1;
+			this.includeAudio = audioEncoderSupported();
+			this.includeTopProgress = typeof player.createExportSongProgressPainter === 'function' &&
+				player._songProgressEnabled === true;
+		}
+
+		supportsIndependentCustomRatio() {
+			return typeof this.player.getCustomExportFrame === 'function' &&
+				this.player.getCustomExportFrame.length >= 2;
+		}
+
 		/**
 		 * 按导出比例和画质预设计算尺寸。
 		 */
 		getExportDimensions() {
 			if (this.exportRatio === 'custom') {
-				if (!this.customExport) throw new Error('请先在播放器设置中选择自定义比例。');
-				const { width, height } = this.customExport.getCustomFrame(this.resolution) || {};
+				const frame = this.supportsIndependentCustomRatio()
+					? this.player.getCustomExportFrame(this.resolution, this.customExport[0], this.customExport[1])
+					: this._legacyCustomExport?.(this.resolution);
+				if (frame?.error) throw new Error(frame.error);
+				const { width, height, exactAspect } = frame || {};
 				if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 2 ||
 					height < 2 || width % 2 || height % 2 || width > MAX_CUSTOM_EXPORT_AXIS ||
 					height > MAX_CUSTOM_EXPORT_AXIS || width * height > MAX_CUSTOM_EXPORT_PIXELS ||
 					width / height < .249 || width / height > 4.001) {
 					throw new Error('自定义导出尺寸超出支持范围，请降低分辨率或更换比例。');
 				}
-				return { width, height };
+				return { width, height, exactAspect };
 			}
 			const preset = QUALITY_PRESETS[this.resolution];
 			let width, height;
@@ -952,78 +1105,225 @@
 				return;
 			}
 
-			const label = options?.customRatio;
-			this.customExport = typeof label === 'string' && /^[0-9.]+:[0-9.]+$/.test(label) &&
-				typeof options.getCustomFrame === 'function'
-				? { label, getCustomFrame: options.getCustomFrame }
-				: null;
-			if (this.customExport) this.exportRatio = 'custom';
-			else if (!FIXED_EXPORT_RATIOS.has(this.exportRatio)) this.exportRatio = '9:16';
-			try {
-				this.getExportDimensions();
-			} catch (error) {
-				alert(error.message);
-				return;
-			}
-
-			let dialog = this.player.container.querySelector('.rizplayer-export-dialog');
-			if (!dialog) {
-				dialog = this.createExportDialog();
-				this.player.container.appendChild(dialog);
-			}
-
-			// 是否录入顶部进度条是本次导出独立选项，每次打开重新选择。
-			const progressOption = dialog.querySelector('.rizplayer-export-top-progress');
-			if (progressOption) progressOption.checked = false;
-			this.syncExportRatioOptions(dialog);
+			if (this._exportDialog?.classList.contains('visible')) return;
+			this.applyPreviewDefaults(options);
+			const dialog = this._exportDialog ?? (this._exportDialog = this.createExportDialog());
+			if (!dialog.isConnected) this.player.container.appendChild(dialog);
+			this.resetExportDialog();
+			this.syncExportSettings(dialog);
 			this.updateExportInfo(dialog);
+			this.syncExportVisualOptions(dialog);
+
+			this._exportDialogOpener = document.activeElement;
+			dialog.querySelector('.rizplayer-export-body').scrollTop = 0;
+			if (typeof dialog.showModal === 'function') {
+				// 由顶层对话框盖住 Wiki 的固定导航，不受播放器祖先裁切。
+				dialog.showModal();
+			} else {
+				this.placeLegacyExportDialog(dialog);
+			}
 			dialog.classList.add('visible');
+			this.prefillExportArtist(dialog);
+			this.bindExportDialogViewport(dialog);
+			dialog.querySelector('.rizplayer-export-close').focus({ preventScroll: true });
 		}
 
-		syncExportRatioOptions(dialog) {
-			const select = dialog.querySelector('.rizplayer-export-ratio');
-			let option = select.querySelector('option[value="custom"]');
-			if (this.customExport) {
-				if (!option) {
-					option = document.createElement('option');
-					option.value = 'custom';
-					select.appendChild(option);
+		prefillExportArtist(dialog) {
+			const input = dialog.querySelector('.rizplayer-export-artist');
+			const ticket = this._exportArtistPrefill = {};
+			input.value = this.artistName = '';
+			const apply = value => {
+				if (this._exportArtistPrefill !== ticket || this.isExporting || this._pickingExportFile ||
+					this._exportCompletion || input.value || typeof value !== 'string') return;
+				input.value = this.artistName = value.trim();
+			};
+			const value = this.player.getExportSongArtist?.() ?? this.player.getWatchMetadata?.()?.artist;
+			if (typeof value?.then === 'function') value.then(apply, () => {});
+			else apply(value);
+		}
+
+		placeLegacyExportDialog(dialog) {
+			const fullscreen = document.fullscreenElement || document.webkitFullscreenElement;
+			const parent = fullscreen?.contains(this.player.container) ? fullscreen : document.body;
+			if (dialog.parentElement !== parent) parent.appendChild(dialog);
+		}
+
+		bindExportDialogViewport(dialog) {
+			this._unbindExportDialogViewport?.();
+			const viewport = window.visualViewport;
+			const body = dialog.querySelector('.rizplayer-export-body');
+			let frame = null;
+			let lastHeight = 0;
+			const update = () => {
+				frame = null;
+				if (!dialog.isConnected) {
+					this._unbindExportDialogViewport?.();
+					return;
 				}
-				option.textContent = '自定义 (' + this.customExport.label + ')';
-			} else {
-				option?.remove();
-			}
-			select.value = this.exportRatio;
+				if (typeof dialog.showModal !== 'function') this.placeLegacyExportDialog(dialog);
+				if (!viewport || !(viewport.width > 0 && viewport.height > 0)) return;
+				dialog.style.setProperty('--riz-export-viewport-top', viewport.offsetTop + 'px');
+				dialog.style.setProperty('--riz-export-viewport-left', viewport.offsetLeft + 'px');
+				dialog.style.setProperty('--riz-export-viewport-width', viewport.width + 'px');
+				dialog.style.setProperty('--riz-export-viewport-height', viewport.height + 'px');
+				const focused = document.activeElement;
+				if (lastHeight && lastHeight > viewport.height && body.contains(focused) && focused.matches('input[type="text"]')) {
+					const inputBox = focused.getBoundingClientRect();
+					const bodyBox = body.getBoundingClientRect();
+					if (inputBox.bottom > bodyBox.bottom - 8) body.scrollTop += inputBox.bottom - bodyBox.bottom + 8;
+					else if (inputBox.top < bodyBox.top + 8) body.scrollTop += inputBox.top - bodyBox.top - 8;
+				}
+				lastHeight = viewport.height;
+			};
+			const queue = () => {
+				if (frame === null) frame = requestAnimationFrame(update);
+			};
+			const onKeyDown = event => {
+				if (event.key !== 'Escape' || event.isComposing || !dialog.contains(event.target)) return;
+				// 先关导出窗口，不把 Esc 交给网页全屏的捕获快捷键。
+				event.preventDefault();
+				event.stopPropagation();
+				if (this.isExporting) this.abortExport();
+				else this.hideExportDialog();
+			};
+			window.addEventListener('resize', queue);
+			window.addEventListener('keydown', onKeyDown, true);
+			viewport?.addEventListener('resize', queue);
+			viewport?.addEventListener('scroll', queue);
+			document.addEventListener('fullscreenchange', queue);
+			document.addEventListener('webkitfullscreenchange', queue);
+			this._unbindExportDialogViewport = () => {
+				if (frame !== null) cancelAnimationFrame(frame);
+				window.removeEventListener('resize', queue);
+				window.removeEventListener('keydown', onKeyDown, true);
+				viewport?.removeEventListener('resize', queue);
+				viewport?.removeEventListener('scroll', queue);
+				document.removeEventListener('fullscreenchange', queue);
+				document.removeEventListener('webkitfullscreenchange', queue);
+				this._unbindExportDialogViewport = null;
+			};
+			update();
+		}
+
+		getPreviewVisualOptions() {
+			return {
+				mirror: this.player.watchOption?.('mirror') === true,
+				songInfo: typeof this.player.watchOption !== 'function' || this.player.watchOption('hud'),
+				brightness: this.normalizeExportBrightness(100 * (this.player._gestureBrightness ?? 1))
+			};
+		}
+
+		normalizeExportBrightness(value) {
+			const percent = Number(value);
+			return Number.isFinite(percent) ? Math.round(Math.max(30, Math.min(100, percent))) : 100;
+		}
+
+		syncExportVisualOptions(dialog) {
+			dialog.querySelector('.rizplayer-export-visual').hidden = typeof this.player.renderExportChart !== 'function';
+			const initial = this.getPreviewVisualOptions();
+			dialog.querySelector('.rizplayer-export-mirror').checked = initial.mirror;
+			dialog.querySelector('.rizplayer-export-song-info').checked = initial.songInfo;
+			dialog.querySelector('.rizplayer-export-brightness').value = initial.brightness;
+			this.updateExportBrightnessText(dialog);
+		}
+
+		updateExportBrightnessText(dialog) {
+			const input = dialog.querySelector('.rizplayer-export-brightness');
+			const value = input.value + '%';
+			input.setAttribute('aria-valuetext', value);
+			dialog.querySelector('.rizplayer-export-brightness-val').textContent = value;
+		}
+
+		getExportVisualOptions(dialog) {
+			const initial = this.getPreviewVisualOptions();
+			return {
+				mirror: dialog?.querySelector('.rizplayer-export-mirror')?.checked ?? initial.mirror,
+				songInfo: dialog?.querySelector('.rizplayer-export-song-info')?.checked ?? initial.songInfo,
+				brightness: this.normalizeExportBrightness(
+					dialog?.querySelector('.rizplayer-export-brightness')?.value ?? initial.brightness
+				)
+			};
+		}
+
+		syncExportSettings(dialog) {
+			const lookup = selector => dialog.querySelector(selector);
+			const ratioSelect = lookup('.rizplayer-export-ratio');
+			const customOption = ratioSelect.querySelector('option[value="custom"]');
+			const independent = this.supportsIndependentCustomRatio();
+			customOption.disabled = !independent && !this._legacyCustomExport;
+			customOption.textContent = this._legacyCustomExport
+				? '自定义 (' + this.customExport.join(':') + ')' : '自定义';
+			ratioSelect.value = this.exportRatio;
+			lookup('.rizplayer-export-custom-width').value = this.customExport[0];
+			lookup('.rizplayer-export-custom-height').value = this.customExport[1];
+			this.syncExportCustomVisibility(dialog);
+
+			lookup('.rizplayer-export-fps').value = String(this.fps);
+			const speed = lookup('.rizplayer-export-speed');
+			// 模板给出的流速也可以是小数，不提前舍入到滑块的 .5 步长。
+			speed.step = this.noteSpeed * 2 % 1 === 0 ? '0.5' : 'any';
+			speed.value = String(this.noteSpeed);
+			lookup('.rizplayer-export-speed-val').textContent = this.noteSpeed;
+			const volume = String(Math.round(this.sfxVolume * 100));
+			lookup('.rizplayer-export-sfx').value = volume;
+			lookup('.rizplayer-export-sfx-val').textContent = volume + '%';
+			const audio = lookup('.rizplayer-export-audio');
+			audio.disabled = !this.includeAudio;
+			audio.checked = this.includeAudio;
+			lookup('.rizplayer-export-audio-label').textContent = this.includeAudio ? '包含音频' : '音频不可用';
+			lookup('.rizplayer-sfx-row').style.display = this.includeAudio ? 'flex' : 'none';
+			lookup('.rizplayer-export-top-progress').checked = this.includeTopProgress;
+		}
+
+		syncExportCustomVisibility(dialog) {
+			dialog.querySelector('.rizplayer-export-custom').style.display =
+				this.exportRatio === 'custom' && this.supportsIndependentCustomRatio() ? 'flex' : 'none';
 		}
 
 		/**
 		 * 隐藏导出对话框。
 		 */
 		hideExportDialog() {
-			const dialog = this.player.container.querySelector('.rizplayer-export-dialog');
-			if (dialog) {
-				dialog.classList.remove('visible');
-			}
+			const dialog = this._exportDialog;
+			if (!dialog?.classList.contains('visible')) return;
+			this._unbindExportDialogViewport?.();
+			this._exportArtistPrefill = null;
+			this.clearExportCompletion(dialog);
+			dialog.classList.remove('visible');
+			if (dialog.open) dialog.close();
+			if (typeof dialog.showModal !== 'function') this.player.container.appendChild(dialog);
+			const opener = this._exportDialogOpener;
+			this._exportDialogOpener = null;
+			if (opener?.isConnected) opener.focus({ preventScroll: true });
 		}
 
 		/**
 		 * 创建导出对话框。
 		 */
 		createExportDialog() {
-			const dialog = document.createElement('div');
+			const native = document.createElement('dialog');
+			const dialog = typeof native.showModal === 'function' ? native : document.createElement('div');
 			dialog.className = 'rizplayer-export-dialog';
+			dialog.setAttribute('role', 'dialog');
+			dialog.setAttribute('aria-modal', 'true');
+			dialog.setAttribute('aria-label', '导出视频');
 
-			const { width, height } = this.getExportDimensions();
-			const bitrate = calculateBitrate(width, height, this.fps);
 			const duration = this.player.audioDuration || 180;
 
 			dialog.innerHTML = `
 				<div class="rizplayer-export-content">
 					<div class="rizplayer-export-header">
 						<span>导出视频</span>
-						<button class="rizplayer-export-close">&times;</button>
+						<button class="rizplayer-export-close" aria-label="关闭导出窗口" autofocus>&times;</button>
 					</div>
 					<div class="rizplayer-export-body">
+						<section class="rizplayer-export-completion" hidden>
+							<h3 class="rizplayer-export-completion-title" tabindex="-1">导出完成</h3>
+							<p class="rizplayer-export-completion-name"></p>
+							<p class="rizplayer-export-completion-tip" role="status"></p>
+							<video class="rizplayer-export-completion-video" aria-label="导出视频预览" controls playsinline preload="metadata" hidden></video>
+						</section>
+						<div class="rizplayer-export-settings">
 						<div class="rizplayer-export-section">
 							<div class="rizplayer-export-section-title">视频设置</div>
 							<div class="rizplayer-export-grid">
@@ -1039,7 +1339,8 @@
 									<label>帧率</label>
 									<select class="rizplayer-export-fps">
 										<option value="30">30 FPS</option>
-										<option value="60" selected>60 FPS</option>
+										<option value="60">60 FPS</option>
+										<option value="90">90 FPS</option>
 										<option value="120">120 FPS</option>
 										<option value="144">144 FPS</option>
 										<option value="165">165 FPS</option>
@@ -1052,16 +1353,26 @@
 										<option value="9:16" ${this.exportRatio === '9:16' ? 'selected' : ''}>9:16</option>
 										<option value="3:4" ${this.exportRatio === '3:4' ? 'selected' : ''}>3:4</option>
 										<option value="pc" ${this.exportRatio === 'pc' ? 'selected' : ''}>PC (16:9)</option>
+										<option value="custom">自定义</option>
 									</select>
 								</div>
 								<div class="rizplayer-export-field">
 									<label>流速</label>
 									<div class="rizplayer-export-speed-wrap">
-										<input type="range" class="rizplayer-export-speed" min="1" max="20" step="0.5" value="${this.noteSpeed}">
-										<span class="rizplayer-export-speed-val">${this.noteSpeed}</span>
+										<input type="range" class="rizplayer-export-speed" min="1" max="20" step="0.5">
+										<span class="rizplayer-export-speed-val"></span>
 									</div>
 								</div>
 							</div>
+							<div class="rizplayer-export-row rizplayer-export-custom" style="display:none">
+								<label>自定义宽高比</label>
+								<div style="display:flex;align-items:center;gap:.35em">
+									<input type="text" class="rizplayer-export-custom-width" aria-label="比例宽度" inputmode="decimal" maxlength="8" size="4" style="width:4.5em;min-width:0">
+									<span aria-hidden="true">:</span>
+									<input type="text" class="rizplayer-export-custom-height" aria-label="比例高度" inputmode="decimal" maxlength="8" size="4" style="width:4.5em;min-width:0">
+								</div>
+							</div>
+							<div class="rizplayer-export-ratio-status" role="status" style="display:none"></div>
 						</div>
 						<div class="rizplayer-export-section">
 							<div class="rizplayer-export-section-title">导出选项</div>
@@ -1083,6 +1394,9 @@
 								<label>艺术家</label>
 								<input type="text" class="rizplayer-export-artist" placeholder="可选">
 							</div>
+						</div>
+						<div class="rizplayer-export-section">
+							<div class="rizplayer-export-section-title">时段与音频</div>
 							<div class="rizplayer-export-row">
 								<label class="rizplayer-export-checkbox">
 									<input type="checkbox" class="rizplayer-export-full" checked>
@@ -1098,48 +1412,83 @@
 							</div>
 							<div class="rizplayer-export-row">
 								<label class="rizplayer-export-checkbox">
-									<input type="checkbox" class="rizplayer-export-audio" ${audioEncoderSupported() ? 'checked' : 'disabled'}>
-									<span>${audioEncoderSupported() ? '包含音频' : '音频不可用'}</span>
+									<input type="checkbox" class="rizplayer-export-audio">
+									<span class="rizplayer-export-audio-label"></span>
 								</label>
 							</div>
+							<div class="rizplayer-export-row rizplayer-sfx-row">
+								<label>音效音量</label>
+								<div class="rizplayer-export-sfx-wrap">
+									<input type="range" class="rizplayer-export-sfx" min="0" max="100" step="1">
+									<span class="rizplayer-export-sfx-val"></span>
+								</div>
+							</div>
+						</div>
+						<div class="rizplayer-export-section">
+							<div class="rizplayer-export-section-title">画面效果</div>
 							<div class="rizplayer-export-row">
 								<label class="rizplayer-export-checkbox">
 									<input type="checkbox" class="rizplayer-export-top-progress" ${typeof this.player.createExportSongProgressPainter === 'function' ? '' : 'disabled'}>
 									<span>录入顶部进度条</span>
 								</label>
 							</div>
-							<div class="rizplayer-export-row rizplayer-sfx-row" ${audioEncoderSupported() ? '' : 'style="display:none"'}>
-								<label>音效音量</label>
-								<div class="rizplayer-export-sfx-wrap">
-									<input type="range" class="rizplayer-export-sfx" min="0" max="100" step="5" value="50">
-									<span class="rizplayer-export-sfx-val">50%</span>
+							<div class="rizplayer-export-visual">
+								<div class="rizplayer-export-row">
+									<label class="rizplayer-export-checkbox">
+										<input type="checkbox" class="rizplayer-export-mirror">
+										<span>水平翻转谱面</span>
+									</label>
+								</div>
+								<div class="rizplayer-export-row">
+									<label class="rizplayer-export-checkbox">
+										<input type="checkbox" class="rizplayer-export-song-info">
+										<span>底部曲目信息</span>
+									</label>
+								</div>
+								<div class="rizplayer-export-row">
+									<label>谱面亮度</label>
+									<div class="rizplayer-export-speed-wrap">
+										<input type="range" class="rizplayer-export-brightness" aria-label="导出谱面亮度" min="30" max="100" step="1" value="100">
+										<span class="rizplayer-export-brightness-val" style="min-width:3.1em;text-align:right">100%</span>
+									</div>
 								</div>
 							</div>
 						</div>
 						<div class="rizplayer-export-info">
-							<span class="export-size">${width}×${height}</span>
-							<span class="export-bitrate">${(bitrate / 1000000).toFixed(1)}Mbps</span>
+							<span class="export-size"></span>
+							<span class="export-bitrate"></span>
 							<span class="export-duration">${this.formatTime(duration)}</span>
 						</div>
-						<div class="rizplayer-export-progress" style="display: none;">
-							<div class="rizplayer-export-progress-bar">
-								<div class="rizplayer-export-progress-fill"></div>
-							</div>
-							<div class="rizplayer-export-progress-text">准备中...</div>
 						</div>
+					</div>
+					<div class="rizplayer-export-progress" style="display: none;">
+						<div class="rizplayer-export-progress-bar">
+							<div class="rizplayer-export-progress-fill"></div>
+						</div>
+						<div class="rizplayer-export-progress-text">准备中...</div>
 					</div>
 					<div class="rizplayer-export-footer">
 						<button class="rizplayer-btn rizplayer-export-cancel">取消</button>
-						<button class="rizplayer-btn rizplayer-export-start">开始导出</button>
+						<button type="button" class="rizplayer-btn rizplayer-export-start">开始导出</button>
+						<button type="button" class="rizplayer-btn rizplayer-export-open" hidden>打开视频</button>
 					</div>
 				</div>
 			`;
 
 			// 绑定事件。
-			dialog.querySelector('.rizplayer-export-close').addEventListener('click', () => {
+			const dismiss = () => {
 				if (this.isExporting) this.abortExport();
 				else this.hideExportDialog();
+			};
+			dialog.addEventListener('cancel', event => {
+				event.preventDefault();
+				dismiss();
 			});
+			dialog.addEventListener('keydown', event => {
+				// 在导出表单中输入、滚动时不要触发播放器快捷键。
+				event.stopPropagation();
+			});
+			dialog.querySelector('.rizplayer-export-close').addEventListener('click', dismiss);
 			dialog.querySelector('.rizplayer-export-cancel').addEventListener('click', () => {
 				if (this.isExporting) {
 					this.abortExport();
@@ -1148,6 +1497,15 @@
 				}
 			});
 			dialog.querySelector('.rizplayer-export-start').addEventListener('click', () => this.startExport());
+			dialog.querySelector('.rizplayer-export-open').addEventListener('click', () => this.openExportedVideo());
+			const preview = dialog.querySelector('.rizplayer-export-completion-video');
+			preview.addEventListener('error', () => {
+				if (!this._exportCompletion || !this._exportPreviewUrl ||
+					preview.getAttribute('src') !== this._exportPreviewUrl || !preview.error) return;
+				dialog.querySelector('.rizplayer-export-completion-tip').textContent =
+					'浏览器无法播放预览，视频已保存。请在保存位置用本机播放器打开。';
+			});
+			dialog.querySelector('.rizplayer-export-brightness').addEventListener('input', () => this.updateExportBrightnessText(dialog));
 
 			dialog.querySelector('.rizplayer-export-resolution').addEventListener('change', (e) => {
 				this.resolution = e.target.value;
@@ -1161,11 +1519,19 @@
 
 			dialog.querySelector('.rizplayer-export-ratio').addEventListener('change', (e) => {
 				const ratio = e.target.value;
-				if (FIXED_EXPORT_RATIOS.has(ratio) || ratio === 'custom' && this.customExport) {
+				if (FIXED_EXPORT_RATIOS.has(ratio) ||
+					ratio === 'custom' && (this.supportsIndependentCustomRatio() || this._legacyCustomExport)) {
 					this.exportRatio = ratio;
+					this.syncExportCustomVisibility(dialog);
 					this.updateExportInfo(dialog);
 				}
 			});
+			for (const [index, side] of ['width', 'height'].entries()) {
+				dialog.querySelector('.rizplayer-export-custom-' + side).addEventListener('input', e => {
+					this.customExport[index] = e.target.value;
+					this.updateExportInfo(dialog);
+				});
+			}
 
 			const speedSlider = dialog.querySelector('.rizplayer-export-speed');
 			const speedVal = dialog.querySelector('.rizplayer-export-speed-val');
@@ -1175,6 +1541,8 @@
 			});
 
 			dialog.querySelector('.rizplayer-export-artist').addEventListener('input', (e) => {
+				// 删除默认值也是用户的选择，迟到的曲目信息不能填回去。
+				this._exportArtistPrefill = null;
 				this.artistName = e.target.value.trim();
 			});
 
@@ -1254,7 +1622,7 @@
 		 * 获取导出的起止时间。
 		 */
 		getExportTimeRange() {
-			const dialog = this.player.container.querySelector('.rizplayer-export-dialog');
+			const dialog = this._exportDialog;
 			const fullDuration = this.player.audioDuration || 180;
 
 			if (!dialog) {
@@ -1276,14 +1644,22 @@
 		 * 更新导出尺寸、码率和时长提示。
 		 */
 	updateExportInfo(dialog) {
-		const { width, height } = this.getExportDimensions();
-		const bitrate = this.getEffectiveBitrate(width, height);
-		const { start, end } = this.getExportTimeRange();
-		const exportDuration = end - start;
-
-		dialog.querySelector('.export-size').textContent = `${width}×${height}`;
-		dialog.querySelector('.export-bitrate').textContent = `${(bitrate / 1000000).toFixed(1)} Mbps`;
-		dialog.querySelector('.export-duration').textContent = this.formatTime(exportDuration);
+			let frame, message = '';
+			try {
+				frame = this.getExportDimensions();
+				if (frame.exactAspect === false) message = '已取接近此比例的偶数尺寸，以便编码。';
+			} catch (error) {
+				message = error.message;
+			}
+			const status = dialog.querySelector('.rizplayer-export-ratio-status');
+			status.textContent = message;
+			status.style.display = message ? '' : 'none';
+			dialog.querySelector('.rizplayer-export-start').disabled = !frame || this.isExporting;
+			dialog.querySelector('.export-size').textContent = frame ? `${frame.width}×${frame.height}` : '—';
+			dialog.querySelector('.export-bitrate').textContent = frame
+				? `${(this.getEffectiveBitrate(frame.width, frame.height) / 1000000).toFixed(1)} Mbps` : '—';
+			const { start, end } = this.getExportTimeRange();
+			dialog.querySelector('.export-duration').textContent = this.formatTime(end - start);
 	}
 
 	/**
@@ -1299,7 +1675,7 @@
 		 * 更新导出进度提示。
 		 */
 		updateProgress(progress, text) {
-			const dialog = this.player.container.querySelector('.rizplayer-export-dialog');
+			const dialog = this._exportDialog;
 			if (!dialog) return;
 
 			const progressEl = dialog.querySelector('.rizplayer-export-progress');
@@ -1337,7 +1713,11 @@
 			try { frame = this.getExportDimensions(); }
 			catch (error) { alert(error.message); return; }
 
-			const includeProgress = this.player.container.querySelector('.rizplayer-export-dialog')
+			const dialog = this._exportDialog;
+			if (!dialog || this._exportCompletion) return;
+			const visualOptions = this.getExportVisualOptions(dialog);
+			const artistName = dialog.querySelector('.rizplayer-export-artist')?.value?.trim() ?? this.artistName;
+			const includeProgress = dialog
 				?.querySelector('.rizplayer-export-top-progress')?.checked === true &&
 				typeof this.player.createExportSongProgressPainter === 'function';
 			const exportRatio = this.exportRatio;
@@ -1376,7 +1756,6 @@
 			this.abortController = new AbortController();
 			this.saveFileHandle = saveFileHandle; // 供封装结束后的保存流程使用。
 
-			const dialog = this.player.container.querySelector('.rizplayer-export-dialog');
 			const startBtn = dialog.querySelector('.rizplayer-export-start');
 			const cancelBtn = dialog.querySelector('.rizplayer-export-cancel');
 			const formState = [...dialog.querySelectorAll('select,input')].map(control => [control, control.disabled]);
@@ -1455,6 +1834,7 @@
 				exportCanvas.height = height;
 			}
 			const exportCtx = exportCanvas.getContext('2d');
+			this._exportVisualOptions = visualOptions;
 			this._exportProgressPainter = includeProgress
 				? this.player.createExportSongProgressPainter(exportCtx, width, height) : null;
 
@@ -1488,7 +1868,8 @@
 
 				// 启用导出模式，以便记录打击音事件。
 				this.player.exportMode = true;
-				this.player.exportArtistName = this.artistName;
+				this.artistName = artistName;
+				this.player.exportArtistName = artistName;
 				this.player.hitSoundEvents = [];
 
 				// 用导出设置重建渲染对象。
@@ -1535,18 +1916,13 @@
 			// 按设置与设备条件选择编码路径。
 			if (this.exportMethod === 'streaming' || autoStream) {
 				// 流式模式通过 OPFS 逐块写盘。
-				await this.encodeStreaming(
+				const output = await this.encodeStreaming(
 					exportCanvas, exportCtx, width, height, bitrate,
 					totalFrames, exportStart, exportDuration, audioData
 				);
-				// 流式路径已经完成封装和保存，直接返回。
-				// 状态统一在 finally 中恢复。
+				// 流式路径已完成写入和临时文件清理，不保留 OPFS 文件用于预览。
 				this.player.hitSoundEvents = [];
-				this.updateProgress(100, '导出完成!');
-				setTimeout(() => {
-					this.hideExportDialog();
-					this.resetExportDialog();
-				}, 1500);
+				this.showExportCompletion(output);
 				return;
 			} else if (useWorker) {
 				// 优先用 Worker 编码。根据设备能力和导出帧数，
@@ -1554,10 +1930,25 @@
 				// 并行路径不足以发挥作用时会在内部
 				// 自动回退到单 Worker。
 				this._lastEncodeMode = 'worker';
-				resultBuffer = await this.encodeParallelWorkers(
-					exportCanvas, exportCtx, width, height, bitrate,
-					totalFrames, exportStart, audioData
-				);
+				try {
+					resultBuffer = await this.encodeParallelWorkers(
+						exportCanvas, exportCtx, width, height, bitrate,
+						totalFrames, exportStart, audioData
+					);
+				} catch (error) {
+					if (!error.cfrUnsafe || this.abortController.signal.aborted) throw error;
+					console.warn('[RizPlayer导出] 分段不兼容，重新按单路恒定帧率编码', error);
+					this._lastEncodeMode = 'worker (sequential retry)';
+					this._abortWorkerExport = null;
+					this.updateProgress(4, '正在切换单路恒定帧率编码...');
+					this.player.initRenderObjects();
+					this.player.hitSoundEvents = [];
+					this.seedExportNoteStates(exportStart);
+					resultBuffer = await this.encodeWithWorker(
+						exportCanvas, exportCtx, width, height, bitrate,
+						totalFrames, exportStart, audioData
+					);
+				}
 			} else {
 				// 回退到主线程编码。
 				resultBuffer = await this.encodeOnMainThread(
@@ -1584,39 +1975,8 @@
 			// 优先写入预选文件；否则使用 Blob 下载。
 			const blob = new Blob([resultBuffer], { type: 'video/mp4' });
 
-				if (this.saveFileHandle) {
-					// 使用点击开始时取得的文件句柄。
-					try {
-						const writable = await this.saveFileHandle.createWritable();
-						await writable.write(blob);
-						await writable.close();
-					} catch (e) {
-						// 写入失败时回退到 Blob 下载。
-						const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
-						const url = URL.createObjectURL(blob);
-						const a = document.createElement('a');
-						a.href = url;
-						a.download = suggestedName;
-						a.click();
-						URL.revokeObjectURL(url);
-					}
-				} else {
-					// 没有文件句柄，使用 Blob 下载。
-					const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
-					const url = URL.createObjectURL(blob);
-					const a = document.createElement('a');
-					a.href = url;
-					a.download = suggestedName;
-					a.click();
-					URL.revokeObjectURL(url);
-				}
-
-				this.updateProgress(100, '导出完成!');
-
-				setTimeout(() => {
-					this.hideExportDialog();
-					this.resetExportDialog();
-				}, 1500);
+				const output = await this.saveExportOutput(blob, suggestedName, this.abortController.signal);
+				this.showExportCompletion(output);
 
 			} catch (error) {
 				if (error.message !== 'Export cancelled') {
@@ -1643,6 +2003,7 @@
 				this.currentWorker = null;
 				this._abortWorkerExport = null;
 				this._exportProgressPainter = null;
+				this._exportVisualOptions = null;
 				try {
 					if (player.chart === previewChart && player.pauseTime === previewPauseTime &&
 						player.isPlaying === previewPlaying && player.isPaused === previewPaused) {
@@ -1658,6 +2019,7 @@
 					}
 				} finally {
 					for (const [control, disabled] of formState) control.disabled = disabled;
+					this.saveFileHandle = null;
 					this.isExporting = false;
 				}
 			}
@@ -1683,10 +2045,50 @@
 
 		renderExportFrame(songTime, videoTime, frameNum, totalFrames) {
 			this.player.currentExportTime = videoTime; // 用于记录打击音相对时间。
-			this.player.render(songTime);
+			const visual = this._exportVisualOptions;
+			if (visual && typeof this.player.renderExportChart === 'function') {
+				this.player.renderExportChart(songTime);
+				this.drawExportVisualOptions(visual);
+			} else {
+				this.player.render(songTime);
+			}
 			if (this._exportProgressPainter) {
 				// 进度相对本次裁剪区间，最后一帧显示完成。
 				this._exportProgressPainter(totalFrames <= 1 ? 1 : frameNum / (totalFrames - 1));
+			}
+		}
+
+		drawExportVisualOptions({ mirror, songInfo, brightness }) {
+			const player = this.player;
+			const { canvas, ctx } = player;
+			const pc = player.pcMode && player.gameCanvas?.height > 0;
+			const fieldWidth = pc ? player.gameCanvas.width * (canvas.height / player.gameCanvas.height) : canvas.width;
+			const fieldLeft = (canvas.width - fieldWidth) / 2;
+			if (mirror || brightness < 100) {
+				ctx.save();
+				try {
+					ctx.globalAlpha = 1;
+					if (mirror) {
+						// 同画布绘制按 Canvas 规范先复制源像素；copy 不会将半透明像素叠加两次。
+						ctx.setTransform(-1, 0, 0, 1, canvas.width, 0);
+						ctx.globalCompositeOperation = 'copy';
+						ctx.drawImage(canvas, 0, 0);
+					}
+					if (brightness < 100) {
+						// 与预览一致，PC 两侧不受谱面亮度影响。
+						ctx.setTransform(1, 0, 0, 1, 0, 0);
+						ctx.globalCompositeOperation = 'source-atop';
+						ctx.fillStyle = 'rgba(0,0,0,' + ((100 - brightness) / 100) + ')';
+						ctx.fillRect(fieldLeft, 0, fieldWidth, canvas.height);
+					}
+				} finally {
+					ctx.restore();
+				}
+			}
+			// 曲目信息和顶部进度都在谱面效果之后绘制，不镜像也不变暗。
+			if (songInfo) {
+				if (pc) player._drawPCWatermark(player.currentTick, fieldLeft, fieldWidth);
+				else player.drawWatermark();
 			}
 		}
 
@@ -1755,8 +2157,7 @@
 								type: 'frame',
 								data: {
 									bitmap,
-									timestamp: Math.round(videoTime * 1000000),
-									duration: Math.round(interval * 1000000),
+									...videoFrameTiming(frameNum, this.fps),
 									keyFrame: frameNum % keyInterval === 0
 								}
 							}, [bitmap]);
@@ -1942,8 +2343,6 @@
 		const pending = new Array(workerCount).fill(0);
 		const waiters = Array.from({ length: workerCount }, () => []);
 		const videoChunks = Array.from({ length: workerCount }, () => []);
-		let firstVideoMeta = null;
-
 		const signalChunk = (w) => {
 			pending[w] = Math.max(0, pending[w] - 1);
 			const resolve = waiters[w].shift();
@@ -1989,7 +2388,7 @@
 				if (muxAudioPackets) muxAudioPackets.length = 0;
 				for (const list of waiters) while (list.length) list.shift()();
 				killAll();
-				reject(new Error(msg));
+				reject(msg instanceof Error ? msg : new Error(msg));
 			};
 
 			const cancel = () => fail('Export cancelled');
@@ -2025,7 +2424,7 @@
 						const Mp4Muxer = window.Mp4Muxer;
 						const muxerConfig = {
 							target: new Mp4Muxer.ArrayBufferTarget(),
-							video: { codec: 'avc', width: width, height: height },
+							video: { codec: 'avc', width: width, height: height, frameRate: this.fps },
 							fastStart: 'in-memory'
 						};
 						const audioResult = audioChunksPromise ? await waits.run(() => audioChunksPromise) : null;
@@ -2039,8 +2438,9 @@
 						}
 						const muxer = new Mp4Muxer.Muxer(muxerConfig);
 
-						// 保持原有稳定排序：按 Worker 顺序汇总后再按时间戳排序。
-						// 保留同时间戳之间的顺序，并处理编码器重排序。
+						// 只有每路输出都保持提交顺序且共享 H.264 参数，才可按时间拼接。
+						const firstVideoMeta = verifySegmentPacketOrder(videoChunks, segLen, this.fps);
+						const cfr = createCfrVerifier(this.fps, totalFrames);
 						// 不用展开参数一次 push，避免超过 JS 引擎的参数上限。
 						muxPackets = [];
 						for (const list of videoChunks) {
@@ -2063,7 +2463,7 @@
 								meta = firstVideoMeta;
 								metaSent = true;
 							}
-							muxer.addVideoChunk(new EncodedVideoChunk(init), meta);
+							cfr.write(muxer, new EncodedVideoChunk(init), meta);
 							muxPackets[i] = null;
 							if (endBatch()) await yieldTask();
 						}
@@ -2080,6 +2480,7 @@
 						// 进入前先让等待中的取消事件有机会执行。
 						await yieldTask();
 						waits.check();
+						cfr.finish();
 						muxer.finalize();
 
 						this._lastRenderMs = renderMs;
@@ -2088,7 +2489,7 @@
 						resolve(muxer.target.buffer);
 					} catch (e) {
 						if (signal.aborted) cancel();
-						else fail('封装失败: ' + e.message);
+						else fail(e.cfrUnsafe ? e : '封装失败: ' + e.message);
 					} finally {
 						queue.close();
 					}
@@ -2110,14 +2511,6 @@
 					else if (type === 'chunks') {
 						for (const packet of data) {
 							videoChunks[w].push(packet);
-							if (!firstVideoMeta && packet.meta) {
-								firstVideoMeta = {
-									decoderConfig: {
-										codec: packet.meta.codec,
-										description: packet.meta.description
-									}
-								};
-							}
 							signalChunk(w);
 						}
 						encodedTotal += data.length;
@@ -2130,7 +2523,7 @@
 						}
 					}
 					else if (type === 'log') {
-						console.log(`[RizPlayer导出] [worker${w}] ${data.text}`);
+						console.log(`[RizPlayer导出] [worker${w}] ${e.data.text}`);
 					}
 					else if (type === 'done') {
 						if (++doneCount === workerCount) {
@@ -2138,7 +2531,7 @@
 						}
 					}
 					else if (type === 'error') {
-						fail(data.error);
+						fail(e.data.error);
 					}
 				};
 				worker.onerror = (e) => fail('Worker error: ' + e.message);
@@ -2180,8 +2573,7 @@
 								type: 'frame',
 								data: {
 									bitmap,
-									timestamp: Math.round(videoTime * 1000000),
-									duration: Math.round(frameInterval * 1000000),
+									...videoFrameTiming(frameNum, this.fps),
 									keyFrame: frameNum % segLen === 0
 								}
 							}, [bitmap]);
@@ -2230,15 +2622,16 @@
 			const aacConfig = audioData ? await waits.run(() => probeAacConfig(audioData.sampleRate, audioChannels)) : null;
 			const muxerConfig = {
 				target: new Mp4Muxer.ArrayBufferTarget(),
-				video: { codec: 'avc', width, height },
+				video: { codec: 'avc', width, height, frameRate: this.fps },
 				fastStart: 'in-memory'
 			};
 			if (aacConfig) {
 				muxerConfig.audio = { codec: 'aac', sampleRate: audioData.sampleRate, numberOfChannels: audioChannels };
 			}
 			const muxer = new Mp4Muxer.Muxer(muxerConfig);
+			const cfr = createCfrVerifier(this.fps, totalFrames);
 			encoder = new VideoEncoder({
-				output: (chunk, meta) => { try { muxer.addVideoChunk(chunk, meta); } catch (error) { waits.fail(error); } },
+				output: (chunk, meta) => { try { cfr.write(muxer, chunk, meta); } catch (error) { waits.fail(error); } },
 				error: error => waits.fail(error)
 			});
 
@@ -2278,9 +2671,7 @@
 				this.renderExportFrame(songTime, videoTime, frameNum, totalFrames);
 				renderMs += performance.now() - t0;
 
-				const frame = new VideoFrame(exportCanvas, {
-					timestamp: Math.round(videoTime * 1000000), duration: Math.round(frameInterval * 1000000)
-				});
+				const frame = new VideoFrame(exportCanvas, videoFrameTiming(frameNum, this.fps));
 				try {
 					encoder.encode(frame, { keyFrame: frameNum % (this.fps * 2) === 0 });
 				} finally {
@@ -2310,6 +2701,7 @@
 			closeEncoderQuietly(encoder);
 			encoder = null;
 			this.updateProgress(98, '正在生成文件...');
+			cfr.finish();
 			muxer.finalize();
 			this._lastRenderMs = renderMs;
 			return muxer.target.buffer;
@@ -2327,6 +2719,7 @@
 			const waits = createFallbackWaits(this.abortController.signal);
 			const pacer = createFallbackPacer(waits);
 			let opfsRoot = null, fileName = null, writable = null, writableClosed = false, ownsFile = false;
+			let downloadMarker = null;
 			let videoEncoder = null, audioEncoder = null;
 			try {
 			// 检查是否支持 OPFS。
@@ -2350,6 +2743,8 @@
 			this.updateProgress(2, '正在准备存储空间...');
 			opfsRoot = await navigator.storage.getDirectory();
 			waits.check();
+			// 也清理此前关闭页面、来不及由计时器回收的已交接下载文件。
+			void reapExportDownloadLeases(opfsRoot);
 			const unique = globalThis.crypto?.randomUUID?.() || (Date.now() + '_' + ++exportTempSerial);
 			fileName = 'rizplayer_export_' + unique + '.mp4';
 			const fileHandle = await opfsRoot.getFileHandle(fileName, { create: true });
@@ -2384,7 +2779,8 @@
 				video: {
 					codec: 'avc',
 					width: width,
-					height: height
+					height: height,
+					frameRate: this.fps
 				},
 				fastStart: false // 流式模式无需 fastStart。
 			};
@@ -2402,8 +2798,9 @@
 
 		// 创建视频编码器。暂存异步编码错误，
 		// 再由编码流程抛出，以保留用户可见的真实错误。
+		const cfr = createCfrVerifier(this.fps, totalFrames);
 		videoEncoder = new VideoEncoder({
-			output: (chunk, meta) => { try { muxer.addVideoChunk(chunk, meta); } catch (error) { waits.fail(error); } },
+			output: (chunk, meta) => { try { cfr.write(muxer, chunk, meta); } catch (error) { waits.fail(error); } },
 			error: error => waits.fail(error)
 		});
 
@@ -2455,10 +2852,7 @@
 			renderMs += performance.now() - renderT0;
 
 			// 编码当前视频帧。
-			const videoFrame = new VideoFrame(exportCanvas, {
-				timestamp: Math.round(videoTime * 1000000),
-				duration: Math.round(frameInterval * 1000000)
-			});
+			const videoFrame = new VideoFrame(exportCanvas, videoFrameTiming(frameNum, this.fps));
 
 			const keyFrame = frameNum % (this.fps * 2) === 0;
 			try {
@@ -2565,6 +2959,7 @@
 
 			// 完成封装。
 			this.updateProgress(95, '正在完成文件...');
+			cfr.finish();
 			muxer.finalize();
 
 			// 关闭写入流。
@@ -2577,33 +2972,19 @@
 			const file = await fileHandle.getFile();
 			waits.check();
 
-			if (this.saveFileHandle) {
-				// 使用点击开始时取得的文件句柄。
-				try {
-					const saveWritable = await this.saveFileHandle.createWritable();
-					await saveWritable.write(file);
-					await saveWritable.close();
-				} catch (e) {
-					waits.check();
-					// 写入失败时回退到 Blob 下载。
-					const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
-					const url = URL.createObjectURL(file);
-					const a = document.createElement('a');
-					a.href = url;
-					a.download = suggestedName;
-					a.click();
-					URL.revokeObjectURL(url);
-				}
-			} else {
-				// 没有文件句柄，使用 Blob 下载。
-				const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
-				const url = URL.createObjectURL(file);
-				const a = document.createElement('a');
-				a.href = url;
-				a.download = suggestedName;
-				a.click();
-				URL.revokeObjectURL(url);
-			}
+			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
+			const output = await this.saveExportOutput(file, suggestedName, this.abortController.signal, async () => {
+				// 标记只在临时文件已写好、必须交给浏览器下载时创建。
+				downloadMarker = fileName + OPFS_DOWNLOAD_MARKER;
+				const markerHandle = await opfsRoot.getFileHandle(downloadMarker, { create: true });
+				const markerWriter = await markerHandle.createWritable();
+				await markerWriter.close();
+				return () => {
+					ownsFile = false;
+					setTimeout(() => { void removeExportDownloadLease(opfsRoot, fileName, downloadMarker); },
+						OPFS_DOWNLOAD_LEASE_MS);
+				};
+			});
 
 			const wallSeconds = (Date.now() - renderStartTime) / 1000;
 			console.log(
@@ -2614,6 +2995,7 @@
 				`渲染 ${(renderMs / 1000).toFixed(1)}s (${(renderMs / totalFrames).toFixed(2)}ms/帧) | ` +
 				`音频: ${audioData ? 'AAC 直出' : '无'}`
 			);
+			return output;
 			} finally {
 				pacer.close();
 				closeEncoderQuietly(videoEncoder);
@@ -2622,7 +3004,8 @@
 					try { await writable.close(); } catch (_) {}
 				}
 				if (opfsRoot && ownsFile) {
-					try { await opfsRoot.removeEntry(fileName); } catch (_) {}
+					if (downloadMarker) await removeExportDownloadLease(opfsRoot, fileName, downloadMarker);
+					else { try { await opfsRoot.removeEntry(fileName); } catch (_) {} }
 				}
 			}
 		}
@@ -2779,16 +3162,132 @@
 			ctx.restore();
 		}
 
+		async saveExportOutput(blob, suggestedName, signal, prepareBrowserDownload) {
+			const checkCancelled = () => {
+				if (signal?.aborted) throw new Error('Export cancelled');
+			};
+			checkCancelled();
+			const handle = this.saveFileHandle;
+			if (handle) {
+				let writable;
+				try {
+					writable = await handle.createWritable();
+					checkCancelled();
+					await writable.write(blob);
+					checkCancelled();
+					await writable.close();
+					return { name: handle.name || suggestedName, handle };
+				} catch (error) {
+					try { await writable?.abort?.(); } catch (_) {}
+					checkCancelled();
+					// 无法写入所选位置，继续交给浏览器下载。
+				}
+			}
+
+			const retainSource = await prepareBrowserDownload?.();
+			checkCancelled();
+			const url = URL.createObjectURL(blob);
+			try {
+				const link = document.createElement('a');
+				link.href = url;
+				link.download = suggestedName;
+				link.click();
+				retainSource?.();
+			} finally {
+				URL.revokeObjectURL(url);
+			}
+			return { name: suggestedName, handle: null };
+		}
+
+		showExportCompletion(output) {
+			const dialog = this._exportDialog;
+			const card = dialog?.querySelector('.rizplayer-export-completion');
+			if (!output || !card) return;
+			this._exportCompletion = output;
+			card.hidden = false;
+			dialog.querySelector('.rizplayer-export-settings').hidden = true;
+			dialog.querySelector('.rizplayer-export-body').scrollTop = 0;
+			dialog.querySelector('.rizplayer-export-progress').style.display = 'none';
+			dialog.querySelector('.rizplayer-export-start').hidden = true;
+			dialog.querySelector('.rizplayer-export-cancel').textContent = '关闭';
+			dialog.querySelector('.rizplayer-export-open').hidden = typeof output.handle?.getFile !== 'function';
+			dialog.querySelector('.rizplayer-export-completion-name').textContent = output.name;
+			dialog.querySelector('.rizplayer-export-completion-tip').textContent = output.handle
+				? '视频已保存到你选择的位置。'
+				: '已交给浏览器下载。请在浏览器的「下载内容」或设备的「下载」文件夹里打开。';
+			dialog.querySelector('.rizplayer-export-completion-title').focus({ preventScroll: true });
+		}
+
+		async openExportedVideo() {
+			const output = this._exportCompletion;
+			const dialog = this._exportDialog;
+			if (!dialog || typeof output?.handle?.getFile !== 'function') return;
+			const button = dialog.querySelector('.rizplayer-export-open');
+			const preview = dialog.querySelector('.rizplayer-export-completion-video');
+			const tip = dialog.querySelector('.rizplayer-export-completion-tip');
+			if (button.disabled) return;
+			if (this._exportPreviewUrl && !preview.error) {
+				preview.focus({ preventScroll: true });
+				return;
+			}
+			button.disabled = true;
+			tip.textContent = '正在打开已保存的视频…';
+			try {
+				const savedFile = await output.handle.getFile();
+				// 关闭或再次导出后，不显示前一次异步打开的结果。
+				if (this._exportCompletion !== output) return;
+				this.releaseExportPreview(preview);
+				this._exportPreviewUrl = URL.createObjectURL(savedFile);
+				preview.src = this._exportPreviewUrl;
+				preview.hidden = false;
+				tip.textContent = '正在预览已保存的视频。';
+				preview.focus({ preventScroll: true });
+				try { preview.play()?.catch(() => {}); } catch (_) {}
+			} catch (_) {
+				if (this._exportCompletion === output) {
+					tip.textContent = '无法读取保存的文件。请在你选择的保存位置打开视频。';
+				}
+			} finally {
+				if (this._exportCompletion === output) button.disabled = false;
+			}
+		}
+
+		releaseExportPreview(preview) {
+			const url = this._exportPreviewUrl;
+			this._exportPreviewUrl = null;
+			if (!url) return;
+			preview.pause();
+			preview.removeAttribute('src');
+			preview.load();
+			URL.revokeObjectURL(url);
+		}
+
+		clearExportCompletion(dialog) {
+			this._exportCompletion = null;
+			const card = dialog.querySelector('.rizplayer-export-completion');
+			if (!card) return;
+			const preview = dialog.querySelector('.rizplayer-export-completion-video');
+			this.releaseExportPreview(preview);
+			preview.hidden = true;
+			card.hidden = true;
+			dialog.querySelector('.rizplayer-export-settings').hidden = false;
+			dialog.querySelector('.rizplayer-export-start').hidden = false;
+			const button = dialog.querySelector('.rizplayer-export-open');
+			button.hidden = true;
+			button.disabled = false;
+		}
+
 		/**
 		 * 重置导出对话框状态。
 		 */
 		resetExportDialog() {
-			const dialog = this.player.container.querySelector('.rizplayer-export-dialog');
+			const dialog = this._exportDialog;
 			if (!dialog) return;
 
 			const startBtn = dialog.querySelector('.rizplayer-export-start');
 			const cancelBtn = dialog.querySelector('.rizplayer-export-cancel');
 			const progressEl = dialog.querySelector('.rizplayer-export-progress');
+			this.clearExportCompletion(dialog);
 
 			startBtn.disabled = false;
 			startBtn.textContent = '开始导出';

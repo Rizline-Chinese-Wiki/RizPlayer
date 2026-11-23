@@ -988,18 +988,42 @@ td.rizplayer-diff-bar {
 
 /* ==================== Export Dialog ==================== */
 .rizplayer-export-dialog {
+	--riz-export-dynamic-height: 100vh;
+	--riz-export-height: var(--riz-export-viewport-height, var(--riz-export-dynamic-height));
+	--riz-export-gap: clamp(4px, calc(var(--riz-export-height) * 0.025), 20px);
 	position: fixed;
-	inset: 0;
+	inset: var(--riz-export-viewport-top, 0px) auto auto var(--riz-export-viewport-left, 0px);
+	width: var(--riz-export-viewport-width, 100%);
+	height: var(--riz-export-height);
+	max-width: none;
+	max-height: none;
+	margin: 0;
+	border: 0;
 	background: rgba(0, 0, 0, 0.6);
 	backdrop-filter: blur(8px);
 	-webkit-backdrop-filter: blur(8px);
-	z-index: 10000;
+	z-index: 2147483647;
 	display: none;
 	align-items: center;
 	justify-content: center;
-	padding: 20px;
+	padding:
+		max(var(--riz-export-gap), env(safe-area-inset-top, 0px))
+		max(var(--riz-export-gap), env(safe-area-inset-right, 0px))
+		max(var(--riz-export-gap), env(safe-area-inset-bottom, 0px))
+		max(var(--riz-export-gap), env(safe-area-inset-left, 0px));
 	box-sizing: border-box;
-	overflow-y: auto;
+	overflow: hidden;
+	overscroll-behavior: contain;
+	font-family: "rizline", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+	color-scheme: dark;
+}
+
+@supports (height: 100dvh) {
+	.rizplayer-export-dialog { --riz-export-dynamic-height: 100dvh; }
+}
+
+.rizplayer-export-dialog::backdrop {
+	background: transparent;
 }
 
 .rizplayer-export-dialog.visible {
@@ -1013,9 +1037,12 @@ td.rizplayer-diff-bar {
 	width: 100%;
 	max-width: 420px;
 	color: #fff;
-	max-height: calc(100vh - 40px);
+	max-height: 100%;
+	min-width: 0;
+	box-sizing: border-box;
 	display: flex;
 	flex-direction: column;
+	overflow: hidden;
 }
 
 .rizplayer-export-header {
@@ -1034,6 +1061,9 @@ td.rizplayer-diff-bar {
 }
 
 .rizplayer-export-close {
+	min-width: 36px;
+	min-height: 36px;
+	margin: -6px -8px -6px 0;
 	background: none;
 	border: none;
 	color: rgba(255, 255, 255, 0.4);
@@ -1050,13 +1080,37 @@ td.rizplayer-diff-bar {
 
 .rizplayer-export-body {
 	padding: 18px 22px;
-	overflow-y: auto;
-	flex: 1;
+	overflow: hidden auto;
+	overscroll-behavior: contain;
+	scroll-padding-block: 8px;
+	flex: 1 1 auto;
 	min-height: 0;
 }
 
 .rizplayer-export-section {
 	margin-bottom: 18px;
+}
+
+.rizplayer-export-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 10px;
+}
+
+.rizplayer-export-field select,
+.rizplayer-export-row > input,
+.rizplayer-time-inputs input,
+.rizplayer-export-speed-wrap,
+.rizplayer-export-sfx-wrap,
+.rizplayer-export-speed,
+.rizplayer-export-sfx {
+	min-width: 0;
+	max-width: 100%;
+	box-sizing: border-box;
+}
+
+.rizplayer-export-field select {
+	width: 100%;
 }
 
 .rizplayer-export-section-title {
@@ -1088,6 +1142,9 @@ td.rizplayer-diff-bar {
 	border: 1px solid rgba(255, 255, 255, 0.08);
 	border-radius: 8px;
 	padding: 8px 12px;
+	min-width: 0;
+	max-width: 100%;
+	box-sizing: border-box;
 	color: #fff;
 	font-size: 0.88em;
 	transition: border-color 0.15s;
@@ -1254,7 +1311,9 @@ td.rizplayer-diff-bar {
 
 /* Export progress */
 .rizplayer-export-progress {
-	margin-top: 12px;
+	flex: 0 0 auto;
+	padding: 8px 22px;
+	border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .rizplayer-export-progress-bar {
@@ -1276,6 +1335,37 @@ td.rizplayer-diff-bar {
 	font-size: 0.78em;
 	color: rgba(255, 255, 255, 0.35);
 	text-align: center;
+}
+
+/* Completion and saved-file preview share the scrollable dialog body. */
+.rizplayer-export-completion h3 {
+	margin: 0 0 10px;
+	font-size: 1.05em;
+}
+
+.rizplayer-export-completion-name,
+.rizplayer-export-completion-tip {
+	margin: 6px 0;
+	overflow-wrap: anywhere;
+	line-height: 1.5;
+}
+
+.rizplayer-export-completion-tip {
+	color: rgba(255, 255, 255, 0.72);
+	font-size: 0.88em;
+}
+
+.rizplayer-export-completion-video {
+	display: block;
+	width: 100%;
+	max-height: min(55vh, 420px);
+	margin-top: 12px;
+	background: #000;
+	border-radius: 8px;
+}
+
+.rizplayer-export-dialog [hidden] {
+	display: none !important;
 }
 
 /* Export footer */
@@ -1311,6 +1401,38 @@ td.rizplayer-diff-bar {
 
 .rizplayer-export-start:hover {
 	background: rgba(255, 255, 255, 0.18) !important;
+}
+
+@media (max-width: 600px), (max-height: 500px), (pointer: coarse) {
+	.rizplayer-export-header,
+	.rizplayer-export-footer {
+		padding: clamp(6px, calc(var(--riz-export-height) * 0.024), 12px) 14px;
+	}
+
+	.rizplayer-export-body {
+		padding: 12px 14px;
+	}
+
+	.rizplayer-export-progress {
+		padding: 6px 14px;
+	}
+
+	.rizplayer-export-footer .rizplayer-btn {
+		min-height: 36px;
+		padding: 7px 14px;
+		white-space: nowrap;
+	}
+
+	/* 避免 iOS 在聚焦艺术家或时间输入框时自动放大页面。 */
+	.rizplayer-export-dialog input[type="text"] {
+		font-size: 16px;
+	}
+}
+
+@media (max-width: 320px) {
+	.rizplayer-export-grid {
+		grid-template-columns: minmax(0, 1fr);
+	}
 }
 
 /* SFX row */

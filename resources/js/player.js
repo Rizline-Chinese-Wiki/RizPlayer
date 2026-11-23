@@ -1188,6 +1188,7 @@
 
 	async function loadWatchMetadata(container, options = {}) {
 		const local = readWatchMetadata(container, options);
+		if (options.artistOnly && local.artist) return local;
 		const doc = container?.ownerDocument, win = doc?.defaultView;
 		const cfg = (options.mw || win?.mw)?.config;
 		const base = options.base || doc?.location?.href || '';
@@ -1227,7 +1228,7 @@
 						chartDesigners: { ...remote.chartDesigners, ...local.chartDesigners } };
 				}
 			}
-			if (merged.coverFile && !merged.coverUrl) {
+			if (!options.artistOnly && merged.coverFile && !merged.coverUrl) {
 				const imageUrl = new URL(api);
 				imageUrl.search = new URLSearchParams({ action: 'query', titles: merged.coverFile,
 					prop: 'imageinfo', iiprop: 'url', iiurlwidth: '600', format: 'json', formatversion: '2' });
@@ -2453,8 +2454,10 @@
 			} else this._gestureHud.hud.classList.remove('show');
 		}
 
-		getCustomExportFrame(resolution) {
-			return this.ratio === 'custom' ? getCustomExportFrame(this._customDisplayRatio, resolution) : null;
+		getCustomExportFrame(resolution, width, height) {
+			const ratio = arguments.length > 1 ? parseCustomRatio(width, height)
+				: this.ratio === 'custom' ? this._customDisplayRatio : null;
+			return ratio?.error ? ratio : ratio ? getCustomExportFrame(ratio, resolution) : null;
 		}
 
 		setCustomRatio(width, height) {
@@ -3152,7 +3155,11 @@
 			this.animationId = requestAnimationFrame(now => this.loop(now));
 		}
 
-		render(time, previewFrameDelta) {
+		renderExportChart(time) {
+			this.render(time, undefined, true);
+		}
+
+		render(time, previewFrameDelta, deferExportWatermark = false) {
 			// PC 模式下切到离屏谱面画布渲染
 			let mainCanvas, mainCtx;
 			if (this.pcMode && this.gameCanvas) {
@@ -3232,14 +3239,14 @@
 				this.drawHitEffects(time, tick);
 			}
 
-			// 绘制水印 (不裁剪)
-			this.drawWatermark();
+			// 导出可以在画面效果处理后再绘制未翻转的曲目信息。
+			if (!deferExportWatermark) this.drawWatermark();
 
 			// PC 模式下将谱面画布合成到主画布
 			if (this.pcMode && mainCanvas) {
 				this.canvas = mainCanvas;
 				this.ctx = mainCtx;
-				this._compositePC(tick, time);
+				this._compositePC(tick, time, deferExportWatermark);
 			}
 			if (!this.exportMode && this._songProgressTicks != null) this.updateSongProgressTheme(tick);
 		}
@@ -3440,7 +3447,7 @@
 			}
 		}
 
-		_compositePC(tick, time) {
+		_compositePC(tick, time, deferExportWatermark = false) {
 			const ctx = this.ctx;
 			const cvs = this.canvas;
 			const gc = this.gameCanvas;
@@ -3476,7 +3483,7 @@
 			this.canvas = savedCanvas;
 
 			// 4. 在 PC 侧栏绘制水印 (仅导出时)
-			if (this.exportMode) {
+			if (this.exportMode && !deferExportWatermark) {
 				this._drawPCWatermark(tick, gameX, gameW);
 			}
 		}
@@ -4002,7 +4009,7 @@
 		}
 
 		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0) {
-			if (this._watchPhase) return;
+			if (this._watchPhase && !this.exportMode) return;
 			const time = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey));
 		}
@@ -4689,6 +4696,15 @@
 			this.updateWatchMarkers();
 			if (this.chart && (this.isPlaying || this._watchFinished)) this.updateWatchPlaybackProgress(this.getCurrentTime());
 			this.paintWatchDisplay();
+		}
+
+		getExportSongArtist() {
+			const cached = this._watchMetadata?.artist;
+			if (cached) return cached;
+			const scope = this.container;
+			const options = { root: this._watchMetadataRoot, artistOnly: true };
+			const localArtist = readWatchMetadata(scope, options).artist;
+			return localArtist || loadWatchMetadata(scope, options).then(meta => meta.artist);
 		}
 
 		getWatchMetadata(needCover = false) {
@@ -5389,7 +5405,7 @@
 			title.textContent = '预览帧率上限';
 			const select = document.createElement('select');
 			select.className = 'rizplayer-preview-fps';
-			select.title = '只影响预览，实际帧率不会超过屏幕和浏览器；不影响导出';
+			select.title = '实际预览帧率不会超过屏幕和浏览器；导出可单独设定帧率';
 			const option = (value, text) => {
 				const item = document.createElement('option');
 				item.value = String(value);
