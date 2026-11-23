@@ -1009,7 +1009,10 @@
 	let fullscreenMode, webFullscreenPlayer = null, webFullscreenBackPending = false, webFullscreenSequence = 0;
 
 	const WATCH_PREF = 'rizplayer-watch-display';
-	const WATCH_INTRO = 2.5, WATCH_OUTRO = 1.7;
+	const WATCH_INTRO_REVEAL = 2.5, WATCH_INTRO_SLIDE = 2.5, WATCH_OUTRO = 1.7;
+	const WATCH_INTRO = WATCH_INTRO_REVEAL + WATCH_INTRO_SLIDE;
+	const WATCH_HUD_REVEAL_DURATION = 1, WATCH_HUD_REVEAL_LEAD = .2;
+	const watchInOutSine = p => (1 - Math.cos(Math.PI * Math.min(1, Math.max(0, p)))) / 2;
 
 	// Paste inside the RizPlayer IIFE. Only explicit loadWatchMetadata() calls cause network reads.
 	const watchMetadataRequests = new Map();
@@ -1345,10 +1348,12 @@
 			const cx = w / 2, cy = h / 2;
 			const color = metadata.accent || '#00c0ff';
 			t = Math.max(0, Number(t) || 0);
+			const revealTime = startup ? t : 0;
+			if (startup) t = Math.max(0, t - WATCH_INTRO_REVEAL);
 			svg.style.display = '';
 			svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
-			// Watch entry starts on the white chart card and uses the moving-out state;
-			// the song-selector's closing inverse iris is not part of watch playback.
+			// Display the two native text states on one clock. This does not reproduce
+			// the selection scene's inverse iris or device-dependent load wait.
 			const fade = 1 - Math.pow(clamp((t - 1.3) / 1.2), 4);
 			const approach = clamp(t / 1.7);
 			const leave = bezier(clamp(((t - .8) / 1.7 - .0013771) / .9986229),
@@ -1381,21 +1386,23 @@
 					if (n.textContent !== value) n.textContent = value;
 				};
 				titleGroup.setAttribute('transform', 'translate(0 ' + -rise + ')');
+				const nextAlpha = watchInOutSine((revealTime - .6) / 1.2);
+				const detailAlpha = watchInOutSine((revealTime - 1) / 1.2);
 				// The two large center labels sit two design units above the browser's default central baseline.
-				write(nextLabel, '接下来', cx, cy-328.39*s, 42);
+				write(nextLabel, '接下来', cx, cy-328.39*s, 42, nextAlpha);
 				const doc = container.ownerDocument;
 				const fontKey = (metadata.title || '') + '|' + (doc.fonts?.check('53px "rizline"') ?? true);
 				if (fontKey !== titleMetrics) {
 					titleMetrics = fontKey;
 					introTitleSize = fitWatchTitle(doc, metadata.title, 700, 5, true);
 				}
-				write(startTitle, metadata.title, cx, cy+(316.2998 - 2*introTitleSize/53)*s, introTitleSize);
-				write(startArtist, metadata.artist, cx, cy+378.9990*s, 32);
+				write(startTitle, metadata.title, cx, cy+(316.2998 - 2*introTitleSize/53)*s, introTitleSize, detailAlpha);
+				write(startArtist, metadata.artist, cx, cy+378.9990*s, 32, detailAlpha);
 				const pillTransform = 'translate(' + (cx-263*s) + ' ' + (cy+455.5*s) + ') scale(' + s + ')';
 				pill.setAttribute('transform', pillTransform);
 				pillLight.setAttribute('transform', pillTransform);
 				pill.setAttribute('fill', color);
-				watchPill.setAttribute('opacity', fade);
+				watchPill.setAttribute('opacity', detailAlpha * fade);
 				autograph.setAttribute('x', cx-260*s);
 				autograph.setAttribute('y', cy+458.5*s);
 				autograph.setAttribute('width', 65*s);
@@ -1409,8 +1416,8 @@
 				// Lift the credits only; clamp against the badge on a short stage.
 				const dy = Math.min(lift, Math.max(0, creditsTop - cy - 544*s));
 				credits.setAttribute('transform', 'translate(0 ' + -dy + ')');
-				write(illustrator, metadata.illustrator ? '插画设计：'+metadata.illustrator : '', 62*s, h-116.25*s, 24, fade);
-				write(designer, author ? '关卡设计：'+author : '', 62*s, h-73*s, 24, fade);
+				write(illustrator, metadata.illustrator ? '插画设计：'+metadata.illustrator : '', 62*s, h-116.25*s, 24, detailAlpha * fade);
+				write(designer, author ? '关卡设计：'+author : '', 62*s, h-73*s, 24, detailAlpha * fade);
 			}
 		}
 		return { node: svg, paint, destroy: () => svg.remove() };
@@ -1448,9 +1455,9 @@
 			const w = geometry.width || container.clientWidth, h = geometry.height || container.clientHeight;
 			if (!(w > 0 && h > 0)) return;
 			const s = geometry.scale || (w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920)));
-			const p = elapsed === undefined ? 1 : Math.min(1, Math.max(0, Number(elapsed) || 0));
+			const p = elapsed === undefined ? 1 : Math.min(1, Math.max(0, (Number(elapsed) || 0) / WATCH_HUD_REVEAL_DURATION));
 			node.style.display = '';
-			node.style.opacity = String((1 - Math.cos(Math.PI * p)) / 2);
+			node.style.opacity = String(watchInOutSine(p));
 			const color = meta.hudColor || '#fff';
 			if (color !== lastColor) {
 				left.style.color = color;
@@ -4151,7 +4158,6 @@
 			this._watchIntroStarted = false;
 			if (!reachedEnd) this._watchFinished = false;
 			this._watchHud?.paint(false);
-			this._watchHudAt = null;
 			this.finishProgressScrub(this._progressScrub, true);
 			this._cancelStageContact?.();
 			this.isPlaying = false;
@@ -4611,11 +4617,12 @@
 
 		paintWatchDisplay() {
 			const phase = this._watchScrubVisual || this._watchPhase;
-			const showHud = this.watchOption('hud') && (this.isPlaying || this.isPaused) && (!phase || phase.type === 'outro' || phase.elapsed >= 1.3);
+			const revealStart = WATCH_INTRO - WATCH_HUD_REVEAL_LEAD;
+			const showHud = this.watchOption('hud') && (this.isPlaying || this.isPaused) &&
+				(!phase || phase.type === 'outro' || phase.elapsed >= revealStart);
 			if (!phase && !showHud) {
 				this._watchOverlay?.paint('hidden', 0);
 				this._watchHud?.paint(false);
-				this._watchHudAt = null;
 				return;
 			}
 			const stage = this.stage || this.container;
@@ -4648,13 +4655,14 @@
 					if (this._watchOverlay?.node?.parentNode === stage) stage.insertBefore(this._watchHud.node, this._watchOverlay.node);
 				}
 				place(this._watchHud.node);
-				this._watchHudAt ??= performance.now();
-				const time = phase?.type === 'intro' ? phase.elapsed - 1.3 :
-					phase?.type === 'outro' ? 1 : (performance.now() - this._watchHudAt) / 1000;
-				this._watchHud.paint(true, time, { ...meta, hudColor: accent }, { width, height });
+				// 片头至正片使用同一淡入时间轴；暂停、跳转或重绘不重新启动淡入。
+				const songTime = this._progressScrub?.time ?? (this.isPaused ? this.pauseTime : this.getCurrentTime());
+				const revealTime = phase?.type === 'intro' ? phase.elapsed - revealStart :
+					phase?.type === 'outro' ? WATCH_HUD_REVEAL_DURATION :
+					Math.max(0, Number(songTime) || 0) + (this.watchOption('intro') ? WATCH_HUD_REVEAL_LEAD : 0);
+				this._watchHud.paint(true, revealTime, { ...meta, hudColor: accent }, { width, height });
 			} else {
 				this._watchHud?.paint(false);
-				this._watchHudAt = null;
 			}
 			if (phase) {
 				this._watchOverlay ||= makeWatchOverlay(stage);
@@ -5559,6 +5567,18 @@
 				this.hideSongProgress();
 				return;
 			}
+			// 顶部进度条和底部信息用同一淡入曲线，但进度条只在正片开始后淡入。
+			const revealing = time < WATCH_HUD_REVEAL_DURATION && this.watchEligible();
+			const opacity = revealing ? String(watchInOutSine(time / WATCH_HUD_REVEAL_DURATION)) : '';
+			let transform = '';
+			if (revealing && time < .9 && !window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+				// 下滑越过目标 1.5px，再收回一次；只移动外轨，不干扰内层填充变换。
+				const offset = time < .55 ? -7 + 8.5 * watchInOutSine(time / .55) :
+					1.5 * (1 - watchInOutSine((time - .55) / .35));
+				transform = 'translateY(' + Math.round(offset * 100) / 100 + 'px)';
+			}
+			if (track.style.opacity !== opacity) track.style.opacity = opacity;
+			if (track.style.transform !== transform) track.style.transform = transform;
 			const fraction = Math.max(0, Math.min(1, time / this.audioDuration));
 			const ticks = Math.round(fraction * 10000);
 			const initial = this._songProgressTicks == null;
