@@ -1463,13 +1463,24 @@
 				left.style.color = color;
 				lastColor = color;
 			}
+			const sideWidth = geometry.pcSideWidth || 0;
+			const clip = geometry.hudClip;
+			const leftInset = (sideWidth ? 60 : 66.3183)*s + (clip?.left || 0);
+			const rightInset = (sideWidth ? 60 : 60.7493)*s + (clip?.right || 0);
+			// PC 与导出的角落布局一致；仅在底栏覆盖文字时向上留出空间。
+			const toolbarTop = Number.isFinite(geometry.controlsTop) ? geometry.controlsTop : h;
+			const baseline = sideWidth
+				? Math.max(60*s + (clip?.bottom || 0), Math.min(h - 100*s, h - toolbarTop + 12*s))
+				: Math.max(0, .218 * (.5*h - 480*s)) + (clip?.bottom || 0);
+			const leftRoom = sideWidth ? Math.max(0, sideWidth - leftInset - 18*s) : w*.46;
+			const rightRoom = sideWidth ? Math.max(0, sideWidth - rightInset - 18*s) : w*.33;
 			const ready = container.ownerDocument.fonts?.check('53px "rizline"') ?? true;
-			const data = [String(meta.title || ''), String(meta.artist || ''), String(meta.copyright || ''), w, h, s, ready];
+			const data = [String(meta.title || ''), String(meta.artist || ''), String(meta.copyright || ''),
+				w, h, s, ready, sideWidth, baseline, leftInset, rightInset];
 			if (last && data.every((v, i) => v === last[i])) return;
 			last = data;
-			const baseline = Math.max(0, .218 * (.5*h - 480*s));
-			const maxTitleWidth = Math.min(w*.46, 491.3633*s);
-			left.style.left = 66.3183*s + 'px';
+			const maxTitleWidth = Math.min(leftRoom, 491.3633*s);
+			left.style.left = leftInset + 'px';
 			left.style.bottom = baseline + 'px';
 			left.style.width = maxTitleWidth + 'px';
 			// Unity aligns each line to its own lower anchor. Unit line-height keeps CSS leading
@@ -1482,9 +1493,9 @@
 			title.style.lineHeight = '1';
 			copyright.style.fontSize = 24*s + 'px';
 			copyright.style.lineHeight = '1';
-			copyright.style.right = 60.7493*s + 'px';
+			copyright.style.right = rightInset + 'px';
 			copyright.style.bottom = baseline + 'px';
-			copyright.style.width = Math.min(w*.33,333.10168*s) + 'px';
+			copyright.style.width = Math.min(rightRoom,333.10168*s) + 'px';
 			title.textContent = data[0];
 			artist.textContent = data[1];
 			copyright.textContent = data[2];
@@ -1767,6 +1778,7 @@
 			// 解锁按钮 (悬浮，仅锁定时可见)
 			const unlockBtn = this.container.querySelector('.rizplayer-unlock-btn');
 			if (unlockBtn) {
+				this._unlockButton = unlockBtn;
 				unlockBtn.addEventListener('click', () => this.toggleLock());
 			}
 
@@ -4294,14 +4306,11 @@
 
 
 		watchEligible() {
-			return this.isCoarseInputDevice() && !this.pcMode && !this.exportMode;
+			return !!this._watchSettings && !this.exportMode;
 		}
 
 		watchOption(key) {
-			if (!this._watchOptions || this.exportMode) return false;
-			// 循环是播放偏好。手机旋转成 PC 版式时，已启用的循环仍然有效。
-			if (key === 'loop') return !!this._watchOptions.loop;
-			if (!this.watchEligible()) return false;
+			if (!this._watchOptions || !this.watchEligible()) return false;
 			if (key === 'intro' || key === 'outro') return !this._watchOptions.skip;
 			return !!this._watchOptions[key];
 		}
@@ -4354,7 +4363,7 @@
 
 		bindWatchSettings() {
 			const panel = this.container.querySelector('.rizplayer-drawer-panel');
-			if (!panel || !this.isCoarseInputDevice()) return;
+			if (!panel) return;
 			const keys = { skip: '跳过片头片尾', mirror: '水平翻转', hud: '底部信息' };
 			const preferenceKeys = [...Object.keys(keys), 'loop'];
 			const explicitChoices = values => Object.fromEntries(preferenceKeys
@@ -4368,7 +4377,12 @@
 			settings.hidden = true;
 			const title = document.createElement('div');
 			title.className = 'riz-watch-drawer-heading';
-			title.textContent = '播放设置';
+			const titleText = document.createElement('span'), dismiss = document.createElement('button');
+			titleText.textContent = '播放设置';
+			dismiss.type = 'button';
+			dismiss.className = 'riz-watch-drawer-dismiss';
+			dismiss.textContent = '关闭';
+			title.append(titleText, dismiss);
 			title.hidden = true;
 			panel.prepend(title);
 			const trigger = document.createElement('summary');
@@ -4396,17 +4410,28 @@
 				if (settings.open && document.activeElement === trigger) back.focus({ preventScroll: true });
 			});
 			const group = panel.parentElement;
+			const drawerButton = group?.querySelector('.rizplayer-drawer-btn');
+			dismiss.addEventListener('click', () => {
+				this.setControlPopup(null, { focus: drawerButton, immediate: true });
+				group?.classList.remove('open');
+				drawerButton?.focus({ preventScroll: true });
+			});
 			const onDrawer = () => {
 				if (!group?.classList.contains('open')) settings.open = false;
 				else this.layoutWatchSettings();
 			};
 			if (typeof MutationObserver === 'function' && group)
 				new MutationObserver(onDrawer).observe(group, { attributes: true, attributeFilter: ['class'] });
-			group?.querySelector('.rizplayer-drawer-btn')?.addEventListener('click', () => requestAnimationFrame(onDrawer));
+			drawerButton?.addEventListener('click', () => requestAnimationFrame(onDrawer));
 			window.addEventListener('resize', onDrawer);
+			window.addEventListener('scroll', event => { if (event.target !== panel) onDrawer(); }, { passive: true, capture: true });
 			window.visualViewport?.addEventListener('resize', onDrawer);
 			window.visualViewport?.addEventListener('scroll', onDrawer, { passive: true });
-			if (typeof ResizeObserver === 'function') new ResizeObserver(onDrawer).observe(this.container);
+			if (typeof ResizeObserver === 'function') {
+				const observer = new ResizeObserver(onDrawer);
+				observer.observe(this.container);
+				if (group) observer.observe(group);
+			}
 			const write = (input, key) => {
 				this._watchOptions[key] = input.checked;
 				// 保存明确选择，修改其他设置时不把默认值一起写入。
@@ -4502,13 +4527,24 @@
 			if (!ui || !this.watchEligible() || !ui.group?.classList.contains('open')) return;
 			const player = parent.getBoundingClientRect(), edge = ui.group.getBoundingClientRect();
 			const viewport = window.visualViewport;
-			const left = Math.max(player.left, viewport?.offsetLeft || 0);
-			const right = Math.min(player.right, (viewport?.offsetLeft || 0) + (viewport?.width || innerWidth));
-			const top = Math.max(player.top, viewport?.offsetTop || 0);
+			const viewLeft = viewport?.offsetLeft || 0, viewTop = viewport?.offsetTop || 0;
+			const left = Math.max(player.left, viewLeft);
+			const right = Math.min(player.right, viewLeft + (viewport?.width || window.innerWidth));
+			const top = Math.max(player.top, viewTop);
+			const bottom = Math.min(player.bottom, viewTop + (viewport?.height || window.innerHeight));
 			const width = Math.min(272, Math.max(0, right - left - 16));
 			const wantedRight = Math.min(Math.max(edge.right, left + width + 8), right - 8);
+			const upper = Math.min(edge.top, bottom), lower = Math.max(edge.bottom, top);
+			const above = Math.max(0, upper - top - 16), below = Math.max(0, bottom - lower - 16);
+			const space = Math.max(0, bottom - top - 16);
+			const compact = Math.max(above, below) < 104 && space >= Math.max(above, below) + 24;
+			const down = !compact && above < 168 && below > above;
+			const offset = compact ? top + 8 - edge.top : down ? lower - edge.bottom : edge.top - upper;
+			ui.panel.classList.toggle('riz-watch-drawer-compact', compact);
+			ui.panel.classList.toggle('riz-watch-drawer-below', down);
 			ui.panel.style.setProperty('--riz-watch-drawer-width', width + 'px');
-			ui.panel.style.setProperty('--riz-watch-drawer-space', Math.max(0, edge.top - top - 15) + 'px');
+			ui.panel.style.setProperty('--riz-watch-drawer-space', (compact ? space : down ? below : above) + 'px');
+			ui.panel.style.setProperty('--riz-watch-drawer-offset', offset + 'px');
 			ui.panel.style.setProperty('--riz-watch-drawer-shift', (edge.right - wantedRight) + 'px');
 		}
 
@@ -4716,10 +4752,50 @@
 			const height = Math.min(box.height, box.width / aspect);
 			if (!(width > 0 && height > 0)) return;
 			const anchor = this.getFullscreenContentBox(stage);
+			const overlayLeft = box.x + (box.width - width) / 2;
+			const overlayTop = box.y + (box.height - height) / 2;
 			// Positioned children start at the padding edge, not the content edge.
-			const left = box.x + (box.width - width) / 2 - anchor.x + anchor.left + (Number(stage.scrollLeft) || 0);
-			const top = box.y + (box.height - height) / 2 - anchor.y + anchor.top + (Number(stage.scrollTop) || 0);
+			const left = overlayLeft - anchor.x + anchor.left + (Number(stage.scrollLeft) || 0);
+			const top = overlayTop - anchor.y + anchor.top + (Number(stage.scrollTop) || 0);
 			const layout = { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' };
+			const geometry = { width, height };
+			const wide = this.pcMode && width > height;
+			const controls = this._controlsWrapper;
+			if (wide) {
+				// 使用整个 PC 合成画面的外框。离屏谱面只用于确定两侧可放文字的宽度。
+				const field = this.gameCanvas;
+				const fieldAspect = field?.width > 0 && field.height > 0 ? field.width / field.height : GAME_REFERENCE_ASPECT;
+				geometry.scale = height / 1080;
+				geometry.pcSideWidth = Math.max(0, (width - height * fieldAspect) / 2);
+			}
+			if (showHud) {
+				// 内嵌画布可能被播放器裁掉一截。文字按可见边缘落位，片头遮罩仍按原画布画。
+				const hudClip = { left: 0, right: 0, bottom: 0 };
+				const intersect = rect => {
+					if (wide) {
+						hudClip.left = Math.max(hudClip.left, rect.x - (rect.left || 0) - overlayLeft);
+						hudClip.right = Math.max(hudClip.right, overlayLeft + width - rect.x - rect.width - (rect.right || 0));
+					}
+					hudClip.bottom = Math.max(hudClip.bottom, overlayTop + height - rect.y - rect.height - (rect.bottom || 0));
+				};
+				intersect(anchor);
+				if (this.container && stage !== this.container && !this._mobileFillOverflowStyles) {
+					intersect(this.getFullscreenContentBox(this.container));
+				}
+				geometry.hudClip = hudClip;
+			}
+			if (controls && !this.isLocked && (this.isPaused || this.controlsVisible) &&
+				(wide || (phase?.type === 'intro' && this.isCoarseInputDevice()))) {
+				const overlaps = bounds => bounds?.height > 0 && bounds.width > 0 && bounds.bottom > overlayTop &&
+					bounds.top < overlayTop + height && bounds.right > overlayLeft && bounds.left < overlayLeft + width;
+				const wrapper = controls.getBoundingClientRect();
+				if (overlaps(wrapper)) {
+					// PC 优先避开实际控件，而不是它上方的装饰渐变。
+					const activeBounds = wide ? [this.progressSlider?.parentElement, this._inlineControlRow]
+						.map(el => el?.getBoundingClientRect()).filter(overlaps) : [];
+					geometry.controlsTop = (activeBounds.length ? Math.min(...activeBounds.map(r => r.top)) : wrapper.top) - overlayTop;
+				}
+			}
 			const place = node => {
 				for (const [property, value] of Object.entries(layout)) {
 					if (node.style[property] !== value) node.style[property] = value;
@@ -4743,26 +4819,15 @@
 				const revealTime = phase?.type === 'intro' ? phase.elapsed - revealStart :
 					phase?.type === 'outro' ? WATCH_HUD_REVEAL_DURATION :
 					Math.max(0, Number(songTime) || 0) + (this.watchOption('intro') ? WATCH_HUD_REVEAL_LEAD : 0);
-				this._watchHud.paint(true, revealTime, { ...meta, hudColor: accent }, { width, height });
+				this._watchHud.paint(true, revealTime, { ...meta, hudColor: accent }, geometry);
 			} else {
 				this._watchHud?.paint(false);
 			}
 			if (phase) {
 				this._watchOverlay ||= makeWatchOverlay(stage);
 				place(this._watchOverlay.node);
-				const controls = this._controlsWrapper;
-				let controlsTop;
-				if (phase.type === 'intro' && this.isCoarseInputDevice() && !this.isLocked && controls &&
-					(this.isPaused || this.controlsVisible)) {
-					const bounds = controls.getBoundingClientRect();
-					const overlayTop = box.y + (box.height - height) / 2;
-					const overlayLeft = box.x + (box.width - width) / 2;
-					if (bounds.height && bounds.width && bounds.bottom > overlayTop &&
-					    bounds.top < overlayTop + height && bounds.right > overlayLeft &&
-					    bounds.left < overlayLeft + width) controlsTop = bounds.top - overlayTop;
-				}
 				this._watchOverlay.paint(phase.type, phase.elapsed,
-					{ ...displayMeta, accent }, { width, height, ...this._watchMasks, controlsTop });
+					{ ...displayMeta, accent }, { ...this._watchMasks, ...geometry });
 			} else this._watchOverlay?.paint('hidden', 0);
 		}
 
@@ -4788,6 +4853,7 @@
 			const artwork = this._watchCoverEntry;
 			const limit = type === 'intro' ? WATCH_INTRO : WATCH_OUTRO;
 			const phase = this._watchPhase = { type, chart: this.chart,
+				naturalEnd: type === 'outro' && options.naturalEnd === true,
 				elapsed: Math.max(0, Math.min(limit, options.elapsed || 0)), last: null, raf: null,
 				coverWaitUntil: !options.paused && options.primeAudio !== false && type === 'intro' && artwork?.state === 'pending' ?
 					performance.now() + 240 : 0 };
@@ -4856,6 +4922,21 @@
 			const paused = this.isPaused;
 			this.cancelWatchPhase();
 			if (phase.type === 'outro') {
+				// 只有正片自然结束产生的退场才有资格继续下一轮。
+				if (phase.naturalEnd && this.watchOption('loop')) {
+					if (this.beginWatchPhase('intro', { paused, primeAudio: false })) return;
+					if (!paused) this.restart(true);
+					else {
+						// 暂停退场时改为跳过动画，下一轮仍保持暂停。
+						this.pauseTime = 0;
+						if (this.html5Audio) this.html5Audio.currentTime = 0;
+						this.initRenderObjects();
+						this.updateWatchPlaybackProgress(0, true);
+						this.updateWatchMarkers();
+						this.render(0);
+					}
+					return;
+				}
 				this._watchFinished = true;
 				this.stop(true, true);
 				return;
@@ -4870,11 +4951,9 @@
 		handleWatchNaturalEnd() {
 			if (this._watchPhase || this._progressScrub) return;
 			this._watchPlaybackTicket = null;
-			if (this.watchOption('loop')) {
-				this.restart(true);
-			} else if (!this.beginWatchPhase('outro')) {
-				this.stop(true);
-			}
+			if (this.beginWatchPhase('outro', { naturalEnd: true })) return;
+			if (this.watchOption('loop')) this.restart(true);
+			else this.stop(true);
 		}
 
 
@@ -5059,6 +5138,7 @@
 				this.showControls();
 			}
 			this.container.classList.toggle('rizplayer-owned-fullscreen', owned);
+			this.layoutInlineUnlockButton();
 			this._cancelStageContact?.();
 			if (release) {
 				// 仅结束在移动全屏内建立的锁；内嵌状态中原有的锁不归全屏所有。
@@ -5870,8 +5950,28 @@
 			this._inlineControlFrame = requestAnimationFrame(() => {
 				this._inlineControlFrame = null;
 				this.layoutInlineControls();
+				this.layoutInlineUnlockButton();
 				this.layoutSingleRowToolbar();
 			});
+		}
+
+		layoutInlineUnlockButton() {
+			const button = this._unlockButton;
+			if (!button) return;
+			const property = '--rizplayer-inline-unlock-shift';
+			const anchor = this.isLocked && !this.isOwnedFullscreen() ? button.offsetParent : null;
+			let shift = 0;
+			if (anchor && anchor !== this.container && this.container.contains(anchor)) {
+				const bottom = el => el.getBoundingClientRect().bottom -
+					(Number.parseFloat(window.getComputedStyle(el).getPropertyValue('border-bottom-width')) || 0);
+				// 窄屏比例栏会占用表格行高度；舞台底边可能比播放器的裁切边还低。
+				shift = Math.max(0, bottom(anchor) - bottom(this.container));
+			}
+			const value = Number.isFinite(shift) && shift > 0.5 ? Math.ceil(shift) + 'px' : '';
+			if (button.style.getPropertyValue(property) !== value) {
+				if (value) button.style.setProperty(property, value);
+				else button.style.removeProperty(property);
+			}
 		}
 
 		layoutInlineControls() {
@@ -6203,6 +6303,7 @@
 			this.setFullscreenStyles(this.canvas, {
 				...independentBox, width: w + 'px', height: h + 'px',
 				top: y + 'px', left: x + 'px', right: 'auto', bottom: 'auto',
+				scale: this.watchOption('mirror') ? '-1 1' : 'none',
 				...(customAspect ? {
 					'padding-top': '0', 'padding-right': '0', 'padding-bottom': '0', 'padding-left': '0',
 					'border-top-width': '0', 'border-right-width': '0', 'border-bottom-width': '0', 'border-left-width': '0'
@@ -6283,6 +6384,7 @@
 
 			// 更新界面
 			this.container.classList.toggle('locked', this.isLocked);
+			this.layoutInlineUnlockButton();
 			if (this._controlsWrapper) this._controlsWrapper.inert = this.isLocked;
 			this.updateLockedChartInput?.();
 			this.syncPreviewCursor();
@@ -6338,6 +6440,7 @@
 			if (!this.container.classList.contains('show-controls')) {
 				this.container.classList.add('show-controls');
 				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
+				else if (this.pcMode && this._watchHud) this.scheduleWatchGeometry();
 			}
 			if ((this.isPlaying || this._watchControlsAtEnd) && !this.isPaused &&
 				!this._progressScrub && !this._openControlPopup && !this._controlsKeyboardFocus?.()) {
@@ -6378,6 +6481,7 @@
 			if (this.container.classList.contains('show-controls')) {
 				this.container.classList.remove('show-controls');
 				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
+				else if (this.pcMode && this._watchHud) this.scheduleWatchGeometry();
 			}
 		}
 

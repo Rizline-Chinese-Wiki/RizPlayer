@@ -102,7 +102,7 @@ td.rizplayer-diff-bar {
 /* Floating unlock button */
 .rizplayer-unlock-btn {
 	position: absolute;
-	bottom: 20px;
+	bottom: calc(20px + var(--rizplayer-inline-unlock-shift, 0px));
 	right: 20px;
 	z-index: 100;
 	width: 44px;
@@ -132,6 +132,10 @@ td.rizplayer-diff-bar {
 
 .rizplayer-container.locked .rizplayer-unlock-btn {
 	display: flex;
+}
+
+.rizplayer-container.locked:not(.rizplayer-owned-fullscreen) .rizplayer-unlock-btn {
+	transition-property: background-color, color;
 }
 
 /* Lock indicator */
@@ -836,7 +840,7 @@ td.rizplayer-diff-bar {
 	.rizplayer-unlock-btn {
 		width: 40px;
 		height: 40px;
-		bottom: 15px;
+		bottom: calc(15px + var(--rizplayer-inline-unlock-shift, 0px));
 		right: 15px;
 		border-radius: 10px;
 	}
@@ -1496,7 +1500,7 @@ canvas.rizplayer-locked-fullscreen-surface {
 .riz-watch-markers :is(button, .riz-watch-marker) { top: 0; transform: translate(-50%, -100%); width: 28px; height: 22px; }
 .riz-watch-markers :is(button, .riz-watch-marker)::before { top: auto; bottom: 2px; transform: translateX(-50%); }
 
-/* 手机播放器设置：版块独立滚动，旧版桌面面板不变。 */
+/* 各版式共用设置抽屉，内容在播放器可见区域内滚动。 */
 .rizplayer-drawer-panel:has(> .riz-watch-settings:not([hidden])) {
 	box-sizing: border-box;
 	inline-size: var(--riz-watch-drawer-width, min(272px, calc(100vw - 16px)));
@@ -1507,6 +1511,7 @@ canvas.rizplayer-locked-fullscreen-surface {
 	scrollbar-width: thin;
 	scrollbar-color: #6c7070 transparent;
 	right: var(--riz-watch-drawer-shift, 0px);
+	bottom: calc(100% + var(--riz-watch-drawer-offset, 0px));
 	margin-bottom: 8px;
 	padding: 0 10px 6px;
 	border: 1px solid #454747;
@@ -1686,3 +1691,30 @@ canvas.rizplayer-locked-fullscreen-surface {
 @media (pointer: fine) and (hover: hover) {
 	.riz-watch-marker:focus-visible::after, .riz-watch-marker:hover::after { content: attr(aria-label); }
 }
+
+/* Keep the drawer within the visible article even on a shallow or partially scrolled player. */
+.rizplayer-drawer-panel.riz-watch-drawer-below:has(> .riz-watch-settings:not([hidden])) {
+	top: calc(100% + var(--riz-watch-drawer-offset, 0px));
+	bottom: auto;
+	margin-top: 8px;
+	margin-bottom: 0;
+}
+.rizplayer-drawer-panel.riz-watch-drawer-compact:has(> .riz-watch-settings:not([hidden])) {
+	top: var(--riz-watch-drawer-offset, 0px);
+	bottom: auto;
+	margin-block: 0;
+}
+.riz-watch-drawer-dismiss { display: none; }
+.riz-watch-drawer-compact .riz-watch-drawer-heading { justify-content: space-between; }
+.riz-watch-drawer-compact .riz-watch-drawer-dismiss {
+	display: inline-block;
+	min-height: 32px;
+	padding: 0 9px;
+	border: 0;
+	border-radius: 6px;
+	background: #363939;
+	color: #f4f4f4;
+	font: inherit;
+	cursor: pointer;
+}
+.riz-watch-drawer-dismiss:focus-visible { outline: 2px solid #eeefef; }
