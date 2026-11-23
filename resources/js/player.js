@@ -1,13 +1,17 @@
 /**
- * RizPlayer - MediaWiki
- * 参考(https://github.com/CHCAT1320/ch-rzl)
- *写的很烂请谨慎参考
+ * RizPlayer - MediaWiki 谱面播放器
+ * 参考 ch-rzl 项目移植 (https://github.com/CHCAT1320/ch-rzl)
+ *
  * @version 2.0.2
  * @license MIT
  */
 
 (function() {
 	'use strict';
+
+	// ============================================================
+	// 1. 缓动函数
+	// ============================================================
 	const { pow, sin, cos, PI, sqrt } = Math;
 
 	function linear(x) {
@@ -86,41 +90,87 @@
 		return 1 - cos((x * PI) / 2);
 	}
 
-	function easeInOutSine(x) {
-		return -(cos(PI * x) - 1) / 2;
-	}
-
-	// 缓动函数数组
+	// ============================================================
+	// 移动版 InLevel.GetEase 表中的谱面缓动编号。
+	// UI 动画的 TweenInfo 使用另一套编号。
+	// ============================================================
 	const easeFuncs = [
-		linear,          // 0: Liner (Linear)
-		easeInSine,      // 1: InSine
-		easeOutSine,     // 2: OutSine
-		easeInOutSine,   // 3: InOutSine
-		easeInQuad,      // 4: InQuad
-		easeOutQuad,     // 5: OutQuad
-		easeInOutQuad,   // 6: InOutQuad
-		easeInCubic,     // 7: InCubic
-		easeOutCubic,    // 8: OutCubic
-		easeInOutCubic,  // 9: InOutCubic
-		easeInQuart,     // 10: InQuart
-		easeOutQuart,    // 11: OutQuart
-		easeInOutQuart,  // 12: InOutQuart
-		easeZero,        // 13: Zero
-		easeOne,         // 14: One
-		easeInCirc,      // 15: InCirc
-		easeOutCirc,     // 16: OutCirc
-		function(x) { return x < 0.5 ? (1 - sqrt(1 - 4*x*x))/2 : (1 + sqrt(1 - pow(2-2*x, 2)))/2; }, // 17: InOutCirc
-		easeInQuint      // 18: InQuint
+		linear,          // 0
+		easeInQuad,      // 1
+		easeOutQuad,     // 2
+		easeInOutQuad,   // 3
+		easeInCubic,     // 4
+		easeOutCubic,    // 5
+		easeInOutCubic,  // 6
+		easeInQuart,     // 7
+		easeOutQuart,    // 8
+		easeInOutQuart,  // 9
+		easeInQuint,     // 10
+		easeOutQuint,    // 11
+		easeInOutQuint,  // 12
+		easeZero,        // 13
+		easeOne,         // 14
+		easeInCirc,      // 15
+		easeOutCirc,     // 16
+		easeOutSine,     // 17
+		easeInSine      // 18
 	];
 
+	// ============================================================
 	// 游戏常量
-	const GAME_LINE_WIDTH = 0.045;    // LineWidthControl.LineWidth 常量 (世界单位)
-	const GAME_VIEW_EDGE = 3.3125;    // X 轴剔除半宽 (来自 NoteJudgeControl)
-	const LINE_W_BASE = GAME_LINE_WIDTH * 360 / (GAME_VIEW_EDGE * 2); // 在 360px 画布上约 2.45 px
+	// ============================================================
+	const GAME_LINE_WIDTH = 0.045;
+	const CAMERA_HEIGHT = 10;
+	const GAME_SCENE_WIDTH = 5.625;
+	const GAME_REFERENCE_ASPECT = GAME_SCENE_WIDTH / CAMERA_HEIGHT;
+	const GAME_MAX_ASPECT = 18 / 29;
+	// 第 5 场景的 Tap/Drag 贴图矩形、PPU 和子节点 XY 缩放。
+	const TAP_BACKGROUND_WORLD_DIAMETER = 0.48;
+	const TAP_CORE_WORLD_DIAMETER = (512 / 100) * 0.05203125;
+	const DRAG_SPRITE_WORLD_DIAMETER = 0.60;
+	// Hold 头的三个同心贴图节点：外底、外底子节点的黑圆、根节点的白圆。
+	const HOLD_HEAD_BACKGROUND_DIAMETER = 0.48;
+	const HOLD_HEAD_BLACK_DIAMETER = 0.3264;
+	const HOLD_HEAD_WHITE_DIAMETER = 0.2304;
+	// Hold 条身中间 .192 世界单位，两道独立黑边分别为中段宽度的 1/4。
+	const HOLD_STRIP_WORLD_WIDTH = 0.192;
+	const JUDGE_WORLD_Y = -2.4;
+	// 判定环：在高度 1600px、纵跨 10 世界单位的场景中，1 倍缩放时约宽 100px。
+	const JUDGE_RING_WORLD_DIAMETER = 0.625;
+	const MAX_PREVIEW_PIXELS = 1920 * 1080;
+	// 「填充」全屏按实测 CSS 视口比例绘制；
+	// 画布像素取整与 DPR、像素预算限额不改变这个比例。
+	const nativeFullscreenAspect = new WeakMap();
+	const getSceneAspect = canvas => nativeFullscreenAspect.get(canvas) ?? canvas.width / canvas.height;
 
+	// 第 5 场景的正交相机占满视口。UIControl 按宽高比缩放场景，最宽钳制到平板上限；
+	// 比例超过 9:16 时也会把场景向下移。
+	function getSceneScale(canvas) {
+		return Math.min(getSceneAspect(canvas), GAME_MAX_ASPECT) / GAME_REFERENCE_ASPECT;
+	}
+
+	function getSceneUnit(canvas) {
+		return canvas.height * getSceneScale(canvas) / CAMERA_HEIGHT;
+	}
+
+	function getSceneOriginY(canvas) {
+		const extraAspect = Math.max(0, Math.min(getSceneAspect(canvas), GAME_MAX_ASPECT) - GAME_REFERENCE_ASPECT);
+		return canvas.height * (0.5 + extraAspect * (64 / 9) / CAMERA_HEIGHT);
+	}
+
+	function getPlayfieldWidth(canvas) {
+		return GAME_SCENE_WIDTH * getSceneUnit(canvas);
+	}
+
+	function getLineWidth(canvas, scale) {
+		return Math.max(0.5, GAME_LINE_WIDTH * getSceneUnit(canvas) * scale);
+	}
+
+	// ============================================================
 	// 缓动表 (预计算查表优化)
 	// 为性能匹配游戏的 GetEase / EaseInfor 结构
-	const EASE_SAMPLES = 1000;
+	// ============================================================
+	const EASE_SAMPLES = 100;
 	const easeTable = [];
 
 	function initEaseTable() {
@@ -133,30 +183,51 @@
 			}
 			easeTable[i] = table;
 		}
-		// console.log("缓动表已初始化");
+		// console.log("Ease table initialized");
 	}
 
+	// 立即初始化
 	initEaseTable();
 
+	// ============================================================
 	// 贴图系统 (与模拟器保持一致)
 	// 加载游戏贴图以实现精确渲染
+	// ============================================================
 	const TEX_NAMES = [
 		'NoteBackground','Circle','CircleSplit','project_tl_drag',
 		'Ring_40px','side','cross','Soft','Border100','Border110','BorderAP',
 		'HoldLine512px','Square','HitFX'
 	];
 
-	// 原始 HitFx 动画以 60 FPS 播放 HitFX_00001..HitFX_00040。
+	// HitFx 动画以 60 FPS 播放 HitFX_00001..HitFX_00040。
 	const HITFX_ATLAS_FRAME_SIZE = 256;
 	const HITFX_ATLAS_COLUMNS = 7;
 	const HITFX_FRAME_FIRST = 1;
 	const HITFX_FRAME_LAST = 40;
 	const HITFX_FPS = 60;
-	const HITFX_DURATION = 2 / 3;
-	const HITFX_SIZE_PX = 96;
-	const BAD_HITFX_SIZE_PX = 136;
+	const HITFX_DURATION = 0.550000011920929; // Hit/Max/Bad 回收间隔。
+	const HITFX_FALLBACK_ANIMATION_DURATION = HITFX_FRAME_LAST / HITFX_FPS;
+	// HitFx 帧统一 655px / 576 PPU；两种命中共享 1.55 子节点缩放。
+	const HITFX_SPRITE_WORLD_SIZE = 655 / 576;
+	const HITFX_PREFAB_SCALE = 1.55;
+	const BAD_HITFX_PREFAB_SCALE = 2.2;
 	const HITFX_PARTICLE_LIFETIME = 0.5;
+	const HITFX_PARTICLE_INTERVAL = 0.01;
+	const HITFX_PARTICLE_COUNT = 5;
+	const HITFX_PARTICLE_FADE_HOLD = 32768 / 65535;
+	const HITFX_PARTICLE_SIZE_HOLD = 0.5004164;
+	const HITFX_PARTICLE_SIZE_END_SLOPE = -4.257264;
+	const HITFX_PARTICLE_TIME_EPSILON = 1e-9;
+	const HITFX_PARTICLE_TINT_SIZE = 128;
+	const HITFX_MOTION_FRAME = 1 / 60;
+	const HITFX_MOTION_MAX_STEP = 0.03;
+	const HITFX_MOTION_SPEED_MIN = 3;
+	const HITFX_MOTION_SPEED_RANGE = 5;
+	const HITFX_MOTION_SPEED_BINS = 64;
+	const HITFX_MOTION_RADIUS = 0.20;
+	const HITFX_MOTION_INNER_RADIUS_SQUARED = 0.64;
 
+	// 离屏画布：给白色贴图着色
 	const _tintCanvas = document.createElement('canvas');
 	const _tintCtx = _tintCanvas.getContext('2d');
 	const _tintCache = new Map();
@@ -164,21 +235,10 @@
 	const TINT_CACHE_PIXEL_LIMIT = 4 * 1024 * 1024;
 	let _nextTintImageId = 1;
 	let _tintCachePixels = 0;
-	function tintImg(img, color, w, h) {
-		if (_tintCanvas.width !== w) _tintCanvas.width = w;
-		if (_tintCanvas.height !== h) _tintCanvas.height = h;
-		_tintCtx.clearRect(0, 0, w, h);
-		_tintCtx.globalAlpha = 1;
-		_tintCtx.globalCompositeOperation = 'source-over';
-		_tintCtx.drawImage(img, 0, 0, w, h);
-		_tintCtx.globalCompositeOperation = 'source-atop';
-		// 始终以完全不透明的方式着色；透明度使用 ctx.globalAlpha
-		_tintCtx.fillStyle = `rgb(${color.r||0},${color.g||0},${color.b||0})`;
-		_tintCtx.fillRect(0, 0, w, h);
-		_tintCtx.globalCompositeOperation = 'source-over';
-		return _tintCanvas;
-	}
 
+	// 缓存音符、侧遮罩等大尺寸且反复着色的贴图。挑战主题只会
+	// 重用少量固定颜色，复用结果可省去逐帧的整张贴图合成，
+	// 不改变渲染像素。
 	function tintImgCached(img, color, w, h) {
 		let imageId = _tintImageIds.get(img);
 		if (!imageId) {
@@ -220,50 +280,278 @@
 		return canvas;
 	}
 
+	const _holdHeadTextureReadable = new WeakMap();
+	const _holdHeadBlackCircle = new WeakMap();
+
+	function canReadHoldHeadTexture(tex) {
+		const cached = _holdHeadTextureReadable.get(tex);
+		if (cached !== undefined) return cached;
+		let readable = false;
+		try {
+			const probe = document.createElement('canvas');
+			probe.width = probe.height = 1;
+			const ctx = probe.getContext('2d');
+			ctx.drawImage(tex, 0, 0, 1, 1);
+			ctx.getImageData(0, 0, 1, 1);
+			readable = true;
+		} catch (_) {}
+		// 只测一次，防止只能显示的跨域图片污染导出的主画布。
+		_holdHeadTextureReadable.set(tex, readable);
+		return readable;
+	}
+
+	function getHoldHeadBlackCircle(white) {
+		let black = _holdHeadBlackCircle.get(white);
+		if (black !== undefined) return black;
+		try {
+			black = document.createElement('canvas');
+			black.width = Math.min(512, white.naturalWidth);
+			black.height = Math.min(512, white.naturalHeight || white.naturalWidth);
+			const ctx = black.getContext('2d');
+			ctx.drawImage(white, 0, 0, black.width, black.height);
+			ctx.globalCompositeOperation = 'source-atop';
+			ctx.fillStyle = 'black';
+			ctx.fillRect(0, 0, black.width, black.height);
+			ctx.globalCompositeOperation = 'source-over';
+		} catch (_) { black = null; }
+		_holdHeadBlackCircle.set(white, black);
+		return black;
+	}
+
+	// HoldLine512px 只用左上角的 512×64；顶部透明，接近音符头的一端不透明。
+	const HOLD_STRIP_SOURCE_W = 512;
+	const HOLD_STRIP_SOURCE_H = 64;
+	const HOLD_STRIP_PALETTE_LIMIT = 16;
+	const _holdStripCache = new WeakMap();
+
+	function tintHoldStrip(tex, rgb, checkReadable = false) {
+		const canvas = document.createElement('canvas');
+		const w = HOLD_STRIP_SOURCE_W, h = HOLD_STRIP_SOURCE_H;
+		canvas.width = w;
+		canvas.height = h;
+		const ctx = canvas.getContext('2d');
+		ctx.drawImage(tex, 0, 0, w, h, 0, 0, w, h);
+		if (checkReadable) {
+			// 个别跨域贴图只能显示，无法编码；不要让它污染导出画布。
+			try { ctx.getImageData(0, 0, 1, 1); } catch (_) { return null; }
+		}
+		ctx.globalCompositeOperation = 'source-atop';
+		ctx.fillStyle = '#' + rgb.toString(16).padStart(6, '0');
+		ctx.fillRect(0, 0, w, h);
+		ctx.globalCompositeOperation = 'source-over';
+		return canvas;
+	}
+
+	const holdStripChannel = v => Math.max(0, Math.min(255, Math.round(v || 0)));
+
+	function getHoldStripState(tex) {
+		let state = _holdStripCache.get(tex);
+		if (state === false) return null;
+		if (!state) {
+			const edge = tintHoldStrip(tex, 0, true);
+			if (!edge) {
+				_holdStripCache.set(tex, false);
+				return null;
+			}
+			state = { edge, palettes: new Map() };
+			_holdStripCache.set(tex, state);
+		}
+		return state;
+	}
+
+	function getHoldStripLayers(tex, color) {
+		const state = getHoldStripState(tex);
+		if (!state) return null;
+		const key = (holdStripChannel(color.r) << 16) | (holdStripChannel(color.g) << 8) | holdStripChannel(color.b);
+		let layers = state.palettes.get(key);
+		if (!layers) {
+			// 仅换色时生成固定大小的贴图，不随长条长度或画布分辨率重新分配。
+			layers = { edge: state.edge, body: key ? tintHoldStrip(tex, key) : state.edge };
+			state.palettes.set(key, layers);
+			if (state.palettes.size > HOLD_STRIP_PALETTE_LIMIT) {
+				state.palettes.delete(state.palettes.keys().next().value);
+			}
+		}
+		return layers;
+	}
+
 	function tintAtlasFrame(img, frameIndex, color) {
 		const frameSize = HITFX_ATLAS_FRAME_SIZE;
 		const safeFrame = Math.max(HITFX_FRAME_FIRST, Math.min(HITFX_FRAME_LAST, frameIndex));
 		const sx = (safeFrame % HITFX_ATLAS_COLUMNS) * frameSize;
 		const sy = Math.floor(safeFrame / HITFX_ATLAS_COLUMNS) * frameSize;
 
-		if (_tintCanvas.width !== frameSize) _tintCanvas.width = frameSize;
-		if (_tintCanvas.height !== frameSize) _tintCanvas.height = frameSize;
-		_tintCtx.clearRect(0, 0, frameSize, frameSize);
+		return tintHitRegion(img, sx, sy, frameSize, frameSize, frameSize, color);
+	}
+
+	function tintHitRegion(img, sx, sy, sw, sh, size, color) {
+		// 粒子也复用 HitFX 图集的临时画布，只重绘左上角，不另建画布或缓存。
+		if (_tintCanvas.width !== HITFX_ATLAS_FRAME_SIZE) _tintCanvas.width = HITFX_ATLAS_FRAME_SIZE;
+		if (_tintCanvas.height !== HITFX_ATLAS_FRAME_SIZE) _tintCanvas.height = HITFX_ATLAS_FRAME_SIZE;
+		_tintCtx.clearRect(0, 0, size, size);
 		_tintCtx.globalAlpha = 1;
 		_tintCtx.globalCompositeOperation = 'source-over';
-		_tintCtx.drawImage(img, sx, sy, frameSize, frameSize, 0, 0, frameSize, frameSize);
+		_tintCtx.drawImage(img, sx, sy, sw, sh, 0, 0, size, size);
 		_tintCtx.globalCompositeOperation = 'source-atop';
 		_tintCtx.fillStyle = `rgb(${color.r||0},${color.g||0},${color.b||0})`;
-		_tintCtx.fillRect(0, 0, frameSize, frameSize);
+		_tintCtx.fillRect(0, 0, size, size);
 		_tintCtx.globalCompositeOperation = 'source-over';
 		return _tintCanvas;
 	}
 
 	function getEaseValue(easeType, progress) {
-		// 将进度钳制到 [0,1]
-		if (progress <= 0) return 0;
-		if (progress >= 1) return 1;
-		
-		const type = (easeType >= 0 && easeType < easeTable.length) ? easeType : 0;
-		const table = easeTable[type];
-		
-		// 将进度映射为索引
-		const pos = progress * EASE_SAMPLES;
-		const index = Math.floor(pos);
-		const frac = pos - index;
-		
-		// 在采样点之间做线性插值以保证平滑
-		return table[index] + (table[index + 1] - table[index]) * frac;
+		const type = easeType >= 0 && easeType < easeTable.length ? easeType : 0;
+		const table = easeTable[type] || easeTable[0];
+		if (!(progress > 0)) return table[0];
+		if (progress >= 1) return table[EASE_SAMPLES];
+
+		const position = progress * EASE_SAMPLES;
+		const index = Math.floor(position);
+		const fraction = position - index;
+		return table[index] + (table[index + 1] - table[index]) * fraction;
 	}
 
-	// 安全的缓动函数获取器 —— 现在使用查表！
-	function getEaseFunc(easeType) {
-		return function(progress) {
-			return getEaseValue(easeType, progress);
-		};
+	// 静态线段按局部 XY 预计算，动态线段使用当前世界 XYZ。
+	// 两种都在同一张 0–100 缓动表上按步长取样。
+
+	const nativeF32 = Math.fround;
+
+	// 第 5 场景的透明 SpriteRenderer：从 +Z 到 −Z 绘制，不写入深度。
+	const NOTE_HOLD_BACK = 0, NOTE_HOLD_EDGE = 1, NOTE_HOLD_BODY = 2, NOTE_HOLD_BLACK = 3, NOTE_HOLD_WHITE = 4;
+	const NOTE_TAP_BACK = 5, NOTE_TAP_OUT = 6, NOTE_TAP_IN = 7, NOTE_DRAG = 8;
+	const NOTE_PART_DEPTH = [2e-5, 1e-5, 0, -1e-5, -2e-5, 0, -.01, -.02, 0].map(nativeF32);
+	const NOTE_TYPE_DEPTH = [0, 1, 2].map(type => nativeF32(nativeF32(type * nativeF32(.05)) - .5));
+	const NOTE_CAMERA_Z = -10;
+	const NATIVE_HOLD_HEAD_TAIL_SECONDS = .25;
+	const REAR_OUT_DEPTH = nativeF32(NOTE_CAMERA_Z - nativeF32(.4));
+	const REAR_IN_DEPTH = nativeF32(NOTE_CAMERA_Z - nativeF32(nativeF32(.4) - nativeF32(.1)));
+	const REAR_COVERS = [{ y: JUDGE_WORLD_Y, top: false }];
+
+	function rearLineKey(group, zoom) {
+		return nativeF32(NOTE_CAMERA_Z - nativeF32(group.depth * zoom));
 	}
 
+	// The line plan is sorted once by local Z. Positive uniform Game zoom
+	// preserves that order; only locate the cut. At equality retain line→cover.
+	function rearLineCut(plan, depth, zoom) {
+		let lo = 0, hi = plan.length;
+		while (lo < hi) {
+			const i = (lo + hi) >>> 1;
+			if (rearLineKey(plan[i], zoom) <= depth) lo = i + 1;
+			else hi = i;
+		}
+		return lo;
+	}
+
+	function rearNoteCut(commands, depth) {
+		let lo = 0, hi = commands.length;
+		while (lo < hi) {
+			const i = (lo + hi) >>> 1;
+			if (commands[i].cameraDepth < depth) lo = i + 1; // cover precedes exact ties
+			else hi = i;
+		}
+		return lo;
+	}
+
+	function nativeNoteOwner(points, tick) {
+		// 使用音符被挂到的原始线段，不用当前判定环或合并后的线段。最后一段接收其起点之后的音符。
+		let lo = 0, hi = Math.max(0, points.length - 2);
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >>> 1;
+			if (points[mid].time <= tick) lo = mid;
+			else hi = mid - 1;
+		}
+		const a = points[lo], b = points[lo + 1] || a;
+		const t = Number.isFinite(a?.time) ? a.time : 0;
+		return { depth: nativeF32(nativeF32(.6) + nativeF32(nativeF32(t) * nativeF32(-1e-5))),
+			moving: !!a && !!b && a.canvasIndex !== b.canvasIndex, segmentIndex: lo };
+	}
+
+	function nativeMovingNoteLocalDepth(type, scene, zoom) {
+		const scale = nativeF32(nativeF32(scene) * nativeF32(zoom));
+		return scale > 0 && Number.isFinite(scale) ? nativeF32(NOTE_TYPE_DEPTH[type] / scale) : NOTE_TYPE_DEPTH[type];
+	}
+
+	function compareNativeNoteParts(a, b) {
+		// 正交相机以 float32 相机空间深度排序；同一键的原版渲染序号未恢复，网页保留谱面序。
+		return a.cameraDepth - b.cameraDepth || a.ordinal - b.ordinal;
+	}
+
+	function nativeSpanLength(x1, y1, z1, x2, y2, z2) {
+		const x = nativeF32(nativeF32(x1) - nativeF32(x2));
+		const y = nativeF32(nativeF32(y1) - nativeF32(y2));
+		const z = nativeF32(nativeF32(z1) - nativeF32(z2));
+		const xy = nativeF32(nativeF32(x * x) + nativeF32(y * y));
+		return nativeF32(Math.sqrt(nativeF32(xy + nativeF32(z * z))));
+	}
+
+	function nativeCurveStride(length, dynamic) {
+		length = nativeF32(length);
+		if (dynamic) {
+			if (length < 0.5) return 20;
+			if (length < 1.5) return 10;
+			if (length < 2.5) return 5;
+			return length < 3.5 ? 2 : 1;
+		}
+		if (length < 0.25) return 20;
+		if (length < 0.5) return 10;
+		if (length < 1) return 5;
+		return length < 2 ? 2 : 1;
+	}
+
+	function nativeCurveFrame(state, canvas, sliderSpeed, renderedSpeed, cameraScale, camX) {
+		const f = nativeF32;
+		const sensorAspect = f(nativeFullscreenAspect.get(canvas) ?? f(f(canvas.width) / f(canvas.height)));
+		const maxAspect = f(0.6206896305084229);
+		const aspect = Math.min(sensorAspect, maxAspect);
+		state.xyScale = sensorAspect > maxAspect ? f(1.1034482717514038) : f(f(aspect * 5) / 2.8125);
+		state.yShift = aspect > 0.5625 ? -f(f(f(f(aspect - 0.5625) * 4) / 9) * 16) : 0;
+		state.cameraScale = f(cameraScale);
+		state.cameraX = f(f(-f(camX) * GAME_SCENE_WIDTH) * state.cameraScale);
+		state.speed = Number.isFinite(sliderSpeed)
+			? f(f(f(f(f(sliderSpeed) - 1) / 9) * 7) + 6)
+			: f(renderedSpeed * CAMERA_HEIGHT);
+		return state;
+	}
+
+	function curveStrideForEndpoints(point, nextPoint, state, startCanvas, endCanvas) {
+		if (!state || !Number.isFinite(point.fp) || !Number.isFinite(nextPoint.fp) ||
+			!Number.isFinite(point.xPosition) || !Number.isFinite(nextPoint.xPosition)) return 1;
+		const f = nativeF32;
+		let x1 = f(f(point.xPosition) * GAME_SCENE_WIDTH);
+		let x2 = f(f(nextPoint.xPosition) * GAME_SCENE_WIDTH);
+		let y1 = f(state.speed * f(point.fp));
+		let y2 = f(state.speed * f(nextPoint.fp));
+		const dynamic = point.canvasIndex !== nextPoint.canvasIndex;
+		if (!dynamic) return nativeCurveStride(nativeSpanLength(x1, y1, 0, x2, y2, 0), false);
+		if (!startCanvas || !endCanvas ||
+			!Number.isFinite(startCanvas.nativeCurveX) || !Number.isFinite(endCanvas.nativeCurveX) ||
+			!Number.isFinite(startCanvas.fp) || !Number.isFinite(endCanvas.fp)) return 1;
+		// 第 5 场景的层级：GameSceneCanvas → Game (相机缩放) → 谱面
+		// 画布变换 → 端点。沿用谱面插值得到的画布位置和 floor 值；
+		// 不改变已投影的轨迹。
+		x1 = f(f(f(f(x1 + startCanvas.nativeCurveX) * state.cameraScale) + state.cameraX) * state.xyScale);
+		x2 = f(f(f(f(x2 + endCanvas.nativeCurveX) * state.cameraScale) + state.cameraX) * state.xyScale);
+		y1 = f(state.yShift + f(f(f(f(y1 - f(state.speed * f(startCanvas.fp))) * state.cameraScale) + f(-2.4)) * state.xyScale));
+		y2 = f(state.yShift + f(f(f(f(y2 - f(state.speed * f(endCanvas.fp))) * state.cameraScale) + f(-2.4)) * state.xyScale));
+		const z1 = f(f(f(f(point.time) * f(-1e-5)) + f(0.6)) * state.cameraScale);
+		const z2 = f(f(f(f(point.time) * f(-1e-4)) + f(0.6)) * state.cameraScale);
+		return nativeCurveStride(nativeSpanLength(x1, y1, z1, x2, y2, z2), true);
+	}
+
+	function getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2) {
+		if (x1 === x2) return x1;
+
+		// 水平线段与判定线没有唯一交点。
+		const progress = y1 === y2
+			? (tick - point.time) / (nextPoint.time - point.time)
+			: -y1 / (y2 - y1);
+		return x1 + getEaseValue(point.easeType, progress) * (x2 - x1);
+	}
+
+	// ============================================================
 	// 2. 时间换算函数
+	// ============================================================
 
 	/**
 	 * 将秒转换为 tick
@@ -298,7 +586,7 @@
 			prev = curr;
 		}
 
-		// 超出最后一个 BPM 变化点
+		// 超过最后一个 BPM 变化点
 		const last = bpmShifts[bpmShifts.length - 1];
 		const extraSeconds = seconds - last.floorPosition;
 		const extraTicks = extraSeconds / (60 / (baseBPM * last.value));
@@ -333,36 +621,38 @@
 			}
 		}
 
-		// 超出最后一个 BPM 变化点
+		// 超过最后一个 BPM 变化点
 		const last = bpmShifts[bpmShifts.length - 1];
 		const extraTicks = tick - last.time;
 		const extraSeconds = extraTicks * (60 / (baseBPM * last.value));
 		return last.floorPosition + extraSeconds;
 	}
 
-	// 3. 取值函数
+	// ============================================================
+	// 3. 数值查找函数
+	// ============================================================
 
 	/**
-	 * 使用二分查找配合缓动，从事件列表中找到对应取值
+	 * 二分查找事件区间，再按缓动插值
 	 * @param {number} tick - 当前 tick
-	 * @param {Array} events - 含 time、value、easeType 的事件数组
-	 * @returns {number} 插值后的值
+	 * @param {Array} events - 事件数组，含 time、value、easeType
+	 * @returns {number} 插值后的数值
 	 */
-	function findValue(tick, events) {
+	function findValue(tick, events, cameraBoundary = false) {
 		if (!events || events.length === 0) return 0;
 
-		// 只有单个事件的情况
+		// 只有一项
 		if (events.length === 1) {
 			return tick >= events[0].time ? events[0].value : 0;
 		}
 
-		// 超出最后一个事件
+		// 超过最后一个事件
 		const lastEvent = events[events.length - 1];
 		if (tick > lastEvent.time) {
 			return lastEvent.value;
 		}
 
-		// 二分查找定位区间
+		// 二分查找所在区间
 		let left = 0;
 		let right = events.length - 1;
 		let event1 = null;
@@ -373,6 +663,18 @@
 			const midEvent = events[mid];
 
 			if (midEvent.time === tick) {
+				// 相机关键帧有跳变时，恰好到该拍仍取前一段的终点值。
+				// 越过这一拍立即取跳变后的值；其他调用者保留原行为。
+				if (cameraBoundary && mid > 0 && events[mid - 1].time === tick) {
+					let lo = left;
+					let hi = mid;
+					while (lo < hi) {
+						const pivot = Math.floor((lo + hi) / 2);
+						if (events[pivot].time < tick) lo = pivot + 1;
+						else hi = pivot;
+					}
+					return events[lo].value;
+				}
 				return midEvent.value;
 			} else if (midEvent.time < tick) {
 				event1 = midEvent;
@@ -384,18 +686,21 @@
 		}
 
 		if (event1 && event2) {
-			const easeFunc = getEaseFunc(event1.easeType || 0);
 			const progress = (tick - event1.time) / (event2.time - event1.time);
-			const easeValue = easeFunc(progress);
+			const easeValue = getEaseValue(event1.easeType, progress);
 			return event1.value + (event2.value - event1.value) * easeValue;
 		}
 
 		return 0;
 	}
 
+	// ============================================================
 	// 4. 颜色函数
+	// ============================================================
 
-	/*将颜色对象转换为 RGBA 字符串*/
+	/**
+	 * 将颜色对象转换为 RGBA 字符串
+	 */
 	function getRGBAString(color) {
 		if (!color) return 'rgba(255,255,255,1)';
 		const a = (color.a !== undefined ? color.a : 255) / 255;
@@ -403,9 +708,9 @@
 	}
 
 	/**
-	 * 按 alpha 混合两个颜色
-	 * @param {Object} color1 - 基础颜色 {r, g, b, a}
-	 * @param {Object} color2 - 叠加颜色 {r, g, b, a}
+	 * 按 alpha 混合两种颜色
+	 * @param {Object} color1 - 底色 {r, g, b, a}
+	 * @param {Object} color2 - 叠加色 {r, g, b, a}
 	 * @returns {Object} 混合后的颜色
 	 */
 	function mixColor(color1, color2) {
@@ -426,15 +731,15 @@
 	}
 
 	/**
-	 * 获取指定 tick 处的当前判定线颜色
-	 * 不带索引跟踪的基础版本 (用于兼容)
+	 * 获取指定 tick 的判定线颜色
+	 * 基础版不记录索引，保留兼容
 	 */
 	function getCurrentLineColor(lineColor, tick) {
 		if (!lineColor || !Array.isArray(lineColor) || lineColor.length === 0) {
 			return null;
 		}
 
-		// 在第一条记录之前 —— 返回第一条记录的 startColor
+		// 早于第一项，返回该项的 startColor
 		if (tick < lineColor[0].time) {
 			return lineColor[0].startColor;
 		}
@@ -447,16 +752,16 @@
 			return lineColor[lineColor.length - 1].startColor;
 		}
 
-		// 查找当前颜色段
+		// 查找当前区间
 		for (let i = 0; i < lineColor.length; i++) {
 			const segment = lineColor[i];
 			const nextSegment = lineColor[i + 1];
 
 			if (!nextSegment || tick < nextSegment.time) {
-				// 在段内插值
+				// 在区间内插值
 				if (nextSegment) {
 					const duration = nextSegment.time - segment.time;
-					// 出于安全将进度钳制到 [0, 1]
+					// 将进度限制在 [0, 1] 以内
 					const progress = duration > 0 ? Math.max(0, Math.min(1, (tick - segment.time) / duration)) : 1;
 					return interpolateColor(segment.startColor, segment.endColor, progress);
 				}
@@ -468,11 +773,11 @@
 	}
 
 	/**
-	 * 带索引跟踪优化的当前判定线颜色获取
-	 * 与游戏 LinesGroupInformation.nowColorIndex / nowLineColorIndex 的行为一致
-	 * @param {Array} lineColor - 颜色关键点数组
+	 * 从上次的索引继续查找判定线颜色
+	 * 与游戏的 LinesGroupInformation.nowColorIndex / nowLineColorIndex 一致
+	 * @param {Array} lineColor - 颜色关键帧数组
 	 * @param {number} tick - 当前 tick
-	 * @param {object} indexTracker - 用于跟踪的对象，形如 { index: number }
+	 * @param {object} indexTracker - 保存上次查到的 { index: number }
 	 * @returns {object} 颜色对象 { r, g, b, a }
 	 */
 	function getCurrentLineColorWithIndex(lineColor, tick, indexTracker) {
@@ -480,42 +785,42 @@
 			return null;
 		}
 
-		// 在第一条记录之前
+		// 早于第一项
 		if (tick < lineColor[0].time) {
 			indexTracker.index = 0;
 			return lineColor[0].startColor;
 		}
 
-		// 只有单条记录
+		// 只有一项
 		if (lineColor.length === 1) {
 			indexTracker.index = 0;
 			return lineColor[0].startColor;
 		}
 
-		// 超出最后一条记录
+		// 超过最后一项
 		if (tick >= lineColor[lineColor.length - 1].time) {
 			indexTracker.index = lineColor.length - 1;
 			return lineColor[lineColor.length - 1].startColor;
 		}
 
-		// 从跟踪的索引开始搜索 (优化：避免每次都从 0 开始)
+		// 从上次的索引继续，不必从头查找
 		let startIdx = indexTracker.index || 0;
 		
-		// 若 tick 早于当前索引对应的时间，则重置为从头搜索
+		// 回跳到上次索引之前时，从头查找
 		if (startIdx > 0 && lineColor[startIdx].time > tick) {
 			startIdx = 0;
 		}
 
-		// 从跟踪的索引开始查找当前颜色段
+		// 从上次索引查找当前区间
 		for (let i = startIdx; i < lineColor.length; i++) {
 			const segment = lineColor[i];
 			const nextSegment = lineColor[i + 1];
 
 			if (!nextSegment || tick < nextSegment.time) {
-				// 更新跟踪的索引
+				// 记录当前索引
 				indexTracker.index = i;
 				
-				// 在段内插值
+				// 在区间内插值
 				if (nextSegment) {
 					const duration = nextSegment.time - segment.time;
 					const progress = duration > 0 ? Math.max(0, Math.min(1, (tick - segment.time) / duration)) : 1;
@@ -530,7 +835,7 @@
 	}
 
 	/**
-	 * 在两个颜色之间插值
+	 * 在两种颜色之间插值
 	 */
 	function interpolateColor(startColor, endColor, progress) {
 		if (!startColor || !endColor) return startColor || endColor || { r: 255, g: 255, b: 255, a: 255 };
@@ -543,8 +848,8 @@
 	}
 
 	/**
-	 * 带平滑系数地在两个颜色之间做 lerp
-	 * 用于帧间颜色平滑 (与游戏 LinesGroupInformation 的行为一致)
+	 * 按平滑系数对两种颜色做线性插值
+	 * 用于帧间颜色过渡 (与游戏的 LinesGroupInformation 一致)
 	 */
 	function lerpColor(color1, color2, t) {
 		if (!color1) return color2 || { r: 255, g: 255, b: 255, a: 255 };
@@ -558,7 +863,7 @@
 	}
 
 	/**
-	 * 根据点颜色与判定线颜色计算混合色
+	 * 混合端点颜色和判定线颜色
 	 */
 	function calculateMixedColor(tick, pointColor, lineColor) {
 		if (!lineColor || lineColor.length === 0) {
@@ -573,9 +878,108 @@
 		return mixColor(pointColor, currentLineColor);
 	}
 
+	const RATIO_PRESETS = ['auto', '9:16', '3:4', 'pc'];
+	const RATIO_LABELS = { auto: '填充', '9:16': '9:16', '3:4': '3:4', pc: 'PC' };
+	const SONG_PROGRESS_PREF = 'rizplayer.topProgress.v1';
+	const PREVIEW_FPS_PREF = 'rizplayer.previewFPS.v1';
+	const PREVIEW_FPS_EVENT = 'rizplayer-preview-fps-change';
+	const PREVIEW_FPS_CAPS = [30, 60, 90, 120, 144, 165, 240];
+	const PREVIEW_FRAME_EPSILON_MS = 0.15;
+	let controlPopupSequence = 0;
+	const SONG_PROGRESS_EVENT = 'rizplayer-top-progress-change';
+	const SONG_PROGRESS_THEME_FALLBACK = { r: 53, g: 52, b: 110 };
+
+	const CUSTOM_RATIO_MIN = 1 / 4, CUSTOM_RATIO_MAX = 4;
+
+	function getSongProgressRailGeometry(width, height) {
+		// HUD：按实际游戏区域换算 1080×1920 设计单位，并限制宽度。
+		const frame = Math.min(width, height * 9 / 14);
+		const unit = Math.min(width / 1080, height / 1920);
+		const railWidth = frame - 118 * unit;
+		return {
+			x: (width - railWidth) / 2, y: Math.max(height * .061, 85 * unit),
+			width: railWidth, height: 32 * unit, rim: 3 * unit, safeY: 85 * unit
+		};
+	}
+
+	function songProgressPill(ctx, x, y, w, h) {
+		const radius = Math.min(w, h) / 2;
+		ctx.beginPath();
+		if (typeof ctx.roundRect === 'function') {
+			ctx.roundRect(x, y, w, h, radius);
+			return;
+		}
+		ctx.moveTo(x + radius, y);
+		ctx.arcTo(x + w, y, x + w, y + h, radius);
+		ctx.arcTo(x + w, y + h, x, y + h, radius);
+		ctx.arcTo(x, y + h, x, y, radius);
+		ctx.arcTo(x, y, x + w, y, radius);
+		ctx.closePath();
+	}
+
+	function parseCustomRatioSide(input) {
+		const text = String(input ?? '').trim().replace(',', '.');
+		if (!/^(?:[0-9]{1,4}(?:\.[0-9]{1,3})?|\.[0-9]{1,3})$/.test(text)) return null;
+		const value = Number(text);
+		return value > 0 ? value : null;
+	}
+
+	function parseCustomRatio(widthInput, heightInput) {
+		const width = parseCustomRatioSide(widthInput);
+		if (width == null) return { error: '请输入有效的宽度。', side: 'width' };
+		const height = parseCustomRatioSide(heightInput);
+		if (height == null) return { error: '请输入有效的高度。', side: 'height' };
+		const aspect = width / height;
+		if (aspect < CUSTOM_RATIO_MIN || aspect > CUSTOM_RATIO_MAX) {
+			return { error: '请使用 1:4 到 4:1 之间的比例。', side: 'width' };
+		}
+		return { width, height, aspect, label: width + ':' + height };
+	}
+
+	function getCustomExportFrame(ratio, resolution = '1080p') {
+		const quality = /^(1080|1440|2160)p?$/.exec(String(resolution));
+		const shortEdge = quality ? Number(quality[1]) : 1080;
+		const maxAxis = 4096, maxPixels = 3840 * 2160;
+		const aspect = ratio.aspect;
+		const heightLimit = Math.min(maxAxis, maxAxis / aspect, Math.sqrt(maxPixels / aspect),
+			shortEdge / Math.min(1, aspect));
+		const widthUnits = Math.round(ratio.width * 1000), heightUnits = Math.round(ratio.height * 1000);
+		let a = widthUnits, b = heightUnits;
+		while (b) [a, b] = [b, a % b];
+		// 常规视频编码要求宽、高都是偶数。
+		const evenWidth = 2 * (widthUnits / a), evenHeight = 2 * (heightUnits / a);
+		const multiples = Math.floor(heightLimit / evenHeight + 1e-9);
+		let width, height;
+		if (multiples >= 1) {
+			width = evenWidth * multiples;
+			height = evenHeight * multiples;
+		} else {
+			height = Math.max(2, 2 * Math.floor(heightLimit / 2));
+			width = Math.max(2, 2 * Math.min(Math.round(height * aspect / 2),
+				Math.floor(maxAxis / 2), Math.floor(maxPixels / (2 * height))));
+		}
+		return {
+			width, height, ratioLabel: ratio.label,
+			displayAspect: aspect, renderAspect: width / height,
+			exactAspect: width * heightUnits === height * widthUnits,
+			pcMode: false
+		};
+	}
+
+	function isPlayableNoteType(type) {
+		return type === 0 || type === 1 || type === 2;
+	}
+
+	function getInitialRatio(markupRatio, ratioSource) {
+		// 兼容 RizWiki 标记中写入的旧默认值 "9:16"。
+		// 模板或编辑者可以显式标记确实需要固定为 9:16 的实例。
+		if (markupRatio === '9:16' && ratioSource !== 'explicit') return 'auto';
+		return RATIO_PRESETS.includes(markupRatio) ? markupRatio : 'auto';
+	}
+
 	// ============================================================
-	// 5. RIZPLAYER 类
-	// 播放器主实现
+	// 5. RizPlayer 类
+	// 播放器主体
 	// ============================================================
 
 	class RizPlayer {
@@ -593,10 +997,10 @@
 			this.header = container.querySelector('.rizplayer-diff-bar');
 			this.lockIndicator = container.querySelector('.rizplayer-lock-indicator');
 
-			// 来自 data 属性的数据
+			// 读取节点属性
 			this.songName = container.dataset.song || 'Untitled';
-			this.mappedChartName = container.dataset.chartName || ''; // 服务器映射的谱面文件名
-			this.mappedAudioName = container.dataset.audioName || ''; // 服务器映射的音频文件名
+			this.mappedChartName = container.dataset.chartName || ''; // 服务器映射后的谱面文件名
+			this.mappedAudioName = container.dataset.audioName || ''; // 服务器映射后的音频文件名
 			this.chartUrl = container.dataset.chart || '';
 			this.audioUrl = container.dataset.audio || '';
 			this.assetsPath = container.dataset.assets || '';
@@ -607,7 +1011,7 @@
 				this.difficulties = ['IN'];
 			}
 
-			// mr_/cn_ 条目只作声明 (用于启用变体开关)，不参与难度循环
+			// mr_/cn_ 项只用于启用变体切换，不参与难度轮换。
 			this.normalDiffs = this.difficulties.filter(d => !/^(mr|cn)[_ ]?[A-Za-z]/i.test(String(d)));
 			const mrDeclared = this.difficulties.some(d => /^mr[_ ]?[A-Za-z]/i.test(String(d)));
 			const cnDeclared = this.difficulties.some(d => /^cn[_ ]?[A-Za-z]/i.test(String(d)));
@@ -620,24 +1024,21 @@
 			this.currentDiffIndex = this.normalDiffs.length - 1;
 			this.speed = parseFloat(container.dataset.speed) || 6.5;
 			this.scale = parseFloat(container.dataset.scale) || 1;
-			this.ratio = container.dataset.ratio || '9:16';
+			this.ratio = getInitialRatio(container.dataset.ratio, container.dataset.ratioSource);
 
-			// 各槽位的自定义难度条颜色 (colorN 模板参数): {"4":"#b76eff"}
-			// 键为 difficulties 列表中从 1 开始的位置
+			// 各难度项的自定义难度栏颜色 (模板参数 colorN)：{"4":"#b76eff"}
+			// 键是难度列表中的位置，从 1 开始。
 			try {
 				this.customDiffColors = JSON.parse(container.dataset.barColors || '{}');
 			} catch (e) {
 				this.customDiffColors = {};
 			}
 
+			// 计算实际流速 (沿用 setting.js 公式)
 			this.realSpeed = (215 / 32 + this.speed) * (10 / 129);
 
-			// revelationSize —— 控制缩放级别以匹配原游戏的视野
-			// 取值小于 1 会显示更多游戏区域 (即缩小)
-			// 原游戏显示的范围比我们的默认值更大
-			this.revelationSize = 0.93;
 
-			// 状态
+			// 播放器状态
 			this.pcMode = false;
 			this.gameCanvas = null;
 			this.gameCtx = null;
@@ -650,22 +1051,20 @@
 			this.masterGainNode = null;
 			this.masterVolume = 1.0;
 			this.playbackRate = 1.0;
-			this.hitVolume = 0.5;  // 默认打击音音量 (0-1)
-			this.exportMode = false;  // 为 true 时收集打击事件而非播放声音
-			this.exportArtistName = ''; // 导出覆盖层中显示的曲师名
-			this.anomalyOn = false;     // 抽屉中的异象 (mr) 谱面开关
-			this.hitSoundEvents = []; // 为导出收集的打击事件
-			this.currentExportTime = 0; // 导出过程中的当前时间
+			this.hitVolume = 1.0;  // 预览默认打击音音量 (0–1)
+			this.exportMode = false;  // 导出时收集打击事件，不播放打击音
+			this.exportArtistName = ''; // 导出水印用的艺术家名称
+			this.anomalyOn = false;     // 设置抽屉里的异象 (mr) 谱面开关
+			this.hitSoundEvents = []; // 导出时收集的打击事件
+			this.currentExportTime = 0; // 导出时的当前时间
 			this.isPlaying = false;
 			this.isPaused = false;
-			this.isLocked = false;  // 锁定屏幕以防误触
-			this.controlsVisible = true;  // 控件可见性状态
-			this.controlsHideTimeout = null;  // 用于自动隐藏控件的定时器
+			this.isLocked = false;  // 防止误触的锁屏状态
+			this.controlsVisible = true;  // 控制栏可见状态
+			this.controlsHideTimeout = null;  // 自动收起控制栏的定时器
 			this.startTime = 0;
 			this._startCtxTime = 0;
 			this.pauseTime = 0;
-			this._lastRiztimeRenderTime = null;
-			this._riztimeRenderLookaheadTicks = 0;
 			this.animationId = null;
 			this._isBuffering = false;
 			this._bufferCheckTimer = null;
@@ -676,10 +1075,13 @@
 			this.maxRenderPixelRatio = 2;
 			this._wasFullscreen = false;
 			this._fullscreenResizeFrame = null;
+			this._fullscreenFollowupFrame = null;
+			this._fullscreenSettleTimer = null;
 
 			// 渲染对象
 			this.canvasInstances = [];
 			this.lineInstances = [];
+			this.judgedLineDepthPlan = [];
 			this.noteInstances = [];
 			this.hitEffects = [];
 
@@ -687,7 +1089,7 @@
 			this.textures = {};
 			this.texturesLoaded = false;
 
-			// 颜色映射表
+			// 颜色映射
 			this.diffColors = {
 				'EZ': '#57E4C4',
 				'HD': '#FDBA61',
@@ -703,128 +1105,63 @@
 		}
 
 		/**
-		 * 根据宽高比计算判定线的 Y 偏移
-		 * 让判定线的位置使判定环完全位于下遮罩之上
+		 * 按宽高比计算判定线的 Y 偏移
+		 * 让判定环 (而不只是判定线) 位于下遮罩之上
 		 */
 		getJudgeLineOffset() {
-			const w = (this.pcMode && this.gameCanvas) ? this.gameCanvas.width : this.canvas.width;
-			const h = (this.pcMode && this.gameCanvas) ? this.gameCanvas.height : this.canvas.height;
-			const aspectRatio = w / h;
-			// 9:16 (0.5625) → 1/5, 3:4 (0.75) → 1/7
-			const bottomRatio = aspectRatio <= 0.5625 ? 5 : (aspectRatio >= 0.75 ? 7 : 5 + (aspectRatio - 0.5625) / (0.75 - 0.5625) * 2);
-			// 判定环半径相对于高度的比例 (近似值)
-			const ringRadiusRatio = 0.025;
-			// 让判定环 (而不只是判定线) 位于下遮罩之上所需的偏移
-			return h * (0.5 - 1 / bottomRatio - ringRadiusRatio);
+			const cvs = this.pcMode && this.gameCanvas ? this.gameCanvas : this.canvas;
+			return getSceneOriginY(cvs) - JUDGE_WORLD_Y * getSceneUnit(cvs) - cvs.height / 2;
 		}
 
 		init() {
 			this.bindEvents();
 			this.setRatio(this.ratio);
+			this.bindInlineControlsLayout();
+			this.bindControlsFocusRetention();
+			this.bindSongProgress();
+			this.bindCustomRatioSetting();
+			this.bindPreviewFpsSetting();
 		}
 
 		bindEvents() {
 			// 播放按钮
 			this.playBtn.addEventListener('click', () => this.load());
 
-			// 检测触摸设备
+			// 检测触屏设备
 			this._isTouchDevice = 'ontouchstart' in window;
 
-			if (this._isTouchDevice) {
-				// 移动端：单击切换控件显示，双击切换暂停
-				let lastTapTime = 0;
-				this.stage.addEventListener('click', (e) => {
-					if (this.isLocked) return;
-					if (!this.isPlaying) return;
-					const now = Date.now();
-					if (now - lastTapTime < 300) {
-						// 双击 → 切换暂停
-						this.togglePause();
-						lastTapTime = 0;
-					} else {
-						// 单击 → 切换控件可见性
-						lastTapTime = now;
-						setTimeout(() => {
-							if (lastTapTime !== 0) {
-								if (this.controlsVisible) {
-									this.hideControls();
-								} else {
-									this.showControls();
-								}
-							}
-						}, 300);
-					}
-				});
-			} else {
-				// PC：点击画布切换暂停
-				this.stage.addEventListener('click', () => {
-					if (this.isLocked) return;
-					if (this.isPlaying) {
-						this.togglePause();
-						this.showControls();
-					}
-				});
-			}
+			this.bindStageContact();
+			this.bindLockedChartInput();
 
-			// 鼠标移动时显示控件 (仅 PC)
-			this.container.addEventListener('mousemove', () => {
-				if (!this.isLocked && !this._isTouchDevice) {
-					this.showControls();
-				}
-			});
+			// 混合输入设备也按当前指针类型处理鼠标移动。
+			const pointerActivity = event => {
+				this.notePreviewPointer(event);
+				if (!this.isLocked && event.type === 'pointermove' && event.pointerType === 'mouse') this.showControls();
+			};
+			this.container.addEventListener('pointermove', pointerActivity, { passive: true });
+			this.container.addEventListener('pointerdown', pointerActivity, { passive: true });
+			this.container.addEventListener('pointerleave', () => this.clearPreviewCursor(true), { passive: true });
+			window.addEventListener('blur', () => this.clearPreviewCursor(true));
+			document.addEventListener('visibilitychange', () => { if (document.hidden) this.clearPreviewCursor(true); });
 
-			// 点击难度条 → 循环切换难度
+			// 点击难度栏切换难度
 			const diffBar = this.container.querySelector('.rizplayer-diff-bar');
 			if (diffBar) {
 				diffBar.addEventListener('click', () => this.switchDifficulty());
 			}
 
-			// 点击比例格 → 循环切换比例
+			// 点击比例栏循环切换比例
 			const ratioCell = this.container.querySelector('.rizplayer-ratio-cell');
 			const ratioDiv = this.container.querySelector('.rizplayer-ratio-div');
+			this.ratioLabel = ratioDiv;
 			if (ratioCell && ratioDiv) {
-				const ratios = ['9:16', '3:4', 'pc'];
-				const labels = { '9:16': '9:16', '3:4': '3:4', 'pc': 'PC' };
 				ratioCell.addEventListener('click', () => {
-					const curIdx = ratios.indexOf(this.ratio);
-					const nextIdx = (curIdx + 1) % ratios.length;
-					const nextRatio = ratios[nextIdx];
-					ratioDiv.dataset.ratio = nextRatio;
-					ratioDiv.textContent = labels[nextRatio];
-					this.setRatio(nextRatio);
+					const next = (RATIO_PRESETS.indexOf(this.ratio) + 1) % RATIO_PRESETS.length;
+					this.setRatio(RATIO_PRESETS[next]);
 				});
 			}
 
-			// 混音器按钮点击开合
-			const mixerGroup = this.container.querySelector('.rizplayer-mixer-group');
-			const mixerBtn = this.container.querySelector('.rizplayer-mixer-btn');
-			if (mixerBtn && mixerGroup) {
-				mixerBtn.addEventListener('click', (e) => {
-					e.stopPropagation();
-					mixerGroup.classList.toggle('open');
-				});
-				// 点击外部时关闭混音器
-				document.addEventListener('click', (e) => {
-					if (!mixerGroup.contains(e.target)) {
-						mixerGroup.classList.remove('open');
-					}
-				});
-			}
-
-			// 设置抽屉开合
-			const drawerGroup = this.container.querySelector('.rizplayer-drawer-group');
-			const drawerBtn = this.container.querySelector('.rizplayer-drawer-btn');
-			if (drawerBtn && drawerGroup) {
-				drawerBtn.addEventListener('click', (e) => {
-					e.stopPropagation();
-					drawerGroup.classList.toggle('open');
-				});
-				document.addEventListener('click', (e) => {
-					if (!drawerGroup.contains(e.target)) {
-						drawerGroup.classList.remove('open');
-					}
-				});
-			}
+			this.bindControlPopups();
 
 			// 异象 (mr) 谱面开关
 			const anomalyBtn = this.container.querySelector('.rizplayer-anomaly-btn');
@@ -832,7 +1169,7 @@
 				anomalyBtn.addEventListener('click', () => this.toggleAnomaly());
 			}
 
-			// 混音器：主音量滑条
+			// 混音器：总音量滑块
 			const masterVolSlider = this.container.querySelector('.rizplayer-master-vol');
 			if (masterVolSlider) {
 				masterVolSlider.addEventListener('input', (e) => {
@@ -843,18 +1180,30 @@
 				});
 			}
 
-			// 混音器：打击音量滑条
+			// 混音器：打击音音量滑块
 			const hitVolSlider = this.container.querySelector('.rizplayer-hit-vol');
 			if (hitVolSlider) {
+				const valSpan = hitVolSlider.nextElementSibling;
+				const markupValue = hitVolSlider.defaultValue;
+				const previewDefault = String(Math.round(this.hitVolume * 100));
+				// 更新旧模板的 50% 占位值，保留另行指定或恢复的滑块值（包括 0%）。
+				const templateDefault = !markupValue || Number(markupValue) === 50;
+				const restored = hitVolSlider.value;
+				if (markupValue && (!templateDefault || restored !== markupValue) &&
+					restored !== '' && Number.isFinite(Number(restored))) {
+					this.setHitVolume(Number(restored) / 100);
+				}
+				if (templateDefault) hitVolSlider.defaultValue = previewDefault;
+				hitVolSlider.value = String(Math.round(this.hitVolume * 100));
+				if (valSpan) valSpan.textContent = hitVolSlider.value;
 				hitVolSlider.addEventListener('input', (e) => {
 					const volume = parseInt(e.target.value) / 100;
 					this.setHitVolume(volume);
-					const valSpan = e.target.nextElementSibling;
 					if (valSpan) valSpan.textContent = e.target.value;
 				});
 			}
 
-			// 混音器：流速滑条
+			// 混音器：流速滑块
 			const speedSlider = this.container.querySelector('.rizplayer-speed-slider');
 			if (speedSlider) {
 				speedSlider.addEventListener('input', (e) => {
@@ -865,7 +1214,7 @@
 				});
 			}
 
-			// 混音器：速率滑条 (播放速率)
+			// 混音器：播放倍速滑块
 			const rateSlider = this.container.querySelector('.rizplayer-rate-slider');
 			if (rateSlider) {
 				rateSlider.addEventListener('input', (e) => {
@@ -879,10 +1228,12 @@
 			// 暂停按钮
 			const pauseBtn = this.container.querySelector('.rizplayer-pause-btn');
 			if (pauseBtn) {
+				this._pauseButton = pauseBtn;
+				this.updatePauseButton();
 				pauseBtn.addEventListener('click', () => this.togglePause());
 			}
 
-			// 重开按钮
+			// 重新开始按钮
 			const restartBtn = this.container.querySelector('.rizplayer-restart-btn');
 			if (restartBtn) {
 				restartBtn.addEventListener('click', () => this.restart());
@@ -894,13 +1245,13 @@
 				fullscreenBtn.addEventListener('click', () => this.toggleFullscreen());
 			}
 
-			// 锁定按钮
+			// 锁屏按钮
 			const lockBtn = this.container.querySelector('.rizplayer-lock-btn');
 			if (lockBtn) {
 				lockBtn.addEventListener('click', () => this.toggleLock());
 			}
 
-			// 解锁按钮 (悬浮，仅在锁定时可见)
+			// 解锁按钮 (悬浮，仅锁定时可见)
 			const unlockBtn = this.container.querySelector('.rizplayer-unlock-btn');
 			if (unlockBtn) {
 				unlockBtn.addEventListener('click', () => this.toggleLock());
@@ -912,52 +1263,46 @@
 				exportBtn.addEventListener('click', () => this.showExportDialog());
 			}
 
-			// 进度滑条 (跳转)
+			// 进度滑块 (跳转播放位置)
 			this.progressSlider = this.container.querySelector('.rizplayer-progress-slider');
-			if (this.progressSlider) {
-				this.progressSlider.addEventListener('input', (e) => {
-					if (!this.chart || !this.audioDuration) return;
-					const seekTime = (parseFloat(e.target.value) / 100) * this.audioDuration;
-					this.seekTo(seekTime);
-				});
-			}
+			if (this.progressSlider) this.bindProgressSlider();
 
 			// 时间显示元素
 			this.timeDisplay = this.container.querySelector('.rizplayer-time');
 
-			// 全屏变化监听
-			document.addEventListener('fullscreenchange', () => {
-				if (document.fullscreenElement === this.container) {
-					this._wasFullscreen = true;
-					this.updateCanvasForFullscreen(true);
-				} else if (this._wasFullscreen && !document.fullscreenElement) {
-					this._wasFullscreen = false;
-					this.updateCanvasForFullscreen(false);
-				}
+			// 浏览器可能在全屏舞台稳定前就发出 resize。
+			// 除视口和方向事件外，还监听舞台本身。
+			const fullscreenChanged = () => this.syncOwnedFullscreen();
+			document.addEventListener('fullscreenchange', fullscreenChanged);
+			document.addEventListener('webkitfullscreenchange', fullscreenChanged);
+			const fullscreenViewportChanged = () => {
+				this.scheduleFullscreenLayout(true);
+				this.scheduleCustomInlineLayout();
+			};
+			window.addEventListener('resize', fullscreenViewportChanged);
+			window.addEventListener('orientationchange', fullscreenViewportChanged);
+			window.visualViewport?.addEventListener('resize', fullscreenViewportChanged);
+			window.visualViewport?.addEventListener('scroll', () => {
+				if (this.isMobileFillFullscreen()) this.scheduleFullscreenLayout();
+			}, { passive: true });
+			window.screen?.orientation?.addEventListener?.('change', fullscreenViewportChanged);
+			window.matchMedia?.('(pointer: fine) and (hover: hover)')?.addEventListener?.('change', () => {
+				if (this.ratio === 'auto' && !this.isOwnedFullscreen()) this.setRatio('auto');
 			});
 
-			// 在方向变化、浏览器 UI 变化或窗口缩放之后，
-			// 让后备缓冲与实际的全屏尺寸保持一致。
-			window.addEventListener('resize', () => {
-				if (document.fullscreenElement !== this.container) return;
-				if (this._fullscreenResizeFrame) {
-					cancelAnimationFrame(this._fullscreenResizeFrame);
-				}
-				this._fullscreenResizeFrame = requestAnimationFrame(() => {
-					this._fullscreenResizeFrame = null;
-					this.updateCanvasForFullscreen(true);
-				});
-			});
-
-			// 键盘快捷键 (仅当该播放器被聚焦/悬停时)
+			// 键盘快捷键 (本播放器悬停、包含焦点，或页面处于全屏时)
 			this._keyHandler = (e) => {
-				// 仅当该容器或其子元素被聚焦，或没有其他输入控件被聚焦时才处理
+				// 只限制播放器自己的快捷键，不接管页面或浏览器的按键。
+				if (this.isLocked || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
 				const active = document.activeElement;
-				const isInput = active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || active.isContentEditable);
-				if (isInput) return;
+				const controls = 'button,input,select,textarea,summary,a[href],[role=button],[role=slider],[role=textbox],[role=combobox],[role=listbox],[role=menu],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio]';
+				const isControl = element => element?.isContentEditable || element?.closest?.(controls);
+				if (isControl(active) || isControl(e.target)) return;
 
-				// 检查该播放器是否为"活动"的那一个 (被悬停或包含焦点)
-				if (!this.container.matches(':hover') && !this.container.contains(active) && !document.fullscreenElement) return;
+				// 全屏时只由实际占用全屏的播放器处理快捷键。
+				const fullscreen = this.getFullscreenOwner();
+				if (fullscreen ? fullscreen !== this.container :
+					!this.container.matches(':hover') && !this.container.contains(active)) return;
 
 				switch (e.key) {
 					case ' ':
@@ -997,160 +1342,715 @@
 			document.addEventListener('keydown', this._keyHandler);
 		}
 
-		setRatio(ratio) {
-			this.ratio = ratio;
-			this.canvas.dataset.ratio = ratio;
+		bindProgressSlider() {
+			const slider = this.progressSlider;
+			const readTime = () => Number(slider.value) / 100 * this.audioDuration;
+			const restoreRange = () => {
+				slider.value = this.getCurrentTime() / this.audioDuration * 100;
+			};
+			slider.addEventListener('pointerdown', (event) => {
+				if (this.isLocked || (this._progressScrub && !this._progressScrub.released)) {
+					if (event.cancelable) event.preventDefault();
+					return;
+				}
+				if (event.button !== 0 || event.isPrimary === false || !this.chart || !(this.audioDuration > 0)) return;
+				const scrub = this.beginProgressScrub({ pointer: event.pointerId, range: true });
+				if (!scrub) return;
 
-			if (ratio === 'pc') {
-				// PC 模式：16:9 画布，9:16 的游戏区域居中
+				// 让浏览器保留原生滑块捕获和拖动；只在此接触期间监听终止。
+				const controller = new AbortController();
+				const options = { signal: controller.signal, capture: true };
+				scrub.controller = controller;
+				const finish = () => this.finishProgressScrub(scrub);
+				window.addEventListener('pointerup', (up) => {
+					if (up.pointerId !== scrub.pointer || scrub.released) return;
+					scrub.released = true;
+					// 原生 range 的最终 input/change 可以在 pointerup 的默认动作中发出。
+					scrub.timer = setTimeout(() => {
+						if (this._progressScrub !== scrub) return;
+						if (slider.value !== scrub.value) this.previewProgressScrub(readTime(), slider.value);
+						finish();
+					}, 0);
+				}, options);
+				const cancel = (end) => {
+					if (end.pointerId === scrub.pointer && !scrub.released) {
+						scrub.released = true;
+						finish();
+					}
+				};
+				window.addEventListener('pointercancel', cancel, options);
+				slider.addEventListener('lostpointercapture', cancel, options);
+				window.addEventListener('blur', (blur) => {
+					if (blur.target === window) finish();
+				}, options);
+				window.addEventListener('orientationchange', finish, options);
+				window.screen?.orientation?.addEventListener?.('change', finish, options);
+			});
+			slider.addEventListener('keydown', () => {
+				this._cancelProgressPointerTail?.();
+				this._finishedProgressValue = null;
+			});
+			slider.addEventListener('input', () => {
+				if (!this.chart || !(this.audioDuration > 0)) return;
+				if (this.isLocked || this._cancelProgressPointerTail) {
+					restoreRange();
+					return;
+				}
+				if (this._progressScrub) {
+					if (!this._progressScrub.range) restoreRange();
+					else if (slider.value !== this._progressScrub.value) this.previewProgressScrub(readTime(), slider.value);
+					return;
+				}
+				if (this._finishedProgressValue === slider.value) return;
+				this._finishedProgressValue = null;
+				this.seekTo(readTime());
+			});
+			slider.addEventListener('change', () => {
+				if (this._progressScrub?.range && !this.isLocked && slider.value !== this._progressScrub.value) {
+					this.previewProgressScrub(readTime(), slider.value);
+				}
+			});
+		}
+
+		beginProgressScrub(contact = {}) {
+			const previous = this._progressScrub;
+			if (this.isLocked || this.exportMode || !this.chart || !(this.audioDuration > 0) ||
+				(previous && !previous.released)) return null;
+
+			// 如果紧接着再次拖动，沿用原播放意图，不在两次接触之间启动音乐。
+			const resume = previous?.chart === this.chart ? previous.resume : this.isPlaying && !this.isPaused;
+			if (previous) this.finishProgressScrub(previous, true);
+			if (contact.range) this._cancelProgressPointerTail?.();
+			this._finishedProgressValue = null;
+			const scrub = {
+				pointer: contact.pointer, range: contact.range, chart: this.chart,
+				resume, time: this.getCurrentTime(), value: this.progressSlider?.value
+			};
+			this._progressScrub = scrub;
+			if (this.isPlaying && !this.isPaused) this.togglePause();
+			else this.showControls?.();
+			this.cancelPreviewHitSounds();
+			this.updateNoteStatesForSeek(scrub.time);
+			return scrub;
+		}
+
+		previewProgressScrub(time, value, scrub = this._progressScrub) {
+			if (!scrub || this._progressScrub !== scrub || scrub.chart !== this.chart || !Number.isFinite(time)) return;
+			time = Math.max(0, Math.min(time, this.audioDuration));
+			if (value == null) {
+				value = time / this.audioDuration * 100;
+				if (this.progressSlider) this.progressSlider.value = value;
+			}
+			scrub.value = value;
+			if (scrub.time === time) return;
+			scrub.time = this.pauseTime = time;
+			this.updateSongProgress(time);
+			this.progressSlider?.style.setProperty('--progress', value + '%');
+			if (this.timeDisplay) {
+				this.timeDisplay.textContent = `${this.formatTime(time)} / ${this.formatTime(this.audioDuration)}`;
+			}
+			this.updateNoteStatesForSeek(time);
+			this.render(time);
+		}
+
+		finishProgressScrub(scrub, abandoned = false) {
+			if (!scrub || this._progressScrub !== scrub) return;
+			this._progressScrub = null;
+			scrub.controller?.abort();
+			if (scrub.timer != null) clearTimeout(scrub.timer);
+			if (scrub.range) {
+				this._finishedProgressValue = scrub.value;
+				if (!scrub.released) this.ignoreProgressPointerTail(scrub.pointer);
+			}
+			if (abandoned || scrub.chart !== this.chart) return;
+			this.pauseTime = scrub.time;
+			if (scrub.resume && this.isPlaying && this.isPaused) {
+				this.start();
+			} else if (this.useHtml5Audio && this.html5Audio) {
+				// 已暂停时只提交一次，不在每次滑动时请求音乐。
+				this.html5Audio.currentTime = scrub.time;
+			}
+			this.showControls?.();
+		}
+
+		ignoreProgressPointerTail(pointer) {
+			// 失焦、旋转或更换谱面后，旧按压可能仍给原生滑块送来 input。
+			this._cancelProgressPointerTail?.();
+			const controller = new AbortController();
+			let timer;
+			const clear = () => {
+				controller.abort();
+				if (timer != null) clearTimeout(timer);
+				if (this._cancelProgressPointerTail === clear) this._cancelProgressPointerTail = null;
+			};
+			this._cancelProgressPointerTail = clear;
+			const terminal = event => {
+				if (event.pointerId === pointer && timer == null) timer = setTimeout(clear, 0);
+			};
+			const options = { signal: controller.signal, capture: true };
+			window.addEventListener('pointerup', terminal, options);
+			window.addEventListener('pointercancel', terminal, options);
+		}
+
+		cancelPreviewHitSounds() {
+			if (!this._previewHitSources) return;
+			for (const source of this._previewHitSources) {
+				try { source.stop(); } catch (error) {}
+			}
+			this._previewHitSources.clear();
+		}
+
+		isLockedChartInputGuarded() {
+			return this.isLocked && this.isOwnedFullscreen();
+		}
+
+		updateLockedChartInput() {
+			// 标记实际画布，不把选择限制传给同一舞台中的控件。
+			this.canvas?.classList?.toggle('rizplayer-locked-fullscreen-surface', !!this.isLockedChartInputGuarded());
+		}
+
+		bindLockedChartInput() {
+			const stopPictureDefault = event => {
+				if ((event.target === this.canvas || event.target === this.stage) && this.isLockedChartInputGuarded()) {
+					event.preventDefault();
+				}
+			};
+			const bindSurface = surface => {
+				surface.addEventListener('contextmenu', stopPictureDefault);
+				surface.addEventListener('selectstart', stopPictureDefault);
+			};
+			if (this.stage) bindSurface(this.stage);
+			if (this.canvas && !this.stage?.contains?.(this.canvas)) bindSurface(this.canvas);
+		}
+
+		bindStageContact() {
+			if (!this.stage) return;
+			const swipe = this.bindChartSwipeSurface();
+			// 谱面手势不把舞台变成点击按钮，也不添加按钮角色。
+			// 保留浏览器原生拖动和双指缩放；
+			// 禁止谱面上的浏览器双击缩放，以免与播放器手势冲突。
+			this.stage.style?.setProperty('cursor', 'auto', 'important');
+			this.canvas.style.setProperty('cursor', 'auto', 'important');
+			this.stage.style?.setProperty('touch-action', 'manipulation');
+			this.canvas.style.setProperty('touch-action', 'manipulation');
+			this.canvas.style.setProperty('-webkit-tap-highlight-color', 'transparent');
+
+			const DOUBLE_MS = 300, MAX_CONTACT_MS = 400;
+			const onPicture = event => event.target === this.stage || event.target === this.canvas || event.target === swipe;
+			let contact = null, pending = null, timer = null;
+			const clearSingle = () => {
+				const previous = pending;
+				if (timer != null) clearTimeout(timer);
+				pending = timer = null;
+				return previous;
+			};
+			const finishDrag = tap => {
+				if (!tap?.axis) return;
+				try { if (swipe.hasPointerCapture(tap.id)) swipe.releasePointerCapture(tap.id); } catch (_) {}
+				this.finishProgressScrub(tap.scrub);
+			};
+			const cancel = () => {
+				const previous = contact;
+				contact = null;
+				clearSingle();
+				finishDrag(previous);
+				this.hideGestureLevel();
+			};
+			this._cancelStageContact = cancel;
+			const samePointer = event => contact && event.pointerId === contact.id;
+			const moved = event => Math.hypot(event.clientX - contact.x, event.clientY - contact.y) > 10;
+			const nearby = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) <= (a.type === 'mouse' ? 12 : 24);
+			const stillCurrent = tap => !this.exportMode && !this.isLocked && this.isPlaying === tap.playing &&
+				this.isPaused === tap.paused && this.getFullscreenOwner() === tap.fullscreen;
+			const single = tap => {
+				if (!stillCurrent(tap) || !this.isPlaying || this._progressScrub) return;
+				if (tap.type === 'mouse' && tap.trusted && (!tap.fullscreen || tap.fullscreen === this.container)) {
+					this.togglePause();
+					return;
+				}
+				if (this.isPaused || tap.type === 'mouse') return;
+				if (this.controlsVisible) this.hideControls();
+				else this.showControls();
+			};
+
+			// 操作控制按钮或另一播放器时，
+			// 不让先前等待中的谱面点按干扰或被误判为双击。
+			document.addEventListener('pointerdown', event => {
+				if (((contact || pending) && !onPicture(event)) ||
+					(contact && event.pointerType === 'touch' && contact.id !== event.pointerId)) cancel();
+			}, { capture: true, passive: true });
+			window.addEventListener('blur', cancel);
+			window.addEventListener('orientationchange', cancel);
+			window.screen?.orientation?.addEventListener?.('change', cancel);
+			document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
+			const currentDrag = tap => !this.isLocked && !this.exportMode && tap.chart === this.chart &&
+				tap.fullscreen === this.getFullscreenOwner() && (!tap.fullscreen || tap.fullscreen === this.container) &&
+				(!tap.scrub || this._progressScrub === tap.scrub);
+			const dragPreview = (tap, event) => {
+				const seconds = tap.scrubTime + (event.clientX - tap.x) / tap.dragWidth * Math.min(this.audioDuration, 30);
+				this.previewProgressScrub(seconds, undefined, tap.scrub);
+			};
+			this.stage.addEventListener('pointerdown', event => {
+				if (!event.isPrimary || event.button !== 0 || !onPicture(event) || this.isLocked || this.exportMode) {
+					cancel();
+					return;
+				}
+				const fullscreen = this.getFullscreenOwner();
+				const canDrag = swipe && event.target === swipe && event.pointerType === 'touch' &&
+					this.isPlaying && this.chart && this.audioDuration > 0 && (!fullscreen || fullscreen === this.container);
+				const level = canDrag && fullscreen === this.container && this._chartSwipeVertical &&
+					this.isCoarseInputDevice() && !this._progressScrub;
+				contact = { id: event.pointerId, x: event.clientX, y: event.clientY, start: event.timeStamp,
+					type: event.pointerType, trusted: event.isTrusted, fullscreen, chart: this.chart,
+					dragWidth: canDrag ? this._chartSwipeWidth : 0,
+					level: level ? (event.clientX < this._chartSwipeCenter ? 'brightness' : 'volume') : null,
+					levelHeight: level ? this._chartSwipeLevelHeight : 0 };
+			}, { passive: true });
+			this.stage.addEventListener('pointermove', event => {
+				if (!samePointer(event)) return;
+				const tap = contact;
+				if (tap.dragWidth) {
+					if (!currentDrag(tap)) { cancel(); return; }
+					if (!tap.axis) {
+						const dx = Math.abs(event.clientX - tap.x);
+						const dy = Math.abs(event.clientY - tap.y);
+						// 非自有移动全屏保留页面原生竖拖。全屏仍等待明确的轴向意图。
+						if (!tap.level && dy >= 10 && dx < dy * 1.4) { cancel(); return; }
+						if (dx >= 14 && dx >= dy * 1.4) {
+							tap.scrub = this.beginProgressScrub({ pointer: tap.id });
+							if (!tap.scrub) { cancel(); return; }
+							tap.scrubTime = tap.scrub.time;
+							tap.axis = 'seek';
+						} else if (tap.level && dy >= 14 && dy >= dx * 1.4 && !this._progressScrub) {
+							tap.initialLevel = tap.level === 'brightness' ? (this._gestureBrightness ?? 1) : this.masterVolume;
+							tap.axis = 'level';
+						} else return;
+						clearSingle();
+						this.hideGestureLevel();
+						try { swipe.setPointerCapture(tap.id); } catch (_) {}
+					}
+					if (tap.axis === 'seek') dragPreview(tap, event);
+					else if (!this._progressScrub) this.previewGestureLevel(tap, event);
+					else cancel();
+				} else if (moved(event)) cancel();
+			}, { passive: true });
+			for (const type of ['pointercancel', 'pointerleave', 'lostpointercapture']) {
+				this.stage.addEventListener(type, event => {
+					// 触点正常抬起后，隐式指针捕获通常会释放。
+					// 此时触点已清空，已记录的点按仍有效。
+					if (samePointer(event)) cancel();
+				}, { passive: true });
+			}
+			this.stage.addEventListener('pointerup', event => {
+				if (!samePointer(event)) return;
+				if (contact.axis) {
+					const tap = contact;
+					contact = null;
+					if (!currentDrag(tap)) this.hideGestureLevel();
+					else if (tap.axis === 'seek') dragPreview(tap, event);
+					else if (!this._progressScrub) {
+						this.previewGestureLevel(tap, event);
+						this.hideGestureLevel(720);
+					}
+					finishDrag(tap);
+					return;
+				}
+				const elapsed = event.timeStamp - contact.start;
+				const valid = onPicture(event) && event.isPrimary && event.button === 0 &&
+					event.pointerType === contact.type && !moved(event) &&
+					elapsed >= 0 && elapsed <= MAX_CONTACT_MS && !this.isLocked;
+				const trusted = contact.trusted && event.isTrusted;
+				contact = null;
+				if (!valid) { clearSingle(); return; }
+
+				const previous = clearSingle();
+				const tap = {
+					type: event.pointerType, x: event.clientX, y: event.clientY, time: event.timeStamp, trusted,
+					playing: this.isPlaying, paused: this.isPaused, fullscreen: this.getFullscreenOwner()
+				};
+				const wait = previous ? tap.time - previous.time : Infinity;
+				const pair = previous && stillCurrent(previous) && previous.type === tap.type &&
+					wait >= 0 && wait <= DOUBLE_MS && nearby(tap, previous);
+				if (pair && tap.type === 'touch' && this.isPlaying) {
+					this.togglePause();
+					return;
+				}
+				if (pair && tap.type === 'mouse' && previous.trusted && tap.trusted &&
+					(!tap.fullscreen || tap.fullscreen === this.container)) {
+					// 在受信任的输入事件内同步请求全屏；
+					// 若延后执行，浏览器的瞬时用户激活可能已失效。
+					this.toggleFullscreen();
+					return;
+				}
+				if (previous) single(previous);
+				pending = tap;
+				timer = setTimeout(() => {
+					if (pending !== tap) return;
+					timer = null;
+					// 若附近的第二个触点还未抬起，
+					// 等它抬起或取消再决定是否切换控制栏。
+					if (contact && contact.type === tap.type && nearby(tap, contact)) return;
+					single(clearSingle());
+				}, DOUBLE_MS);
+			}, { passive: true });
+		}
+
+
+		bindChartSwipeSurface() {
+			if (!(navigator.maxTouchPoints > 0 || this._isTouchDevice) ||
+				!window.CSS?.supports?.('touch-action', 'pan-y pinch-zoom')) return null;
+			// 单独命中真实谱面矩形，让边沿、留黑、侧栏和控件沿用浏览器原生手势。
+			const surface = document.createElement('div');
+			surface.className = 'rizplayer-chart-swipe-surface';
+			surface.setAttribute('aria-hidden', 'true');
+			this.stage.appendChild(surface);
+			this._chartSwipeSurface = surface;
+			const scrim = document.createElement('div');
+			scrim.className = 'rizplayer-gesture-dim';
+			scrim.setAttribute('aria-hidden', 'true');
+			this.stage.appendChild(scrim);
+			this._gestureScrim = scrim;
+
+			const hud = document.createElement('div');
+			hud.className = 'rizplayer-gesture-hud';
+			hud.setAttribute('aria-hidden', 'true');
+			const label = document.createElement('span');
+			const meter = document.createElement('div');
+			meter.className = 'rizplayer-gesture-meter';
+			meter.appendChild(document.createElement('i'));
+			hud.appendChild(label);
+			hud.appendChild(meter);
+			this.stage.appendChild(hud);
+			this._gestureHud = { hud, label, meter };
+
+			const schedule = () => this.scheduleChartSwipeLayout();
+			if (typeof ResizeObserver === 'function') {
+				this._chartSwipeObserver = new ResizeObserver(schedule);
+				this._chartSwipeObserver.observe(this.stage);
+				this._chartSwipeObserver.observe(this.canvas);
+			}
+			window.addEventListener('resize', schedule, { passive: true });
+			window.visualViewport?.addEventListener('resize', schedule, { passive: true });
+			window.visualViewport?.addEventListener('scroll', schedule, { passive: true });
+			schedule();
+			return surface;
+		}
+
+		scheduleChartSwipeLayout() {
+			if (!this._chartSwipeSurface || this._chartSwipeFrame != null) return;
+			this._chartSwipeFrame = requestAnimationFrame(() => {
+				this._chartSwipeFrame = null;
+				this.layoutChartSwipeSurface();
+			});
+		}
+
+		layoutChartSwipeSurface() {
+			const surface = this._chartSwipeSurface;
+			const view = window.visualViewport;
+			const canvas = this.getFullscreenContentBox(this.canvas);
+			const stage = this.stage.getBoundingClientRect();
+			let w = canvas.width, h = canvas.height, x = canvas.x, y = canvas.y;
+			// object-fit: contain 及横向合成两侧都不是可拖动的谱面。
+			if (this.canvas.width > 0 && this.canvas.height > 0 && w > 0 && h > 0) {
+				const aspect = this.canvas.width / this.canvas.height;
+				const cw = Math.min(w, h * aspect), ch = Math.min(h, w / aspect);
+				x += (w - cw) / 2; y += (h - ch) / 2;
+				w = cw; h = ch;
+			}
+			if (this.pcMode && this.gameCanvas?.height > 0) {
+				const center = Math.min(w, h * this.gameCanvas.width / this.gameCanvas.height);
+				x += (w - center) / 2; w = center;
+			}
+			const [safeTop, safeRight, safeBottom, safeLeft] = this.readCustomSafeArea();
+			const vertical = this.isOwnedFullscreen() && this.isCoarseInputDevice() &&
+				window.CSS.supports('touch-action', 'pinch-zoom');
+			const edge = view?.offsetLeft || 0, rightEdge = edge + (view?.width || window.innerWidth);
+			const left = Math.max(x, stage.left, edge + Math.max(24, safeLeft));
+			const right = Math.min(x + w, stage.right, rightEdge - Math.max(24, safeRight));
+			const rail = getSongProgressRailGeometry(canvas.width, canvas.height);
+			const railTop = Math.max(canvas.y + rail.y,
+				this.isOwnedFullscreen() ? this.container.getBoundingClientRect().top + safeTop + rail.safeY : -Infinity);
+			const top = Math.max(y + 20, stage.top, railTop + rail.height + 4);
+			const lowerEdge = (view?.offsetTop || 0) + (view?.height || window.innerHeight);
+			const bottom = Math.min(y + h, stage.bottom, vertical ? lowerEdge - Math.max(24, safeBottom) : Infinity);
+			const enabled = right - left >= 48 && bottom > top && !(view?.scale > 1.01);
+			const withLevels = enabled && vertical && bottom - top >= 72;
+			if (this._chartSwipeVertical && (!withLevels || this._chartSwipeLevelHeight !== h ||
+				this._chartSwipeCenter !== x + w / 2)) this._cancelStageContact?.();
+			this._chartSwipeVertical = withLevels;
+			this._chartSwipeWidth = enabled ? w : 0;
+			this._chartSwipeCenter = x + w / 2;
+			this._chartSwipeLevelHeight = h;
+			surface.classList.toggle('vertical', withLevels);
+			surface.hidden = !enabled;
+			const originX = stage.left + (this.stage.clientLeft || 0), originY = stage.top + (this.stage.clientTop || 0);
+			const position = (el, left, top, width, height) => {
+				for (const [key, v] of Object.entries({ left: left - originX, top: top - originY, width, height })) {
+					const px = Math.round(v * 100) / 100 + 'px';
+					if (el.style[key] !== px) el.style[key] = px;
+				}
+			};
+			if (enabled) position(surface, left, top, right - left, bottom - top);
+			if (vertical && w > 0 && h > 0) position(this._gestureScrim, x, y, w, h);
+		}
+
+		previewGestureLevel(tap, event) {
+			// 约半个谱面高度覆盖完整幅度。方向和左右都只在起手时确定。
+			const delta = (tap.y - event.clientY) / Math.max(120, tap.levelHeight * 0.55);
+			const percent = Math.round(Math.max(tap.level === 'brightness' ? 0.3 : 0, Math.min(1, tap.initialLevel + delta)) * 100);
+			if (percent === tap.lastLevel || tap.volumeUnsupported) return;
+			tap.lastLevel = percent;
+			const value = percent / 100;
+			if (tap.level === 'brightness') {
+				this._gestureBrightness = value;
+				this._gestureScrim.style.opacity = ((100 - percent) / 100).toString();
+				this._gestureScrim.classList.toggle('dimmed', percent < 100);
+			} else {
+				tap.volumeUnsupported = !this.adjustMasterVolume(value - this.masterVolume, true);
+			}
+			const { hud, label, meter } = this._gestureHud;
+			hud.classList.toggle('right', tap.level === 'volume');
+			meter.hidden = tap.volumeUnsupported === true;
+			meter.style.setProperty('--rizplayer-level', percent + '%');
+			label.textContent = tap.volumeUnsupported ? '请用系统音量键' :
+				(tap.level === 'brightness' ? '亮度 ' : '音量 ') + percent + '%';
+			hud.classList.add('show');
+		}
+
+		hideGestureLevel(delay = 0) {
+			if (!this._gestureHud) return;
+			if (this._gestureHudTimeout != null) clearTimeout(this._gestureHudTimeout);
+			this._gestureHudTimeout = null;
+			if (delay) {
+				this._gestureHudTimeout = setTimeout(() => this.hideGestureLevel(), delay);
+			} else this._gestureHud.hud.classList.remove('show');
+		}
+
+		getCustomExportFrame(resolution) {
+			return this.ratio === 'custom' ? getCustomExportFrame(this._customDisplayRatio, resolution) : null;
+		}
+
+		setCustomRatio(width, height) {
+			if (this.exportMode) return { error: '导出期间不能更改预览比例。', side: 'width' };
+			const result = parseCustomRatio(width, height);
+			if (result.error) return result;
+			if (this.ratio !== 'custom' || this._customDisplayRatio?.label !== result.label) {
+				this._customDisplayRatio = result;
+				this.setRatio('custom');
+			}
+			return result;
+		}
+
+		setRatio(ratio) {
+			if (this.exportMode) return;
+			const custom = ratio === 'custom' ? this._customDisplayRatio : null;
+			if (!RATIO_PRESETS.includes(ratio) && !custom) return;
+			this.clearCustomInlineCanvas();
+			this.clearNativeFullscreenCanvas();
+			this.ratio = ratio;
+			if (this.ratioLabel) {
+				this.ratioLabel.dataset.ratio = ratio;
+				this.ratioLabel.textContent = custom?.label || RATIO_LABELS[ratio];
+			}
+			if (custom) {
+				this.pcMode = false;
+				this.canvas.dataset.ratio = 'custom';
+				this.scheduleSongProgressLayout();
+				if (this.isOwnedFullscreen()) {
+					this.updateCanvasForFullscreen(true);
+					this.scheduleFullscreenLayout(true);
+				} else {
+					this.bindCustomInlineCanvas(custom);
+				}
+				return;
+			}
+			// 电脑内嵌的「填充」使用 PC 版式，但不改实际选项与导出比例。
+			const previewRatio = ratio === 'auto' ? (this.isDesktopInlineFill() ? 'pc' : '9:16') : ratio;
+			this.canvas.dataset.ratio = previewRatio;
+			this.scheduleSongProgressLayout();
+
+			if (previewRatio === 'pc') {
+				// PC 模式：在 16:9 画布中居中绘制 9:16 谱面
 				this.pcMode = true;
 				this.canvas.width = 1920;
 				this.canvas.height = 1080;
 				this.canvas.style.aspectRatio = '16/9';
 
-				// 创建离屏游戏画布 (9:16)
-				if (!this.gameCanvas) {
-					this.gameCanvas = document.createElement('canvas');
-					this.gameCtx = this.gameCanvas.getContext('2d');
-				}
-				this.gameCanvas.width = 1080;
-				this.gameCanvas.height = 1920;
+				// 创建离屏谱面画布 (9:16)
+				this.ensureGameCanvas();
+				this.resizePreview(this.canvas.width, this.canvas.height, 1);
 
-				// 设置游戏画布的变换
+				// 设置谱面画布变换
 				this.gameCtx.setTransform(1, 0, 0, 1, 0, 0);
 				this.gameCtx.translate(this.gameCanvas.width / 2, this.gameCanvas.height / 2 + this.getJudgeLineOffset());
 			} else {
 				this.pcMode = false;
 
-				// 设置画布分辨率
-				const parts = ratio.split(':').map(Number);
-				const aspectRatio = parts[0] / parts[1];
+				const [width, height] = previewRatio.split(':').map(Number);
+				this.resizePreview(1920 * width / height, 1920, 1);
 
-				if (aspectRatio >= 1) {
-					this.canvas.width = 1080;
-					this.canvas.height = Math.round(1080 / aspectRatio);
-				} else {
-					this.canvas.height = 1920;
-					this.canvas.width = Math.round(1920 * aspectRatio);
-				}
-
-				this.canvas.style.aspectRatio = ratio.replace(':', '/');
+				this.canvas.style.aspectRatio = previewRatio.replace(':', '/');
 
 				// 重置变换
 				this.ctx.setTransform(1, 0, 0, 1, 0, 0);
 				this.ctx.translate(this.canvas.width / 2, this.canvas.height / 2 + this.getJudgeLineOffset());
 			}
 
-			// 若谱面已加载但未在播放，则重绘
+			// 已全屏时也允许切换比例。
+			if (this.container && this.isOwnedFullscreen()) {
+				this.updateCanvasForFullscreen(true);
+				if (ratio === 'auto') this.scheduleFullscreenLayout(true);
+				return;
+			}
+			// 谱面已加载但未播放时，重绘当前画面
 			if (this.chart && (this.isPaused || !this.isPlaying)) {
 				this.render(this.pauseTime);
 			}
 		}
 
 		async load() {
+			if (this.loadingController) return;
+
 			this.playBtn.disabled = true;
 			this.playBtn.style.display = 'none';
-			if (this.loadingDiv) {
-				this.loadingDiv.style.display = 'flex';
-			}
-			if (this.loadingText) {
-				this.loadingText.textContent = '加载中...';
-			}
+			if (this.loadingDiv) this.loadingDiv.style.display = 'flex';
+			if (this.loadingText) this.loadingText.textContent = '加载谱面和音频...';
 
-			// 检查资源是否已经加载
 			if (this.chart && (this.audioBuffer || this.html5Audio)) {
-				// 资源已加载，直接开始播放
-				this.overlay.classList.add('hidden');
-				this.container.querySelector('.rizplayer-controls-wrapper').classList.add('visible');
+				// 自然结束后沿用已解码的歌曲，但头尾命中状态需要从头建立。
+				this.cancelPreviewHitSounds();
 				this.initRenderObjects();
-				this.start();
+				if (this.pauseTime > 0) this.updateNoteStatesForSeek(this.pauseTime);
+				this.startLoadedPreview();
 				return;
 			}
 
-
+			const controller = new AbortController();
+			this.loadingController = controller;
+			let loadedAudio;
 			try {
-				// 初始化音频上下文
 				if (!this.audioContext) {
 					this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
 				}
+				const signal = controller.signal;
+				const requestChart = (url, requestSignal) => fetch(url, { signal: requestSignal }).then(response => {
+					if (!response.ok) throw new Error('Chart not found: ' + response.status);
+					return response.json();
+				});
+				let earlyChart;
 				if (this.audioContext.state === 'suspended') {
+					// 在同一点击中恢复音频，并只并行请求当前谱面；音乐和贴图不提前加载。
+					const url = this.getUrls(this.normalDiffs[this.currentDiffIndex]).chart;
+					const lookahead = new AbortController();
+					signal.addEventListener('abort', () => lookahead.abort(signal.reason), { once: true });
+					const request = requestChart(url, lookahead.signal);
+					// 恢复音频尚未完成时，网络错误也必须有处理器。
+					request.catch(() => {});
+					earlyChart = { url, lookahead, request };
 					await this.audioContext.resume();
+					signal.throwIfAborted();
 				}
 
-			// 确定 URL
-			const diffStr = this.normalDiffs[this.currentDiffIndex];
-			const urls = this.getUrls(diffStr);
-
-			// 更新难度条颜色
-			if (this.header) {
-				this.header.style.backgroundColor = this.getDiffColor(diffStr);
-				this.header.textContent = diffStr;
-			}
-
-			// 加载谱面
-			if (this.loadingText) this.loadingText.textContent = '加载谱面...';
-			const chartResponse = await fetch(urls.chart);
-			if (!chartResponse.ok) {
-				throw new Error(`Chart not found: ${chartResponse.status}`);
-			}
-			this.chart = await chartResponse.json();
-
-			// 自动检测异常 (mr) 谱面是否可用
-			this.probeAnomalyChart();
-
-				// 加载音频 (带降级方案)
-				if (this.loadingText) this.loadingText.textContent = '加载音频...';
-				try {
-					const audioResponse = await fetch(urls.audio, { mode: 'cors' });
-					if (!audioResponse.ok) {
-						throw new Error(`HTTP ${audioResponse.status}`);
-					}
-					const audioData = await audioResponse.arrayBuffer();
-					if (audioData.byteLength < 1000) {
-						throw new Error('File too small');
-					}
-					this.audioBuffer = await this.audioContext.decodeAudioData(audioData);
-					this.audioDuration = this.audioBuffer.duration;
-					this.useHtml5Audio = false;
-			} catch (audioError) {
-				this.audioBuffer = null;
-				this.useHtml5Audio = true;
-					this.html5Audio = new Audio();
-					this.html5Audio.src = urls.audio;
-
-					await new Promise((resolve, reject) => {
-						const timeout = setTimeout(() => reject(new Error('Audio timeout')), 15000);
-						this.html5Audio.oncanplaythrough = () => { clearTimeout(timeout); resolve(); };
-						this.html5Audio.onerror = () => {
-							clearTimeout(timeout);
-							reject(new Error('Audio CORS error. Server needs Access-Control-Allow-Origin header.'));
-						};
-						this.html5Audio.load();
-					});
-					this.audioDuration = this.html5Audio.duration || 180; // 兜底 3 分钟
+				const diff = this.normalDiffs[this.currentDiffIndex];
+				const urls = this.getUrls(diff);
+				if (this.header) {
+					this.header.style.backgroundColor = this.getDiffColor(diff);
+					this.header.textContent = diff;
 				}
 
-				// 加载打击音效
-				if (this.loadingText) this.loadingText.textContent = '加载音效...';
-				await this.loadHitSounds();
+				// 若等待时切换难度，取消旧请求，仍使用恢复后选中的谱面。
+				if (earlyChart && earlyChart.url !== urls.chart) {
+					earlyChart.lookahead.abort();
+					earlyChart = null;
+				}
+				const chartRequest = earlyChart ? earlyChart.request : requestChart(urls.chart, signal);
+				const audioRequest = this.loadPreviewAudio(urls.audio, signal).then(audio => {
+					loadedAudio = audio;
+					return audio;
+				});
+				const [chart, audio] = await Promise.all([chartRequest, audioRequest, this.loadHitSounds()]);
+				const selected = this.getUrls(this.normalDiffs[this.currentDiffIndex]);
+				if (selected.chart !== urls.chart || selected.audio !== urls.audio) {
+					throw new Error('Chart selection changed while loading');
+				}
 
-				// 初始化渲染对象
+				this.chart = chart;
+				this.audioBuffer = audio.buffer;
+				this._previewDecodedAudioUrl = audio.buffer ? urls.audio : null;
+				this.html5Audio = audio.element;
+				this.useHtml5Audio = !!audio.element;
+				this.audioDuration = audio.duration;
+				this.probeAnomalyChart();
 				this.initRenderObjects();
-
-				// 隐藏覆盖层并开始
-				this.overlay.classList.add('hidden');
-				this.container.querySelector('.rizplayer-controls-wrapper').classList.add('visible');
-				this.start();
-
-		} catch (error) {
-			this.playBtn.disabled = false;
-			this.playBtn.style.display = '';
-			if (this.loadingDiv) this.loadingDiv.style.display = 'none';
+				this.startLoadedPreview();
+			} catch (error) {
+				controller.abort();
+				if (loadedAudio?.element) {
+					loadedAudio.element.removeAttribute('src');
+					loadedAudio.element.load();
+				}
+				this.chart = null;
+				this.audioBuffer = null;
+				this._previewDecodedAudioUrl = null;
+				this.html5Audio = null;
+				this.useHtml5Audio = false;
+				this.audioDuration = 0;
+				this.updateSongProgress(null);
+				this.playBtn.disabled = false;
+				this.playBtn.style.display = '';
+				if (this.loadingDiv) this.loadingDiv.style.display = 'none';
+			} finally {
+				this.loadingController = null;
+			}
 		}
-	}
+
+		startLoadedPreview() {
+			this.overlay.classList.add('hidden');
+			this.container.querySelector('.rizplayer-controls-wrapper').classList.add('visible');
+			this.start();
+		}
+
+		async loadPreviewAudio(url, signal) {
+			try {
+				const response = await fetch(url, { mode: 'cors', signal });
+				if (!response.ok) throw new Error('HTTP ' + response.status);
+				const bytes = await response.arrayBuffer();
+				if (bytes.byteLength < 1000) throw new Error('Audio file is too small');
+				const buffer = await this.audioContext.decodeAudioData(bytes);
+				signal.throwIfAborted();
+				return { buffer, element: null, duration: buffer.duration };
+			} catch (error) {
+				signal.throwIfAborted();
+			}
+
+			const element = new Audio();
+			await new Promise((resolve, reject) => {
+				const finish = error => {
+					clearTimeout(timer);
+					signal.removeEventListener('abort', onAbort);
+					element.oncanplaythrough = null;
+					element.onerror = null;
+					if (error) {
+						element.removeAttribute('src');
+						element.load();
+						reject(error);
+					} else {
+						resolve();
+					}
+				};
+				const onAbort = () => finish(signal.reason);
+				const timer = setTimeout(() => finish(new Error('Audio timeout')), 15000);
+				signal.addEventListener('abort', onAbort, { once: true });
+				element.oncanplaythrough = () => finish();
+				element.onerror = () => finish(new Error('Audio playback failed'));
+				element.src = url;
+				element.load();
+			});
+			return { buffer: null, element, duration: element.duration || 180 };
+		}
 
 		parseDiff(diffStr) {
-			// "mr_IN13" / "CN_EZ" -> {variant, base}；"IN13" / "SP15" -> {variant:null, base}
+			// "mr_IN13" / "CN_EZ" → {variant, base}；"IN13" / "SP15" → {variant:null, base}
 			const s = String(diffStr || '');
 			const m = s.match(/^(mr|cn)[_ ]?([A-Za-z]+)/i);
 			if (m) {
@@ -1161,7 +2061,7 @@
 		}
 
 		getDiffColor(diffStr) {
-			// 各槽位的自定义颜色 (colorN 模板参数) 优先于默认值
+			// 优先使用难度项的自定义颜色 (模板参数 colorN)。
 			if (this.customDiffColors && Object.keys(this.customDiffColors).length) {
 				const slot = this._colorSlotFor(diffStr);
 				if (slot && this.customDiffColors[slot]) return this.customDiffColors[slot];
@@ -1175,9 +2075,9 @@
 		}
 
 		_colorSlotFor(diffStr) {
-			// 解析 diffStr 对应的、从 1 开始计数的 difficulties 槽位 (其 colorN 生效):
-			// - 异常/cn 启用时：第一个与生效变体匹配的 mr_/cn_ 条目
-			// - 否则：该普通难度在列表中的确切位置
+			// 找到 diffStr 对应的 colorN 位置 (从 1 开始)：
+			// - 启用异象/CN 时，取与当前变体匹配的第一个 mr_/cn_ 项
+			// - 否则取普通难度的准确位置
 			const diffs = this.difficulties || [];
 			const { variant } = this.parseDiff(diffStr);
 			const effVariant = variant || (this.anomalyOn ? this.declaredVariant : null);
@@ -1193,7 +2093,7 @@
 		}
 
 		getUrls(diffStr) {
-			// 若提供了显式 URL，则直接使用
+			// 优先使用显式提供的 URL
 			if (this.chartUrl && this.audioUrl) {
 				return {
 					chart: this.chartUrl,
@@ -1202,16 +2102,16 @@
 			}
 
 			const { variant, base } = this.parseDiff(diffStr);
-			// 当难度本身不含变体时，变体开关会套用声明的变体 (mr 或 cn)
+			// 当前难度没有变体时，切换开关应用模板声明的 mr 或 cn。
 			const effVariant = variant || (this.anomalyOn && this.declaredVariant ? this.declaredVariant : null);
 
-			// 若服务器提供了映射后的文件名，则使用它，否则使用原始曲名
+			// 优先使用服务器映射的文件名，否则使用原曲名。
 			let chartName, audioName;
 			if (this.mappedChartName || this.mappedAudioName) {
 				chartName = this.mappedChartName || this.mappedAudioName;
 				audioName = this.mappedAudioName || this.mappedChartName;
 			} else {
-				// 回退到原始曲名
+				// 回退到原曲名
 				const safeName = this.songName.replace(/[\\/:\*\?"<>\|]/g, '-');
 				chartName = encodeURIComponent(safeName);
 				audioName = chartName;
@@ -1229,13 +2129,13 @@
 			const btn = this.container.querySelector('.rizplayer-anomaly-btn');
 			if (btn) btn.classList.toggle('active', this.anomalyOn);
 
-			// 更新难度条颜色以反映变体状态
+			// 更新难度栏颜色，反映当前变体。
 			if (this.header) {
 				const diffStr = this.normalDiffs[this.currentDiffIndex];
 				this.header.style.backgroundColor = this.getDiffColor(diffStr);
 			}
 
-			// 停止播放，使下次加载使用新的谱面 (与 switchDifficulty 相同)
+			// 停止播放，下次加载新谱面 (同 switchDifficulty)。
 			if (this.chart) {
 				this.stop();
 				this.chart = null;
@@ -1243,7 +2143,7 @@
 		}
 
 		probeAnomalyChart() {
-			// 仅当 difficulties 中声明了 mr_/cn_ 条目且没有显式 URL 时才显示开关
+			// 仅在声明了 mr_/cn_ 且未显式提供 URL 时显示开关。
 			const btn = this.container.querySelector('.rizplayer-anomaly-btn');
 			if (!btn) return;
 			if ((this.chartUrl && this.audioUrl) || !this.hasAnomaly) {
@@ -1254,9 +2154,9 @@
 		}
 
 		async loadHitSounds() {
-			// 创建用于控制打击音音量的 gain 节点
+			// 创建打击音音量控制用的 GainNode
 			if (this.audioContext && !this.hitGainNode) {
-				// 确保 masterGainNode 存在
+				// 确保 masterGainNode 已创建
 				if (!this.masterGainNode) {
 					this.masterGainNode = this.audioContext.createGain();
 					this.masterGainNode.gain.value = this.masterVolume;
@@ -1267,7 +2167,7 @@
 				this.hitGainNode.connect(this.masterGainNode);
 			}
 
-			// 解码内嵌的 base64 音效 (无需网络请求，不受 CDN CORS 影响)
+			// 解码内嵌 Base64 音效，不走网络，也不受 CDN 跨域限制。
 			const sfx = window.RIZPLAYER_SFX || {};
 			const names = ['hit', 'drag'];
 			for (let i = 0; i < names.length; i++) {
@@ -1282,30 +2182,35 @@
 					}
 					this.hitBuffers[i] = await this.audioContext.decodeAudioData(bytes.buffer);
 				} catch (e) {
-					// 音效保持静音
+					// 打击音保持静音
 				}
 			}
 		}
 
 		playHitSound(type) {
-			// 类型：0=tap、1=drag、2=hold
+			// 只处理 Tap、Drag 和 Hold；Drag 使用单独的打击音。
+			if (!isPlayableNoteType(type)) return;
 			const bufferIndex = type === 1 ? 1 : 0;
 
-			// 导出模式下收集打击事件而非播放声音
+			// 导出时收集打击事件，不播放打击音
 			if (this.exportMode) {
 				this.hitSoundEvents.push({
 					time: this.currentExportTime,
-					type: bufferIndex  // 0=hit、1=drag
+					type: bufferIndex  // 音效类型：0=hit，1=drag
 				});
 				return;
 			}
 
+			if (this._progressScrub) return;
 			const buffer = this.hitBuffers[bufferIndex] || this.hitBuffers[0];
 
 			if (buffer && this.audioContext && this.hitGainNode) {
 				const source = this.audioContext.createBufferSource();
 				source.buffer = buffer;
 				source.connect(this.hitGainNode);
+				const active = this._previewHitSources ||= new Set();
+				active.add(source);
+				source.onended = () => active.delete(source);
 				source.start(0);
 			}
 		}
@@ -1318,12 +2223,15 @@
 		}
 
 		initRenderObjects() {
+			this._nativeNoteDepthPrevious = null;
+			this._hasMovingNoteDepth = false;
 			this.canvasInstances = [];
 			this.lineInstances = [];
+			this.judgedLineDepthPlan = [];
 			this.noteInstances = [];
 			this.hitEffects = [];
 
-			// 若尚未加载则加载贴图
+			// 尚未加载时加载贴图
 			if (!this.texturesLoaded && this.assetsPath) {
 				this.loadTextures();
 			}
@@ -1333,7 +2241,7 @@
 			if (!this.chart.lines) this.chart.lines = [];
 			if (!this.chart.bpmShifts) this.chart.bpmShifts = [];
 
-			// 创建画布 (canvasMove) 实例
+			// 创建 Canvas 实例
 			for (let i = 0; i < this.chart.canvasMoves.length; i++) {
 				this.canvasInstances.push(new CanvasObject(this, i));
 			}
@@ -1341,35 +2249,46 @@
 			// 创建判定线实例与音符
 			for (let i = 0; i < this.chart.lines.length; i++) {
 				const lineInfo = this.chart.lines[i];
-				this.lineInstances.push(new LineObject(this, i, lineInfo));
+				const line = new LineObject(this, i, lineInfo);
+				this.lineInstances.push(line);
+				line.buildJudgedLineGroups(this.judgedLineDepthPlan);
 
-				// 为该判定线创建音符
+				// 为该判定线创建支持的音符；跳过未知类型。
 				if (lineInfo.notes) {
 					for (let j = 0; j < lineInfo.notes.length; j++) {
-						this.noteInstances.push(new NoteObject(this, j, lineInfo.notes[j], lineInfo));
+						const note = lineInfo.notes[j];
+						if (!isPlayableNoteType(note?.type)) continue;
+						const instance = new NoteObject(this, j, note, lineInfo, this.noteInstances.length);
+						this.noteInstances.push(instance);
+						if (instance.nativeNoteOwner.moving) this._hasMovingNoteDepth = true;
 					}
 				}
 			}
+			// 正交相机沿 +Z 观察：远处先画；同一深度保留原来的谱面顺序。
+			this.judgedLineDepthPlan.sort((a, b) => b.depth - a.depth || a.order - b.order);
+			for (let i = 0; i < this.judgedLineDepthPlan.length; i++) this.judgedLineDepthPlan[i].depthOrder = i;
 		}
 
 		/**
-		 * 根据跳转时间更新音符状态
-		 * 将本应已被判定的音符标记为已命中
+		 * 按跳转后的时间更新音符状态
+		 * 该时间前应已判定的音符标记为命中
 		 */
 		updateNoteStatesForSeek(time) {
+			this._nativeNoteDepthPrevious = null;
 			const tick = secondsToTick(time, this.chart.bpmShifts, this.chart.bPM);
 
-			// 清空视觉效果
+			// 清理视觉特效
 			this.hitEffects = [];
 
-			// 逐个更新音符的命中状态
+			// 更新各音符的命中状态，同时丢弃之前一轮的动态 Hold 深度。
 			for (const note of this.noteInstances) {
+				note.nativeHoldLocalDepth = null;
 				if (tick >= note.info.time) {
-					// 该音符此时应已被命中
+					// 音符应已命中
 					note.isHit = true;
 					note.isPlayHit = true;
 
-					// 对长按音符，还要检查尾部是否也已命中
+					// 长按音符另行检查尾部是否也已命中
 					if (note.info.type === 2 && note.otherInfo[0] !== undefined) {
 						if (tick >= note.otherInfo[0]) {
 							note.isTailHit = true;
@@ -1378,7 +2297,7 @@
 						}
 					}
 				} else {
-					// 该音符尚未被命中
+					// 音符尚未命中
 					note.isHit = false;
 					note.isPlayHit = false;
 					note.isTailHit = false;
@@ -1387,12 +2306,10 @@
 		}
 
 		start() {
-			// 原始协程在绘制每个过渡帧之前会先按 Time.deltaTime 推进。
-			// 因此每次开始播放时都要重置我们的帧前瞻量。
-			this._lastRiztimeRenderTime = null;
-			this._riztimeRenderLookaheadTicks = 0;
+			if (this._progressScrub) return;
+			this.resetPreviewFrameClock();
 
-			// 确保 masterGainNode 存在
+			// 确保 masterGainNode 已创建
 			if (this.audioContext && !this.masterGainNode) {
 				this.masterGainNode = this.audioContext.createGain();
 				this.masterGainNode.gain.value = this.masterVolume;
@@ -1401,18 +2318,22 @@
 
 			// 创建音频源
 			if (this.useHtml5Audio && this.html5Audio) {
-				// HTML5 Audio 模式
+				// HTML5 Audio 模式。新元素也沿用本播放器已有的试听音量。
+				try { this.html5Audio.volume = this.masterVolume; } catch (_) {}
 				this.html5Audio.currentTime = this.pauseTime;
 				this.html5Audio.playbackRate = this.playbackRate;
 				this.html5Audio.play().catch(() => {});
 
-				this.html5Audio.onended = () => {
-					if (this.isPlaying && !this.isPaused) {
-						this.stop();
-					}
+				const element = this.html5Audio;
+				element.onended = () => {
+					if (this.html5Audio === element && element.ended && this.isPlaying && !this.isPaused) this.stop(true);
 				};
-				this.html5Audio.onwaiting = () => this._enterBuffering();
-				this.html5Audio.onplaying = () => this._exitBuffering();
+				this.html5Audio.onwaiting = () => {
+					if (this.html5Audio === element && this.isPlaying && !this.isPaused) this._enterBuffering();
+				};
+				this.html5Audio.onplaying = () => {
+					if (this.html5Audio === element && this.isPlaying && !this.isPaused) this._exitBuffering();
+				};
 
 				this.audioStartTimestamp = performance.now() / 1000 - this.pauseTime;
 			} else if (this.audioBuffer) {
@@ -1423,34 +2344,96 @@
 				this.audioSource.connect(this.masterGainNode);
 				this.audioSource.start(0, this.pauseTime);
 
-				this.audioSource.onended = () => {
-					if (this.isPlaying && !this.isPaused) {
-						this.stop();
-					}
-				};
+				this.bindBufferEnd(this.audioSource);
 
-				// 记录起始时原始的上下文时间；音频位置 = pauseTime + (ctxNow - _startCtxTime) * playbackRate
+				// 记录开始时的音频上下文时间；播放位置 = pauseTime + (ctxNow - _startCtxTime) * playbackRate
 				this._startCtxTime = this.audioContext.currentTime;
 				this.startTime = this.audioContext.currentTime - this.pauseTime;
 			}
 
 			this.isPlaying = true;
 			this.isPaused = false;
+			this.updatePauseButton();
 
-			// 添加 playing class 以支持自动隐藏控件
+			// 添加 playing 类，启用控制栏自动收起
 			this.container.classList.add('playing');
 			this.container.classList.remove('paused');
-			this.showControls(); // 先显示控件，随后自动隐藏
+			this.showControls(); // 初始显示控制栏，之后自动收起
+			this.updateSongProgress(this.pauseTime);
 
 			this.loop();
 		}
 
-		loop() {
-			if (!this.isPlaying) return;
+		bindBufferEnd(source) {
+			// 停止、跳转或重播时，旧音源的 ended 可能在新音源启动后才到。
+			// 只让当前音源结束这次播放。
+			source.onended = () => {
+				if (this.audioSource === source && this.isPlaying && !this.isPaused) this.stop(true);
+			};
+		}
 
-			// 若正在缓冲，则保持轮询但不渲染
+
+		resetPreviewFrameClock() {
+			this._previewNextPaintAt = null;
+			this._previewLastAudioTime = null;
+		}
+
+		shouldPaintPreviewFrame(timestamp) {
+			if (!Number.isFinite(timestamp) || this.exportMode) return true;
+			const interval = 1000 / (this.previewFpsCap || (this.isCoarseInputDevice() ? 60 : 120));
+			let next = this._previewNextPaintAt;
+			if (next == null || timestamp + interval * 2 < next) next = timestamp;
+			if (timestamp + PREVIEW_FRAME_EPSILON_MS < next) return false;
+			// 保留相位余量，144Hz 上限 120 帧不会退成每隔一帧。
+			this._previewNextPaintAt = next +
+				(1 + Math.max(0, Math.floor((timestamp + PREVIEW_FRAME_EPSILON_MS - next) / interval))) * interval;
+			return true;
+		}
+
+		advancePreviewJudgements(time) {
+			const tick = secondsToTick(time, this.chart.bpmShifts, this.chart.bPM);
+			const due = this._previewDueNotes ||= [];
+			for (const note of this.noteInstances) {
+				if (tick < note.activationTick) continue;
+				if ((!note.isHit && !note.isPlayHit && tick >= note.info.time) ||
+					(note.info.type === 2 && !note.isTailHit && note.otherInfo[0] !== undefined && tick >= note.otherInfo[0])) {
+					due.push(note);
+				}
+			}
+			let depthScale, depthScene;
+			const previousDepth = this._nativeNoteDepthPrevious;
+			if (this._hasMovingNoteDepth) {
+				depthScale = this.getCameraScale(tick);
+				depthScene = getSceneScale(this.pcMode && this.gameCanvas ? this.gameCanvas : this.canvas);
+				this._nativeNoteDepthPrevious = { tick, zoom: depthScale, scene: depthScene };
+			}
+			if (!due.length) return;
+			// 跳过的是画布绘制，命中、音效和特效起始仍按每次浏览器回调的音频时间处理。
+			const canvas = this.canvas;
+			if (this.pcMode && this.gameCanvas) this.canvas = this.gameCanvas;
+			try {
+				const frameTime = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
+				const scale = depthScale ?? this.getCameraScale(tick);
+				const camX = this.getCameraMoveX(tick);
+				for (const field of this.canvasInstances) field.update(tick, frameTime, scale, camX);
+				for (const note of due) {
+					const headScale = note.info.type === 2 ? note.getHoldHeadScale(tick, time) : 1;
+					note.rememberNativeHoldDepth(tick, depthScene, previousDepth, headScale);
+					note.prepare(tick, scale, headScale);
+				}
+			} finally {
+				due.length = 0;
+				this.canvas = canvas;
+			}
+		}
+
+		loop(timestamp) {
+			if (!this.isPlaying || this.isPaused || this._progressScrub) return;
+
+			// 缓冲期间继续轮询，不渲染
 			if (this._isBuffering) {
-				this.animationId = requestAnimationFrame(() => this.loop());
+				this.resetPreviewFrameClock();
+				this.animationId = requestAnimationFrame(now => this.loop(now));
 				return;
 			}
 
@@ -1458,7 +2441,7 @@
 			if (this.useHtml5Audio && this.html5Audio) {
 				currentTime = this.html5Audio.currentTime;
 
-				// 主动缓冲检查：若前方缓冲不足 2 秒，则暂停并缓冲
+				// 前方缓冲不足 2 秒时，暂停并等待缓冲。
 				const buf = this.html5Audio.buffered;
 				if (buf.length > 0 && currentTime < this.audioDuration - 2) {
 					let bufferedAhead = 0;
@@ -1472,16 +2455,27 @@
 						this._enterBuffering();
 						this.html5Audio.pause();
 						this._waitForBuffer();
-						this.animationId = requestAnimationFrame(() => this.loop());
+						this.resetPreviewFrameClock();
+						this.animationId = requestAnimationFrame(now => this.loop(now));
 						return;
 					}
 				}
 			} else {
-				// 考虑 playbackRate：音频按 速率 × 实际时间 推进
+				// 按播放倍速折算音频位置：经过时间 × playbackRate。
 				currentTime = this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * this.playbackRate;
 			}
 
-			// 更新进度滑条
+			const delta = this._previewLastAudioTime != null ? currentTime - this._previewLastAudioTime : 0;
+			this._previewLastAudioTime = currentTime;
+			if (!this.shouldPaintPreviewFrame(timestamp)) {
+				this.advancePreviewJudgements(currentTime);
+				this.animationId = requestAnimationFrame(now => this.loop(now));
+				return;
+			}
+
+			this.updateSongProgress(currentTime);
+
+			// 更新进度滑块
 			if (this.progressSlider && this.audioDuration > 0) {
 				const progress = (currentTime / this.audioDuration) * 100;
 				this.progressSlider.value = Math.min(100, progress);
@@ -1490,16 +2484,17 @@
 
 			// 更新时间显示
 			if (this.timeDisplay && this.audioDuration > 0) {
-				this.timeDisplay.textContent = `${this.formatTime(currentTime)} / ${this.formatTime(this.audioDuration)}`;
+				const text = `${this.formatTime(currentTime)} / ${this.formatTime(this.audioDuration)}`;
+				if (this.timeDisplay.textContent !== text) this.timeDisplay.textContent = text;
 			}
 
-			this.render(currentTime);
+			this.render(currentTime, this.exportMode ? undefined : delta);
 
-			this.animationId = requestAnimationFrame(() => this.loop());
+			this.animationId = requestAnimationFrame(now => this.loop(now));
 		}
 
-		render(time) {
-			// PC 模式下切换到离屏游戏画布进行渲染
+		render(time, previewFrameDelta) {
+			// PC 模式下切到离屏谱面画布渲染
 			let mainCanvas, mainCtx;
 			if (this.pcMode && this.gameCanvas) {
 				mainCanvas = this.canvas;
@@ -1514,111 +2509,267 @@
 			const frameTimeSeconds = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			const frameScale = this.getCameraScale(tick);
 			const frameCamX = this.getCameraMoveX(tick);
+			nativeCurveFrame(this.nativeCurveFrame ||= {}, cvs, this.speed, this.realSpeed, frameScale, frameCamX);
+			const judgeOffset = this.getJudgeLineOffset();
 
-			// Unity 的 ChallengeTime 协程会在求值 OutSine 之前先加上当前帧的 delta。
-			// 如果只看音频时间戳，最后一个未完成的圆会停留在画面上，然后在区间
-			// 边界处突然跳到已完成的主题 (在帧率较低的 Wiki 页面上尤其明显)。
-			// 这里只把过渡进度按实测的一帧渲染量向前推进，以匹配该行为。
-			// (仅推进过渡进度，不改变其它任何量。)
-			let transitionLookaheadTicks = 0;
-			if (this.isPlaying && !this.isPaused
-				&& Number.isFinite(this._lastRiztimeRenderTime)) {
-				const frameDelta = time - this._lastRiztimeRenderTime;
-				if (frameDelta > 0 && frameDelta <= 0.5) {
-					const nextFrameTick = secondsToTick(
-						time + frameDelta,
-						this.chart.bpmShifts,
-						this.chart.bPM
-					);
-					transitionLookaheadTicks = Math.max(0, nextFrameTick - tick);
-				}
-			}
-			this._lastRiztimeRenderTime = time;
-			this._riztimeRenderLookaheadTicks = transitionLookaheadTicks;
 			this.currentTick = tick;
 
 			// 清空画布
 			ctx.setTransform(1, 0, 0, 1, 0, 0);
 			ctx.clearRect(0, 0, cvs.width, cvs.height);
 
-			// 将变换重置为居中
+			// 将绘图原点重置到中心
 			ctx.setTransform(1, 0, 0, 1, 0, 0);
-			ctx.translate(cvs.width / 2, cvs.height / 2 + this.getJudgeLineOffset());
+			ctx.translate(cvs.width / 2, cvs.height / 2 + judgeOffset);
 
 			// 绘制背景 (全屏，不裁剪)
 			this.drawBackground(tick);
 
-			// 计算裁剪区域：从顶部 1/8 到底部 5/6
-			const clipTop = -cvs.height / 2 - this.getJudgeLineOffset() + cvs.height / 8;
-			const clipBottom = cvs.height / 2 - this.getJudgeLineOffset() - cvs.height / 6;
-			const clipHeight = clipBottom - clipTop;
 
-			// 保存裁剪边界，供边缘淡出效果使用
-			this.clipTop = clipTop;
-			this.clipBottom = clipBottom;
-
-			// 更新画布 (canvasMove) 实例
+			// 更新 Canvas 实例
 			for (const canvasObj of this.canvasInstances) {
 				canvasObj.update(tick, frameTimeSeconds, frameScale, frameCamX);
 			}
 
 			// 判定线的几何只更新一次。曲线与判定环共用同一套位置；
 			// 若为这两层各自重算每条判定线，工作量会翻倍。
+			const lineFrame = this._lineProjectionFrame ||= {};
+			lineFrame.height = cvs.height;
+			lineFrame.topCull = -cvs.height * 1.5;
+			lineFrame.fieldWidth = getPlayfieldWidth(cvs);
+			lineFrame.sceneScale = getSceneScale(cvs);
+			lineFrame.speed = this.realSpeed;
+			lineFrame.lastRearDepthOrder = -1;
+			lineFrame.rejectable = Number.isFinite(lineFrame.topCull) && lineFrame.height > 0
+				&& Number.isFinite(lineFrame.sceneScale) && lineFrame.sceneScale > 0
+				&& Number.isFinite(lineFrame.speed) && lineFrame.speed > 0
+				&& Number.isFinite(frameScale) && frameScale > 0;
 			for (const lineObj of this.lineInstances) {
-				lineObj.update(tick, frameScale);
+				lineObj.update(tick, frameScale, lineFrame);
 			}
 
-			// 第 1 层：绘制判定线 (仅曲线，不含判定环)
-			for (const lineObj of this.lineInstances) {
-				lineObj.draw(tick, false);
-			}
+			// Only TopSideBack participates in the two world-depth cuts.
+			this.drawNativeNoteLayer(tick, frameScale, lineFrame.sceneScale,
+				previewFrameDelta !== undefined && !this.exportMode, time, lineFrame);
 
-			// 第 1.5 层：判定线的侧边遮罩 (宽度 8%)
-			this.drawSideCovers(tick, 0.08);
-			this.drawLineBottomCover(tick);
-
-			// 第 2 层：绘制长按音符的柱体 (位于判定环下方)
-			for (const noteObj of this.noteInstances) {
-				noteObj.prepare(tick, frameScale);
-				noteObj.drawPrepared('holdBody');
-			}
-
-			// 第 3 层：绘制判定环 (位于长按柱体之上、音符头之下)
+			// 第 5 场景中，上遮罩和前下遮罩先于判定环绘制。
+			// 边缘贴图按各自的前景顺序绘制。
+			this.drawCover(tick);
 			for (const lineObj of this.lineInstances) {
 				lineObj.draw(tick, true);
 			}
+			this.drawSideCovers(tick);
 
-			// 第 4 层：绘制音符头 (最上层)
-			for (const noteObj of this.noteInstances) {
-				noteObj.drawPrepared('noteHead');
-			}
-
-			// 第 4.5 层：音符的侧边遮罩 (宽度 3%)
-			this.drawSideCovers(tick, 0.015);
-
-			// 第 5 层：绘制遮罩 (上/下)
-			this.drawCover(tick);
-
-			// 第 6 层：在遮罩之后绘制打击特效 (PC 模式跳过 —— 稍后绘制到主画布上)
+			// 第 6 层：在遮罩之后绘制打击特效 (PC 模式稍后画在主画布上)
 			if (!this.pcMode) {
-				for (let i = this.hitEffects.length - 1; i >= 0; i--) {
-					const effect = this.hitEffects[i];
-					if (time > effect.startTime + effect.duration) {
-						this.hitEffects.splice(i, 1);
-					} else {
-						effect.draw(time, tick);
-					}
-				}
+				this.drawHitEffects(time, tick);
 			}
 
-			// 绘制水印 (不参与裁剪)
+			// 绘制水印 (不裁剪)
 			this.drawWatermark();
 
-			// PC 模式下把游戏画布合成到主画布上
+			// PC 模式下将谱面画布合成到主画布
 			if (this.pcMode && mainCanvas) {
 				this.canvas = mainCanvas;
 				this.ctx = mainCtx;
 				this._compositePC(tick, time);
+			}
+			if (!this.exportMode && this._songProgressTicks != null) this.updateSongProgressTheme(tick);
+		}
+
+		drawNativeNoteLayer(tick, zoom, scene, livePreview, timeSeconds, lineFrame) {
+			const commands = this._nativeNoteCommands ||= [];
+			const pool = this._nativeNoteCommandPool ||= [];
+			commands.length = 0;
+			const previous = livePreview ? this._nativeNoteDepthPrevious : null;
+			const state = this._getRiztimeThemeState(tick);
+			const region = state.transition ? this.getTransitionInfo(tick) : null;
+			const outside = !!region && region.circleR < region.maxRadius - .01;
+			const inside = !!region && region.circleR > .01;
+			const single = !region && state.activeChallengeIndex >= 0 ? NOTE_TAP_IN : NOTE_TAP_OUT;
+			const materials = this._nativeNoteMaterials ||= {};
+			materials.region = outside && inside ? region : null;
+			materials.outside = this._getThemeColorByIndex(state.transition?.outsideThemeIndex ?? state.activeThemeIndex, 1);
+			materials.inside = this._getThemeColorByIndex(state.transition?.insideThemeIndex ?? state.activeThemeIndex, 1);
+			materials.single = region ? (inside && !outside ? materials.inside : materials.outside) :
+				(single === NOTE_TAP_IN ? materials.inside : materials.outside);
+			const fZoom = nativeF32(zoom);
+			let ordinal = 0;
+			const push = (note, part, base) => {
+				const i = commands.length;
+				const cmd = pool[i] ||= {};
+				cmd.note = note; cmd.part = part; cmd.ordinal = ordinal++;
+				const head = part === NOTE_HOLD_BACK || part === NOTE_HOLD_BLACK || part === NOTE_HOLD_WHITE;
+				const offset = head ? nativeF32(NOTE_PART_DEPTH[part] * note.frameNativeHoldHeadScale) : NOTE_PART_DEPTH[part];
+				cmd.depth = nativeF32(fZoom * nativeF32(base + offset));
+				cmd.cameraDepth = nativeF32(NOTE_CAMERA_Z - cmd.depth);
+				commands.push(cmd);
+			};
+			for (const note of this.noteInstances) {
+				const headScale = note.info.type === 2 ? note.getHoldHeadScale(tick, timeSeconds) : 1;
+				note.rememberNativeHoldDepth(tick, scene, previous, headScale);
+				note.prepare(tick, zoom, headScale);
+				if (!note.frameVisible) continue;
+				const owner = note.nativeNoteOwner;
+				const local = owner.moving ? (note.nativeHoldLocalDepth ?? nativeMovingNoteLocalDepth(note.info.type, scene, zoom))
+					: NOTE_TYPE_DEPTH[note.info.type];
+				const base = nativeF32(owner.depth + local);
+				if (note.info.type === 2) {
+					push(note, NOTE_HOLD_BACK, base);
+					note.frameNativeHoldGeometry = note.getHoldBodyGeometry(note.frameCanvas, note.frameY, zoom, tick);
+					if (note.frameNativeHoldGeometry) {
+						push(note, NOTE_HOLD_EDGE, base);
+						push(note, NOTE_HOLD_BODY, base);
+					}
+					push(note, NOTE_HOLD_BLACK, base);
+					push(note, NOTE_HOLD_WHITE, base);
+				} else if (note.info.type === 0) {
+					push(note, NOTE_TAP_BACK, base);
+					if (outside || !region && single === NOTE_TAP_OUT) push(note, NOTE_TAP_OUT, base);
+					if (inside || !region && single === NOTE_TAP_IN) push(note, NOTE_TAP_IN, base);
+				} else {
+					push(note, NOTE_DRAG, base);
+				}
+			}
+			if (livePreview && this._hasMovingNoteDepth) this._nativeNoteDepthPrevious = { tick, zoom, scene };
+			commands.sort(compareNativeNoteParts);
+			if (lineFrame) this.drawRearDepthLayer(tick, fZoom, region, lineFrame, commands, materials);
+			else this.drawNativeNoteRange(commands, materials, 0, commands.length);
+		}
+
+		drawJudgedLineRange(tick, start, end) {
+			const plan = this.judgedLineDepthPlan;
+			for (let i = start; i < end; i++) {
+				const group = plan[i], line = group.line;
+				if (group.frame === line.judgedlineFrame) line.draw(tick, false, group.begin, group.end);
+			}
+		}
+
+		drawNativeNoteRange(commands, materials, start, end) {
+			for (let i = start; i < end; i++) {
+				const cmd = commands[i];
+				cmd.note.drawNativeNotePart(cmd.part, materials);
+			}
+		}
+
+		rearMaskEventAt(tick) {
+			// Outside is the default. Returning to an underlying palette is still
+			// an exit, so its settled physical mask is zero, not the active palette.
+			if (!this._rearMaskTimeline || this._rearMaskTimeline.chart !== this.chart) {
+				const challenges = this.chart?.challengeTimes || [], boundaries = new Set();
+				for (const c of challenges) {
+					const start = Number(c.start), end = Number(c.end);
+					if (!Number.isFinite(start) || !Number.isFinite(end) || !(end > start)) continue;
+					boundaries.add(start); boundaries.add(end);
+				}
+				let before = -1;
+				const events = [];
+				for (const t of Array.from(boundaries).sort((a, b) => a - b)) {
+					const next = this._findTopChallengeIndexAt(t);
+					if (next === before) continue; // buried start/end cannot replace the live mask
+					const entering = next >= 0 && Number(challenges[next].start) === t;
+					events.push({ tick: t, entering, index: entering ? next : before, next });
+					before = next;
+				}
+				this._rearMaskTimeline = { chart: this.chart, events };
+			}
+			const events = this._rearMaskTimeline.events;
+			let lo = 0, hi = events.length;
+			while (lo < hi) {
+				const i = (lo + hi) >>> 1;
+				if (events[i].tick <= tick) lo = i + 1;
+				else hi = i;
+			}
+			return events[lo - 1];
+		}
+
+		saveRearFootprintClip(top, bottom) {
+			const { ctx, canvas } = this, t = ctx.getTransform();
+			ctx.save();
+			ctx.setTransform(1, 0, 0, 1, 0, 0);
+			ctx.beginPath();
+			ctx.rect(0, top, canvas.width, bottom - top);
+			ctx.clip();
+			ctx.setTransform(t.a, t.b, t.c, t.d, t.e, t.f);
+		}
+
+		drawRearDepthLayer(tick, zoom, region, lineFrame, commands, materials) {
+			const plan = this.judgedLineDepthPlan, endLine = plan.length, endNote = commands.length;
+			const lastGroup = plan[lineFrame.lastRearDepthOrder];
+			const lastLineKey = lastGroup ? rearLineKey(lastGroup, zoom) : -Infinity;
+			const firstNoteKey = endNote ? commands[0].cameraDepth : Infinity;
+			// Either material fits the existing order. Do not build a timeline or
+			// split geometry on the common frame without a possible crossing.
+			if (lastLineKey <= REAR_OUT_DEPTH && firstNoteKey >= REAR_IN_DEPTH) {
+				this.drawJudgedLineRange(tick, 0, endLine);
+				this.drawLineBottomCover(tick);
+				this.drawNativeNoteRange(commands, materials, 0, endNote);
+				return;
+			}
+			const event = this.rearMaskEventAt(tick);
+			const outside = region ? region.circleR < region.maxRadius - .01 : !event?.entering;
+			const inside = region ? region.circleR > .01 : !outside;
+			const split = outside && inside;
+			const first = outside || !inside ? REAR_OUT_DEPTH : REAR_IN_DEPTH;
+			const last = split ? REAR_IN_DEPTH : first;
+			if (lastLineKey <= first && firstNoteKey >= last) {
+				this.drawJudgedLineRange(tick, 0, endLine);
+				this.drawLineBottomCover(tick);
+				this.drawNativeNoteRange(commands, materials, 0, endNote);
+				return;
+			}
+
+			const firstLine = lastLineKey > first ? rearLineCut(plan, first, zoom) : endLine;
+			const splitLine = split && lastLineKey > last ? rearLineCut(plan, last, zoom) : endLine;
+			const lastLineCut = split ? splitLine : firstLine;
+			const lastNote = firstNoteKey < last ? rearNoteCut(commands, last) : 0;
+			const firstNote = split ? (firstNoteKey < first ? rearNoteCut(commands, first) : 0) : lastNote;
+			const inversion = (firstNote > 0 && lastLineKey > first) ||
+				(split && lastNote > 0 && lastLineKey > last);
+
+			if (inversion) {
+				// Only a true line/note bucket inversion needs a second pass.
+				// Complementary integer-pixel clips do not double-blend the seam.
+				const unit = getSceneUnit(this.canvas);
+				const bottom = this.canvas.height;
+				const y = Math.max(0, Math.min(bottom, Math.floor(getSceneOriginY(this.canvas) - JUDGE_WORLD_Y * unit - unit / 2)));
+				if (y > 0) {
+					this.saveRearFootprintClip(0, y);
+					this.drawJudgedLineRange(tick, 0, endLine);
+					this.drawNativeNoteRange(commands, materials, 0, endNote);
+					this.ctx.restore();
+				}
+				if (y >= bottom) return;
+				this.saveRearFootprintClip(y, bottom);
+			}
+			this.drawJudgedLineRange(tick, 0, firstLine);
+			this.drawNativeNoteRange(commands, materials, 0, firstNote);
+			if (split) {
+				// Do not coalesce equal palette colors across a depth cut.
+				this._clipOutsideRiztimeMask(this.ctx, region, () =>
+					this.paintVerticalCovers(REAR_COVERS, this._getThemeColorByIndex(region.outsideThemeIndex, 0), true));
+				this.drawJudgedLineRange(tick, firstLine, lastLineCut);
+				this.drawNativeNoteRange(commands, materials, firstNote, lastNote);
+				this._clipToRiztimeMask(this.ctx, region, () =>
+					this.paintVerticalCovers(REAR_COVERS, this._getThemeColorByIndex(region.insideThemeIndex, 0), true));
+			} else {
+				this.drawLineBottomCover(tick, true);
+			}
+			this.drawJudgedLineRange(tick, lastLineCut, endLine);
+			this.drawNativeNoteRange(commands, materials, lastNote, endNote);
+			if (inversion) this.ctx.restore();
+		}
+
+		drawHitEffects(time, tick) {
+			let color;
+			for (let i = this.hitEffects.length - 1; i >= 0; i--) {
+				const effect = this.hitEffects[i];
+				if (time > effect.startTime + effect.duration) {
+					this.hitEffects.splice(i, 1);
+				} else {
+					// 本帧普通 HitFX 共用当前的 Riztime 渐变色；BadHit 自取固定灰色。
+					effect.draw(time, tick, effect.isBad ? null : (color ??= this.getThemeColor(tick, 2)));
+				}
 			}
 		}
 
@@ -1628,14 +2779,13 @@
 			const gc = this.gameCanvas;
 			ctx.setTransform(1, 0, 0, 1, 0, 0);
 
-			// 从游戏画布到主画布的缩放比例
+			// 谱面画布到主画布的缩放比例
 			const scaleR = cvs.height / gc.height;
 			const gameW = gc.width * scaleR;
 			const gameX = (cvs.width - gameW) / 2;
 
-			// 1. 绘制与竖屏游戏画布相同的双主题遮罩。
-			// 保持只有一套遮罩几何，可避免游戏区域与侧边面板之间出现接缝。
-			this._drawWithRiztimeColors(tick, 0, color => {
+			// 1. 侧栏底色与竖屏底色使用相同的过渡几何和叠放顺序。
+			this._drawRiztimeBackground(tick, color => {
 				ctx.fillStyle = getRGBAString(color);
 				ctx.fillRect(0, 0, cvs.width, cvs.height);
 			}, {
@@ -1643,42 +2793,35 @@
 				judgeOffset: this.getJudgeLineOffset() * scaleR
 			});
 
-			// 2. 将游戏画布居中叠加
+			// 2. 将谱面画布叠加到中央
 			ctx.drawImage(gc, gameX, 0, gameW, cvs.height);
 
-			// 3. 在主画布上绘制打击特效 (这样它们可以溢出到侧边面板)
-			// 临时把 this.canvas 指向 gameCanvas，使特效缩放基于游戏尺寸计算，
-			// 而 ctx 仍是带有正确变换的主画布 ctx
+			// 3. 在主画布绘制打击特效，使其可以延伸到两侧
+			// 临时将 this.canvas 指向谱面画布，让特效按谱面尺寸缩放，
+			// 但绘图仍走设置了正确变换的主画布 ctx。
 			const judgeOffset = this.getJudgeLineOffset();
 			const savedCanvas = this.canvas;
-			this.canvas = gc; // 特效用它读取 cvs.width 来做缩放
+			this.canvas = gc; // 特效从 this.canvas 读取 cvs.width 确定缩放
 			ctx.save();
 			ctx.setTransform(scaleR, 0, 0, scaleR, gameX + gameW / 2, cvs.height / 2 + judgeOffset * scaleR);
-			for (let i = this.hitEffects.length - 1; i >= 0; i--) {
-				const effect = this.hitEffects[i];
-				if (time > effect.startTime + effect.duration) {
-					this.hitEffects.splice(i, 1);
-				} else {
-					effect.draw(time, tick);
-				}
-			}
+			this.drawHitEffects(time, tick);
 			ctx.restore();
 			this.canvas = savedCanvas;
 
-			// 4. 在侧边面板上绘制 PC 水印 (仅在导出模式下)
+			// 4. 在 PC 侧栏绘制水印 (仅导出时)
 			if (this.exportMode) {
 				this._drawPCWatermark(tick, gameX, gameW);
 			}
 		}
 
 		/**
-		 * 导出时在 PC 侧边面板上绘制曲名、曲师、版权信息
+		 * 导出 PC 画面时，在侧栏绘制曲名、艺术家和版权信息
 		 */
 		_drawPCWatermark(tick, gameX, gameW) {
 			const ctx = this.ctx;
 			const cvs = this.canvas;
-			const panelW = gameX; // 每个侧边面板的宽度
-			if (panelW < 50) return; // 太窄
+			const panelW = gameX; // 单侧面板宽度
+			if (panelW < 50) return; // 侧栏太窄
 
 			const effectColor = this.getThemeColor(tick, 2);
 			const effectColorStr = getRGBAString(effectColor);
@@ -1691,7 +2834,7 @@
 			ctx.setTransform(1, 0, 0, 1, 0, 0);
 			ctx.globalCompositeOperation = 'source-over';
 
-			// 左侧面板：曲师名 + 曲名 (左下角)
+			// 左侧面板：艺术家和曲名 (左下)
 			const artistName = this.exportArtistName || '';
 			ctx.globalAlpha = 0.8;
 			if (artistName) {
@@ -1709,7 +2852,7 @@
 			const maxTextW = panelW - padding * 2;
 			ctx.fillText(songText, padding, bottomY, maxTextW);
 
-			// 右侧面板：版权信息 (右下角)
+			// 右侧面板：版权信息 (右下)
 			ctx.font = `300 ${28 * scale}px ${fontFamily}`;
 			ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
 			ctx.textAlign = 'right';
@@ -1719,15 +2862,15 @@
 			ctx.restore();
 		}
 
-		// 相机相关函数
+		// 相机函数
 		getCameraScale(tick) {
-			if (!this.chart.cameraMove || !this.chart.cameraMove.scaleKeyPoints) return 1;
-			return findValue(tick, this.chart.cameraMove.scaleKeyPoints) * this.revelationSize * this.scale;
+			const keys = this.chart.cameraMove?.scaleKeyPoints;
+			return (keys?.length ? findValue(tick, keys, true) : 1) * this.scale;
 		}
 
 		getCameraMoveX(tick) {
 			if (!this.chart.cameraMove || !this.chart.cameraMove.xPositionKeyPoints) return 0;
-			return findValue(tick, this.chart.cameraMove.xPositionKeyPoints);
+			return findValue(tick, this.chart.cameraMove.xPositionKeyPoints, true);
 		}
 
 		getChallengeTimeIndex(tick) {
@@ -1766,12 +2909,12 @@
 				const start = Number(challenge.start);
 				const end = Number(challenge.end);
 				if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
-				// Rizline 把 ChallengeTime 视为 [start, end)。在共享的结束 tick 处，
-				// 所有已过期的层都必须已经出栈，这样退出过渡才会直接露出仍然存活
-				// 的那一层 (或默认主题)。
+				// Rizline 的 ChallengeTime 使用左闭右开区间 [start, end)。
+				// 到共同结束的 tick 时，先移除所有已结束的层；
+				// 退出过渡直接露出仍生效的下一层，或默认主题。
 				if (tick < start || tick >= end) continue;
 
-				// start 相同 (同一 tick 开始) 的 Challenge 按谱面顺序入栈。
+				// 同一 tick 开始的挑战按谱面顺序入栈。
 				if (enteringIndex >= 0) {
 					const enteringStart = Number(challengeTimes[enteringIndex]?.start);
 					if (start === enteringStart && i > enteringIndex) continue;
@@ -1787,75 +2930,37 @@
 		}
 
 		/**
-		 * 解析任意谱面 tick 处的 ChallengeTime 栈。
-		 * 原游戏会把相互重叠的 ChallengeTime 入栈，并在栈顶条目结束时
-		 * 回落到其下方的主题。
+		 * 求任意谱面 tick 的 ChallengeTime 栈
+		 * 原版把重叠的 ChallengeTime 逐个入栈，
+		 * 栈顶结束时回到下层主题。
 		 */
 		_getRiztimeThemeState(tick) {
-			const lookaheadTicks = Math.max(
-				0,
-				Number(this._riztimeRenderLookaheadTicks) || 0
-			);
+			// 同一谱面时刻共用一种遮罩相位，不随预览、拖动或导出的帧率变化。
 			if (this._riztimeThemeStateCache
 				&& this._riztimeThemeStateCache.chart === this.chart
-				&& this._riztimeThemeStateCache.tick === tick
-				&& this._riztimeThemeStateCache.lookaheadTicks === lookaheadTicks) {
+				&& this._riztimeThemeStateCache.tick === tick) {
 				return this._riztimeThemeStateCache.state;
 			}
 
-			const challengeTimes = this.chart?.challengeTimes || [];
-			const activeChallengeIndex = this._findTopChallengeIndexAt(tick);
+			const event = this.rearMaskEventAt(tick);
+			const activeChallengeIndex = event?.next ?? -1;
 			const activeThemeIndex = this._getChallengeThemeIndex(activeChallengeIndex);
 			let transition = null;
-
-			const considerTransition = candidate => {
-				if (!transition
-					|| candidate.eventTime > transition.eventTime
-					|| (candidate.eventTime === transition.eventTime && candidate.priority > transition.priority)
-					|| (candidate.eventTime === transition.eventTime
-						&& candidate.priority === transition.priority
-						&& candidate.challengeIndex > transition.challengeIndex)) {
-					transition = candidate;
-				}
-			};
-
-			for (let i = 0; i < challengeTimes.length; i++) {
-				const challenge = challengeTimes[i];
-				const start = Number(challenge.start);
-				const end = Number(challenge.end);
-				const transTime = Number(challenge.transTime);
-				if (!Number.isFinite(start) || !Number.isFinite(end)
-					|| !Number.isFinite(transTime) || transTime <= 0) continue;
-
-				// 当播放跨过终点时，保留一帧越过边界的渲染。
-				// 游戏协程会先绘制一帧被钳制到 100% 的画面，之后才
-				// 提交稳态主题。
-				if (tick >= start && tick < start + transTime + lookaheadTicks) {
-					considerTransition({
-						type: 'entering',
-						priority: 2,
-						eventTime: start,
-						challengeIndex: i,
-						transTime,
-						progress: Math.max(0, Math.min(
-							1,
-							(tick + lookaheadTicks - start) / transTime
-						))
-					});
-				}
-
-				if (tick >= end && tick < end + transTime + lookaheadTicks) {
-					considerTransition({
-						type: 'exiting',
-						priority: 1,
-						eventTime: end,
-						challengeIndex: i,
-						transTime,
-						progress: Math.max(0, Math.min(
-							1,
-							(tick + lookaheadTicks - end) / transTime
-						))
-					});
+			if (event) {
+				const transTime = Number(this.chart.challengeTimes[event.index].transTime);
+				if (Number.isFinite(transTime) && transTime > 0) {
+					const { bpmShifts, bPM } = this.chart;
+					const elapsed = tickToSeconds(tick, bpmShifts, bPM) -
+						tickToSeconds(event.tick, bpmShifts, bPM);
+					if (elapsed < transTime) {
+						transition = {
+							type: event.entering ? 'entering' : 'exiting',
+							eventTime: event.tick,
+							challengeIndex: event.index,
+							transTime,
+							progress: Math.min(1, elapsed / transTime)
+						};
+					}
 				}
 			}
 
@@ -1867,6 +2972,7 @@
 					transition.type === 'entering' ? transition.challengeIndex : -1
 				);
 				const underlyingThemeIndex = this._getChallengeThemeIndex(underlyingChallengeIndex);
+				// 进入和退出都使用 InLevel.GetEase 的 2 号缓动。
 				const easedForward = getEaseValue(2, transition.progress);
 				const easedReverse = getEaseValue(2, 1 - transition.progress);
 
@@ -1888,31 +2994,10 @@
 			}
 
 			const state = { activeChallengeIndex, activeThemeIndex, transition };
-			this._riztimeThemeStateCache = { chart: this.chart, tick, lookaheadTicks, state };
+			this._riztimeThemeStateCache = { chart: this.chart, tick, state };
 			return state;
 		}
 
-		/**
-		 * 计算靠近顶部边缘的元素的淡出 alpha
-		 * 左右边缘的淡出由侧边遮罩 (side.png) 处理
-		 */
-		getEdgeFadeAlpha(y) {
-			const cvs = this.canvas;
-			const fadeDistance = 6 * (cvs.width / 360);
-
-			let alpha = 1;
-
-			// 顶部边缘淡出
-			if (this.clipTop !== undefined) {
-				if (y < this.clipTop + fadeDistance) {
-					const dist = y - this.clipTop;
-					if (dist < 0) return 0;
-					alpha = Math.min(alpha, dist / fadeDistance);
-				}
-			}
-
-			return alpha;
-		}
 
 		getThemeColor(tick, colorIndex) {
 			const state = this._getRiztimeThemeState(tick);
@@ -1926,10 +3011,10 @@
 		}
 
 		/**
-		 * 获取 Riztime 进入/退出动画的过渡信息
-		 * 用于确定分色遮罩填充所需的圆形边缘位置
+		 * 获取进入或退出 Riztime 的过渡信息
+		 * 用于确定分色遮罩的圆形边界
 		 * @param {number} tick - 当前 tick
-		 * @returns {Object|null} 过渡信息；若不在过渡中则返回 null
+		 * @returns {Object|null} 过渡信息；无过渡时为 null
 		 */
 		getTransitionInfo(tick, options = {}) {
 			const state = this._getRiztimeThemeState(tick);
@@ -1939,32 +3024,13 @@
 			const judgeOffset = options.judgeOffset ?? this.getJudgeLineOffset();
 			const entering = state.transition.type === 'entering';
 			const centerX = cvs.width / 2;
-			const centerY = entering
-				? cvs.height / 2 + judgeOffset + 150 * (cvs.height / 640)
-				: 0;
-			// Unity 会把 ChallengeTime 的遮罩缩放到 30 倍。
-			// 它在满缩放下的可见圆半径可达 1680 单位；此前把精灵半尺寸 840 当作
-			// 最终半径，导致前后紧挨着的 Riztime 在前一个圆尚未覆盖整个视口时
-			// 就露出了下一个主题。
-			let originalMaxRadius = 1680 * (cvs.height / 640);
-			let farthestX = Math.max(centerX, cvs.width - centerX);
-			let farthestY = Math.max(centerY, cvs.height - centerY);
-			let maxRadius = Math.max(originalMaxRadius, Math.hypot(farthestX, farthestY) + 2);
-
-			// PC 模式下，竖屏游戏画布会被缩放到更宽的主画布上。
-			// 两个半径都基于主画布推导，好让圆形边缘恰好落在
-			// 游戏区域与侧边面板的分界处。
-			if (this.pcMode && this.gameCanvas && this.mainCanvas && cvs === this.gameCanvas) {
-				const scaleToMain = this.mainCanvas.height / this.gameCanvas.height;
-				const mainJudgeOffset = judgeOffset * scaleToMain;
-				const mainCenterY = entering
-					? this.mainCanvas.height / 2 + mainJudgeOffset + 150 * (this.mainCanvas.height / 640)
-					: 0;
-				originalMaxRadius = 1680 * (this.mainCanvas.height / 640);
-				farthestX = this.mainCanvas.width / 2;
-				farthestY = Math.max(mainCenterY, this.mainCanvas.height - mainCenterY);
-				maxRadius = Math.max(originalMaxRadius, Math.hypot(farthestX, farthestY) + 2) / scaleToMain;
-			}
+			// 正交相机垂直覆盖 -5 到 +5 世界单位。
+			// 进入时遮罩从 y=-5 开始，退出时从 y=+5 开始。
+			const centerY = entering ? cvs.height : 0;
+			// 第 5 场景的圆形贴图直径 512px，每世界单位 100px，
+			// 在高 10 世界单位的相机中放大 30 倍。PC 两侧沿用谱面缩放。
+			const gameCanvas = this.pcMode && this.gameCanvas ? this.gameCanvas : cvs;
+			const maxRadius = (512 / 200) * 30 * cvs.height / CAMERA_HEIGHT * getSceneScale(gameCanvas);
 			const circleR = maxRadius * state.transition.maskProgress;
 			const transformedCenterY = centerY - cvs.height / 2 - judgeOffset;
 
@@ -2044,7 +3110,7 @@
 			ctx.restore();
 		}
 
-		_drawWithRiztimeColors(tick, colorIndex, draw, options = {}) {
+		_drawWithRiztimeColors(tick, colorIndex, draw, options = {}, beforeSplit = null) {
 			const state = this._getRiztimeThemeState(tick);
 			if (!state.transition) {
 				draw(this._getThemeColorByIndex(state.activeThemeIndex, colorIndex));
@@ -2073,18 +3139,41 @@
 				return;
 			}
 
-			// 让两个区域互不重叠。
-			// 把外部区域铺满整个画布、再把内部区域叠上去，对不透明背景是可行的，
-			// 但对透明的遮罩渐变会重复合成并露出模板痕迹。
+			// 两块分色区域互斥。若先在全画布画外区再覆盖内区，
+			// 不透明背景不会出问题，但半透明遮罩的渐变会叠加两次，
+			// 露出遮罩轮廓。
+			if (beforeSplit && transitionInfo.circleR > 0.01 &&
+				transitionInfo.circleR < transitionInfo.maxRadius - 0.01) beforeSplit();
 			this._clipOutsideRiztimeMask(this.ctx, transitionInfo, () => draw(outsideColor));
 			this._clipToRiztimeMask(this.ctx, transitionInfo, () => draw(insideColor));
+		}
+
+		_drawRiztimeBackground(tick, draw, options) {
+			const state = this._getRiztimeThemeState(tick);
+			if (!state.transition) {
+				draw(this._getThemeColorByIndex(state.activeThemeIndex, 0));
+				return;
+			}
+			const outside = this._getThemeColorByIndex(state.transition.outsideThemeIndex, 0);
+			const inside = this._getThemeColorByIndex(state.transition.insideThemeIndex, 0);
+			if (outside.a !== 255 || inside.a !== 255) {
+				this._drawWithRiztimeColors(tick, 0, draw, options);
+				return;
+			}
+
+			// 原版的不透明底色铺满画面，再只对内层做圆形遮罩。
+			// 圆周抗锯齿像素始终有下层底色，不会漏出透明接缝。
+			draw(outside);
+			if (outside.r === inside.r && outside.g === inside.g && outside.b === inside.b) return;
+			const transition = this.getTransitionInfo(tick, options);
+			if (transition) this._clipToRiztimeMask(this.ctx, transition, () => draw(inside));
 		}
 
 		drawBackground(tick) {
 			const ctx = this.ctx;
 			const cvs = this.canvas;
 
-			this._drawWithRiztimeColors(tick, 0, color => {
+			this._drawRiztimeBackground(tick, color => {
 				ctx.save();
 				ctx.fillStyle = getRGBAString(color);
 				ctx.fillRect(
@@ -2098,105 +3187,102 @@
 		}
 
 		drawCover(tick) {
-			this.drawCoverTopBottom(tick);
+			this.drawVerticalCovers(tick, [{ y: 3.6, top: true }, { y: -3.4, top: false }]);
 		}
 
-		drawSideCovers(tick, widthPercent) {
-			if (!this.texReady('side')) return;
-			const ctx = this.ctx;
-			const cvs = this.canvas;
-			const sideW = Math.round(cvs.width * widthPercent);
-			if (sideW < 1) return;
+		drawLineBottomCover(tick, sealOpaqueJoin = false) {
+			this.drawVerticalCovers(tick, REAR_COVERS, sealOpaqueJoin);
+		}
 
-			this._drawWithRiztimeColors(tick, 0, maskCol => {
-				// 用 ChallengeTime 遮罩该侧对应的颜色给 side.png 着色。
-				const tex = this.textures.side;
-				const tinted = tintImgCached(tex, maskCol, tex.naturalWidth, tex.naturalHeight);
+		// TopSide 和两张底部贴图的厚度都是 1 世界单位。
+		drawVerticalCovers(tick, covers, sealOpaqueJoin = false) {
+			this._drawWithRiztimeColors(tick, 0, color => this.paintVerticalCovers(covers, color, sealOpaqueJoin));
+		}
 
+		paintVerticalCovers(covers, color, sealOpaqueJoin = false) {
+			const { canvas: cvs, ctx } = this;
+			const unit = getSceneUnit(cvs);
+			const originY = getSceneOriginY(cvs);
+			const texture = this.getTintedCover(color);
+			ctx.save();
+			ctx.setTransform(1, 0, 0, 1, 0, 0);
+			ctx.globalAlpha = (color.a ?? 255) / 255;
+			const opaque = getRGBAString({ ...color, a: 255 });
+			const clear = getRGBAString({ ...color, a: 0 });
+			for (const cover of covers) {
+				const start = originY - cover.y * unit - unit / 2;
+				const end = start + unit;
+				ctx.fillStyle = opaque;
+				if (cover.top) {
+					if (start > 0) ctx.fillRect(0, 0, cvs.width, start);
+				} else {
+					// Only the reordered opaque rear joins overlap a single raster row:
+					// do not let the gradient and filler fractional edges expose the note beneath.
+					const join = sealOpaqueJoin && (color.a ?? 255) === 255 ? Math.floor(end) : end;
+					if (join < cvs.height) ctx.fillRect(0, join, cvs.width, cvs.height - join);
+				}
+				if (texture) {
+					ctx.save();
+					ctx.translate(0, cover.top ? end : start);
+					if (cover.top) ctx.scale(1, -1);
+					ctx.drawImage(texture, 0, 0, cvs.width, unit);
+					ctx.restore();
+				} else {
+					const gradient = ctx.createLinearGradient(0, start, 0, end);
+					gradient.addColorStop(0, cover.top ? opaque : clear);
+					gradient.addColorStop(1, cover.top ? clear : opaque);
+					ctx.fillStyle = gradient;
+					ctx.fillRect(0, start, cvs.width, unit);
+				}
+			}
+			ctx.restore();
+		}
+
+		drawSideCovers(tick) {
+			const { canvas: cvs, ctx } = this;
+			const unit = getSceneUnit(cvs);
+			// 第 5 场景的两侧贴图距中心各 2.3125 场景单位。
+			const left = cvs.width / 2 - 2.3125 * unit - unit / 2;
+			const right = cvs.width - left - unit;
+			this._drawWithRiztimeColors(tick, 0, color => {
+				const texture = this.getTintedCover(color);
 				ctx.save();
 				ctx.setTransform(1, 0, 0, 1, 0, 0);
-
-				// side.png：alpha 沿 Y 轴渐变 (0=顶部透明，255=底部不透明)
-				// 左侧：顺时针旋转 90° → 左边缘不透明，向中心渐透明
-				ctx.save();
-				ctx.translate(sideW, 0);
-				ctx.rotate(Math.PI / 2);
-				ctx.drawImage(tinted, 0, 0, tex.naturalWidth, tex.naturalHeight, 0, 0, cvs.height, sideW);
-				ctx.restore();
-
-				// 右侧：旋转 -90° → 右边缘不透明，向中心渐透明
-				ctx.save();
-				ctx.translate(cvs.width - sideW, 0);
-				ctx.rotate(-Math.PI / 2);
-				ctx.drawImage(tinted, 0, 0, tex.naturalWidth, tex.naturalHeight, -cvs.height, 0, cvs.height, sideW);
-				ctx.restore();
-
+				ctx.globalAlpha = (color.a ?? 255) / 255;
+				const opaque = getRGBAString({ ...color, a: 255 });
+				const clear = getRGBAString({ ...color, a: 0 });
+				ctx.fillStyle = opaque;
+				if (left > 0) {
+					ctx.fillRect(0, 0, left, cvs.height);
+					ctx.fillRect(right + unit, 0, left, cvs.height);
+				}
+				for (const [start, flip] of [[left, true], [right, false]]) {
+					if (texture) {
+						ctx.save();
+						ctx.translate(flip ? start + unit : start, 0);
+						ctx.rotate(flip ? Math.PI / 2 : -Math.PI / 2);
+						ctx.drawImage(texture, flip ? 0 : -cvs.height, 0, cvs.height, unit);
+						ctx.restore();
+					} else {
+						const gradient = ctx.createLinearGradient(start, 0, start + unit, 0);
+						gradient.addColorStop(0, flip ? opaque : clear);
+						gradient.addColorStop(1, flip ? clear : opaque);
+						ctx.fillStyle = gradient;
+						ctx.fillRect(start, 0, unit, cvs.height);
+					}
+				}
 				ctx.restore();
 			});
 		}
 
-		drawLineBottomCover(tick) {
-			const ctx = this.ctx;
-			const cvs = this.canvas;
-
-			this._drawWithRiztimeColors(tick, 0, maskCol => {
-				ctx.save();
-				ctx.setTransform(1, 0, 0, 1, 0, 0);
-
-				// 下遮罩顶部 = 判定线 Y + 判定环半径 + 一个小偏移
-				const judgeLineY = cvs.height / 2 + this.getJudgeLineOffset();
-				const ringRadiusPx = 16 * (cvs.width / 360);
-				const coverTop = judgeLineY + ringRadiusPx;
-
-				ctx.fillStyle = getRGBAString(maskCol);
-				ctx.fillRect(0, coverTop, cvs.width, cvs.height - coverTop);
-				ctx.restore();
-			});
-		}
-
-		drawCoverTopBottom(tick) {
-			const ctx = this.ctx;
-			const cvs = this.canvas;
-
-			this._drawWithRiztimeColors(tick, 0, maskCol => {
-				const maskColStr = getRGBAString(maskCol);
-				const maskColClear = getRGBAString({ ...maskCol, a: 0 });
-
-				ctx.save();
-				ctx.setTransform(1, 0, 0, 1, 0, 0);
-
-				// 结构：[实心填充] [渐变边缘] [可见区域] [渐变边缘] [实心填充]
-				const gradH = cvs.height * 0.10;
-				const topSolid = cvs.height * 0.09;
-				const judgeLineY = cvs.height / 2 + this.getJudgeLineOffset();
-				const ringRadiusPx = 16 * (cvs.width / 360);
-				const botGradTop = judgeLineY + ringRadiusPx;
-
-				// 顶部：实心填充 + 渐变边缘
-				ctx.fillStyle = maskColStr;
-				ctx.fillRect(0, 0, cvs.width, topSolid);
-				const topGrad = ctx.createLinearGradient(0, topSolid, 0, topSolid + gradH);
-				topGrad.addColorStop(0, maskColStr);
-				topGrad.addColorStop(1, maskColClear);
-				ctx.fillStyle = topGrad;
-				ctx.fillRect(0, topSolid, cvs.width, gradH);
-
-				// 底部：渐变边缘 + 实心填充
-				const botGradH = 80;
-				const botGrad = ctx.createLinearGradient(0, botGradTop, 0, botGradTop + botGradH);
-				botGrad.addColorStop(0, maskColClear);
-				botGrad.addColorStop(1, maskColStr);
-				ctx.fillStyle = botGrad;
-				ctx.fillRect(0, botGradTop, cvs.width, botGradH);
-				ctx.fillStyle = maskColStr;
-				ctx.fillRect(0, botGradTop + botGradH, cvs.width, cvs.height - botGradTop - botGradH);
-
-				ctx.restore();
-			});
+		getTintedCover(color) {
+			if (!this.texReady('side')) return null;
+			const tex = this.textures.side;
+			return tintImgCached(tex, color, tex.naturalWidth, tex.naturalHeight);
 		}
 
 		drawWatermark() {
-			// 仅在导出模式下绘制该覆盖层；PC 模式下水印画在侧边面板上
+			// 只在导出时画水印；PC 模式改画在两侧。
 			if (!this.exportMode || this.pcMode) return;
 
 			const ctx = this.ctx;
@@ -2207,19 +3293,19 @@
 			const padding = 15 * scale;
 
 			ctx.save();
-			// 将变换重置为绝对画布坐标
+			// 重置变换，改用画布绝对坐标。
 			ctx.setTransform(1, 0, 0, 1, 0, 0);
 			ctx.globalCompositeOperation = 'source-over';
 			ctx.globalAlpha = 1;
 
 			const fontFamily = 'rizline, sans-serif';
 
-			// 从主题中取打击特效颜色 (与 tap 打击特效相同)
+			// 使用当前主题的特效颜色 (与 Tap 打击特效一致)
 			const tick = this.currentTick || 0;
 			const effectColor = this.getThemeColor(tick, 2);
 			const effectColorStr = getRGBAString(effectColor);
 
-			// 曲师名 —— 左下角，字号较小 (位于曲名上方)
+			// 艺术家名称：左下小字 (曲名上方)
 			const artistName = this.exportArtistName || '';
 			const bottomY = height - padding;
 			ctx.globalAlpha = 0.8;
@@ -2231,14 +3317,14 @@
 				ctx.fillText(artistName, padding, bottomY - 14 * scale);
 			}
 
-			// 曲名 —— 左下角，字号较大
+			// 曲名：左下大字
 			ctx.font = `500 ${14 * scale}px ${fontFamily}`;
 			ctx.fillStyle = effectColorStr;
 			ctx.textAlign = 'left';
 			ctx.textBaseline = 'bottom';
 			ctx.fillText(this.songName || 'Untitled', padding, bottomY);
 
-			// 版权信息 —— 右下角，极细的黑色文字
+			// 版权信息：右下黑色细字
 			ctx.font = `100 ${8 * scale}px ${fontFamily}`;
 			ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
 			ctx.textAlign = 'right';
@@ -2248,9 +3334,9 @@
 			ctx.restore();
 		}
 
-		addHitEffect(x, tick, isBad = false) {
+		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0) {
 			const time = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
-			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad));
+			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey));
 		}
 
 		loadTextures() {
@@ -2264,34 +3350,51 @@
 		}
 
 		/**
-		 * 加载贴图，同时不污染绘制它的画布。
+		 * 加载贴图，尽量保持使用它的画布可读。
+		 * 未获 CORS 许可的跨域 <img> 会使画布不可读，
+		 * new VideoFrame() / createImageBitmap() 因而无法导出。
+		 * 普通绘制不会报错，
+		 * 所以预览正常并不代表能导出。
 		 *
-		 * 绘制未使用 CORS 抓取的跨域 <img> 会污染画布，进而导致视频导出失败：
-		 * new VideoFrame() / createImageBitmap() 会拒绝被污染的源。渲染本身不受
-		 * 影响 (污染是静默发生的)，这正是播放看起来正常、导出却坏掉的原因。
-		 *
-		 * 1. 带 CORS 请求 (crossOrigin 必须在 src 之前设置)：对同源 URL，以及会
-		 *    返回 Access-Control-Allow-Origin 的资源主机而言是干净的。
-		 *
-		 * 2. 若失败，则用 fetch() 取文件并使用 blob: URL：对任何可抓取
-		 *    (同源 / 支持 CORS) 的资源都是干净的，同源时无需任何响应头。
-		 *
-		 * 3. 最后手段：普通加载 —— 渲染正常，但会污染画布
-		 *    (导出仍会失败，与此修复之前一样)。
+		 * 1. 先走 CORS 请求 (crossOrigin 必须先于 src 设置)。
+		 *    同源，或资源服务器返回 Access-Control-Allow-Origin，
+		 *    都可以让画布保持可读。
+		 * 2. 失败后用 fetch() 取文件，再转成 blob: URL。
+		 *    资源需要能被 fetch 读取；
+		 *    同源请求不必依赖 CORS 响应头。
+		 * 3. 最后直接加载：能预览，
+		 *    但画布可能不可读，仍不能导出。
 		 */
 		_loadTexture(img, url) {
+			let blobUrl = null;
+			const clearHandlers = () => {
+				img.onload = img.onerror = null;
+				if (blobUrl) {
+					URL.revokeObjectURL(blobUrl);
+					blobUrl = null;
+				}
+			};
+			// 每个来源只尝试一次，避免缺失或损坏的贴图反复请求。
+			const tryDirect = () => {
+				clearHandlers();
+				img.crossOrigin = null;
+				img.src = url;
+			};
 			img.crossOrigin = 'anonymous';
+			img.onload = clearHandlers;
 			img.onerror = () => {
+				img.onerror = null;
 				fetch(url)
 					.then(r => {
 						if (!r.ok) throw new Error('HTTP ' + r.status);
 						return r.blob();
 					})
-					.then(blob => { img.src = URL.createObjectURL(blob); })
-					.catch(() => {
-						img.crossOrigin = null;
-						img.src = url;
-					});
+					.then(blob => {
+						blobUrl = URL.createObjectURL(blob);
+						img.onerror = tryDirect;
+						img.src = blobUrl;
+					})
+					.catch(tryDirect);
 			};
 			img.src = url;
 		}
@@ -2300,11 +3403,20 @@
 			return this.textures[name] && this.textures[name].complete && this.textures[name].naturalWidth > 0;
 		}
 
+		updatePauseButton() {
+			const button = this._pauseButton;
+			if (!button) return;
+			const playing = this.isPlaying && !this.isPaused;
+			// 保留模板中的两个 SVG，仅切换状态，不写入可能显示为表情符号的字符。
+			button.classList.toggle('paused', !playing);
+			button.setAttribute('aria-label', playing ? '暂停' : (this.isPaused ? '继续播放' : '播放'));
+		}
+
 		togglePause() {
 			if (!this.isPlaying) return;
 
 			if (this.isPaused) {
-				// 恢复播放
+				// 继续播放
 				this.start();
 			} else {
 				// 暂停
@@ -2322,17 +3434,10 @@
 				}
 				cancelAnimationFrame(this.animationId);
 
-				// 暂停时显示控件 (并保持其可见)
-				if (this.controlsHideTimeout) {
-					clearTimeout(this.controlsHideTimeout);
-				}
+				this.updateSongProgress(this.pauseTime);
+				// 暂停时显示控制栏并保持可见
 				this.showControls();
-			}
-
-			// 通过 CSS class 更新按钮图标
-			const btn = this.container.querySelector('.rizplayer-pause-btn');
-			if (btn) {
-				btn.classList.toggle('paused', this.isPaused);
+				this.updatePauseButton();
 			}
 			this.container.classList.toggle('paused', this.isPaused);
 		}
@@ -2344,13 +3449,15 @@
 		}
 
 		restart() {
-			// 若谱面尚未加载，则先加载
+			this.finishProgressScrub(this._progressScrub, true);
+			this._cancelStageContact?.();
+			// 谱面未加载时先加载
 			if (!this.chart) {
 				this.load();
 				return;
 			}
 
-			// 停止当前播放，但不显示覆盖层
+			// 停止当前播放，不显示遮盖层
 			if (this.useHtml5Audio && this.html5Audio) {
 				this.html5Audio.pause();
 				this.html5Audio.currentTime = 0;
@@ -2374,21 +3481,16 @@
 			// 重新初始化渲染对象
 			this.initRenderObjects();
 
-			// 保持覆盖层隐藏并重新开始
+			// 保持遮盖层隐藏，从头播放
 			this.overlay.classList.add('hidden');
 			this.start();
-
-			// 更新暂停按钮
-			const btn = this.container.querySelector('.rizplayer-pause-btn');
-			if (btn) btn.textContent = '⏸';
 		}
 
 		seekTo(time) {
-			if (!this.chart) return;
-			this._lastRiztimeRenderTime = null;
-			this._riztimeRenderLookaheadTicks = 0;
+			if (!this.chart || this._progressScrub) return;
+			this.resetPreviewFrameClock();
 
-			// 将时间钳制到有效范围内
+			// 把时间限制在有效范围内
 			time = Math.max(0, Math.min(time, this.audioDuration));
 
 			// 停止当前音频
@@ -2398,7 +3500,7 @@
 					this.html5Audio.play().catch(() => {});
 				}
 			} else if (this.audioBuffer) {
-				// 若存在旧音频源则停止
+				// 停止已有的音源 (如果有)
 				if (this.audioSource) {
 					try {
 						this.audioSource.stop();
@@ -2406,7 +3508,7 @@
 					this.audioSource = null;
 				}
 
-				// 若正在播放，则在跳转位置新建音频源
+				// 播放中则从跳转位置创建新音源
 				if (!this.isPaused && this.isPlaying) {
 					this.audioSource = this.audioContext.createBufferSource();
 					this.audioSource.buffer = this.audioBuffer;
@@ -2414,11 +3516,7 @@
 					this.audioSource.connect(this.masterGainNode || this.audioContext.destination);
 					this.audioSource.start(0, time);
 
-					this.audioSource.onended = () => {
-						if (this.isPlaying && !this.isPaused) {
-							this.stop();
-						}
-					};
+					this.bindBufferEnd(this.audioSource);
 				}
 
 				this.startTime = this.audioContext.currentTime - time;
@@ -2426,8 +3524,9 @@
 			}
 
 			this.pauseTime = time;
+			this.updateSongProgress(time);
 
-			// 根据跳转位置更新音符状态 (不要重新初始化)
+			// 按跳转位置更新音符状态，不重新初始化
 			this.updateNoteStatesForSeek(time);
 
 			// 渲染当前帧
@@ -2436,22 +3535,23 @@
 			}
 		}
 
-		stop() {
+		stop(reachedEnd = false) {
+			this.finishProgressScrub(this._progressScrub, true);
+			this._cancelStageContact?.();
 			this.isPlaying = false;
 			this.isPaused = false;
-			this._lastRiztimeRenderTime = null;
-			this._riztimeRenderLookaheadTicks = 0;
+			this.clearPreviewCursor();
+			this.updatePauseButton();
 			this._exitBuffering();
 
-			// 移除 playing class 但保留 paused，使控件保持可见
+			// 移除 playing 类，保留暂停状态，让控制栏继续显示。
 			this.container.classList.remove('playing');
 			this.container.classList.add('paused');
 			this.container.classList.remove('show-controls');
+			if (this._controlsWrapper) this._controlsWrapper.inert = this.isLocked;
 
-			// 清除隐藏定时器
-			if (this.controlsHideTimeout) {
-				clearTimeout(this.controlsHideTimeout);
-			}
+			// 清除收起控制栏的定时器
+			this.clearControlsHideTimer();
 
 			if (this.useHtml5Audio && this.html5Audio) {
 				this.html5Audio.pause();
@@ -2468,6 +3568,7 @@
 			}
 
 			this.pauseTime = 0;
+			this.updateSongProgress(reachedEnd ? this.audioDuration : null);
 			this.overlay.classList.remove('hidden');
 			this.playBtn.disabled = false;
 			this.playBtn.style.display = '';
@@ -2478,111 +3579,1252 @@
 			this.currentDiffIndex = (this.currentDiffIndex + 1) % this.normalDiffs.length;
 			const newDiff = this.normalDiffs[this.currentDiffIndex];
 
-			// 更新难度条
+			// 更新难度栏
 			if (this.header) {
 				this.header.style.backgroundColor = this.getDiffColor(newDiff);
 				this.header.textContent = newDiff;
 			}
 
-			// 若谱面已加载则重新加载
+			// 已加载过谱面时重新加载
 			if (this.chart) {
 				this.stop();
 				this.chart = null;
 			}
 		}
 
+		getFullscreenOwner() {
+			return document.fullscreenElement || document.webkitFullscreenElement ||
+				document.webkitCurrentFullScreenElement || null;
+		}
+
+		isOwnedFullscreen() {
+			return this.getFullscreenOwner() === this.container;
+		}
+
+		isCoarseInputDevice() {
+			return !!window.matchMedia?.('(pointer: coarse), (hover: none) and (any-pointer: coarse)')?.matches;
+		}
+
+		syncOwnedFullscreen() {
+			const owned = this.isOwnedFullscreen();
+			const release = !owned && this._mobileFullscreenLock;
+			if (owned === !!this._wasFullscreen && !release) return;
+
+			if (owned !== !!this._wasFullscreen) this.finishProgressScrub(this._progressScrub);
+			if (!owned && this._wasFullscreen) this.setControlPopup(null, { immediate: true });
+			this._wasFullscreen = owned;
+			this.clearPreviewCursor(!owned);
+			if (owned && !this.isCoarseInputDevice()) {
+				this._previewMouseAt = performance.now();
+				this.showControls();
+			}
+			this.container.classList.toggle('rizplayer-owned-fullscreen', owned);
+			this._cancelStageContact?.();
+			if (release) {
+				// 仅结束在移动全屏内建立的锁；内嵌状态中原有的锁不归全屏所有。
+				this._mobileFullscreenLock = false;
+				this.setLockState(false, true);
+			}
+			this.updateLockedChartInput?.();
+			if (owned) {
+				if (this.ratio === 'custom') this.clearCustomInlineCanvas();
+				this.restoreSavedStyles(this._inlineControlStyles);
+				this._inlineControlStyles = null;
+			}
+			this.updateCanvasForFullscreen(owned);
+			this.scheduleChartSwipeLayout();
+			if (owned) this.scheduleFullscreenLayout(true);
+			this.scheduleInlineControlsLayout();
+			this.scheduleSongProgressLayout();
+		}
+
 		toggleFullscreen() {
-			if (document.fullscreenElement) {
-				document.exitFullscreen();
-			} else {
-				this.container.requestFullscreen().catch(() => {});
+			const owner = this.getFullscreenOwner();
+			// 不接管别的播放器或页面元素的全屏。
+			if (owner && owner !== this.container) return;
+			const target = owner ? document : this.container;
+			const change = owner
+				? document.exitFullscreen || document.webkitExitFullscreen || document.webkitCancelFullScreen
+				: this.container.requestFullscreen || this.container.webkitRequestFullscreen || this.container.webkitRequestFullScreen;
+			if (typeof change !== 'function') return;
+			try {
+				// 保持在受信任的输入事件内发起请求；只按浏览器确认的元素更新状态。
+				const task = change.call(target);
+				if (task?.then) task.then(() => this.syncOwnedFullscreen(), () => {});
+				else this.syncOwnedFullscreen();
+			} catch (_) {
+				// 浏览器未确认变更，不修改锁定、播放或布局状态。
 			}
 		}
 
-		updateCanvasForFullscreen(isFullscreen) {
-			if (isFullscreen) {
-				const screenWidth = Math.max(1, window.innerWidth);
-				const screenHeight = Math.max(1, window.innerHeight);
-				const screenRatio = screenWidth / screenHeight;
-				const pixelRatio = Math.min(
-					this.maxRenderPixelRatio,
-					Math.max(1, Number(window.devicePixelRatio) || 1)
-				);
-				let cssWidth;
-				let cssHeight;
+		ensureGameCanvas() {
+			if (!this.gameCanvas) {
+				this.gameCanvas = document.createElement('canvas');
+				this.gameCtx = this.gameCanvas.getContext('2d');
+			}
+		}
 
-				if (this.pcMode) {
-					// PC 模式：主画布按 16:9 铺满屏幕
-					const targetRatio = 16 / 9;
-					if (screenRatio > targetRatio) {
-						cssHeight = screenHeight;
-						cssWidth = screenHeight * targetRatio;
-					} else {
-						cssWidth = screenWidth;
-						cssHeight = screenWidth / targetRatio;
+		resizePreview(width, height, pixelRatio) {
+			const field = this.pcMode && this.gameCanvas ? this.gameCanvas : this.canvas;
+			const previous = this._hitFxPreviewBacking;
+			const fieldWidthBefore = field.width;
+			const fullscreen = !this.exportMode && this.isOwnedFullscreen();
+			const sameSize = previous?.width === width && previous.height === height;
+			const stableProjection = !this.exportMode && previous?.canvas === this.canvas
+				&& previous.field === field && previous.pcMode === this.pcMode
+				&& previous.ratio === this.ratio && previous.fullscreen === fullscreen
+				&& previous.fieldWidth === fieldWidthBefore && previous.fieldHeight === field.height;
+			let reproject = stableProjection && sameSize && previous.pixelRatio !== pixelRatio;
+			if (stableProjection && !sameSize && width > 0 && height > 0
+				&& previous.width > 0 && previous.height > 0) {
+				const a = width * previous.height, b = previous.width * height;
+				// 只放宽浮点计算误差，不把实际宽高比变化当作等比缩放。
+				reproject = Number.isFinite(a) && Number.isFinite(b)
+					&& Math.abs(a - b) <= 4 * Number.EPSILON * Math.max(a, b);
+			}
+			const scale = Math.min(pixelRatio, Math.sqrt(MAX_PREVIEW_PIXELS / (width * height)));
+			let w = Math.max(1, Math.round(width * scale));
+			let h = Math.max(1, Math.round(height * scale));
+			if (this.ratio === 'custom' && w * h > MAX_PREVIEW_PIXELS) {
+				if (w >= h) w = Math.floor(MAX_PREVIEW_PIXELS / h);
+				else h = Math.floor(MAX_PREVIEW_PIXELS / w);
+			}
+			// 给 canvas.width 或 canvas.height 赋值会清空位图并重置绘图上下文。
+			if (this.canvas.width !== w) this.canvas.width = w;
+			if (this.canvas.height !== h) this.canvas.height = h;
+			this.scheduleChartSwipeLayout();
+			if (this.pcMode && this.gameCanvas) {
+				const gameW = Math.max(1, Math.round(h * GAME_REFERENCE_ASPECT));
+				if (this.gameCanvas.height !== h) this.gameCanvas.height = h;
+				if (this.gameCanvas.width !== gameW) this.gameCanvas.width = gameW;
+			}
+			if (!this.exportMode) {
+				this._hitFxPreviewBacking = { canvas: this.canvas, field, pcMode: this.pcMode, ratio: this.ratio,
+					fullscreen, width, height, pixelRatio, fieldWidth: field.width, fieldHeight: field.height };
+				// 像素密度或等比尺寸变化时，保留特效在同一显示区域的位置。
+				if (reproject && fieldWidthBefore > 0 && fieldWidthBefore !== field.width) {
+					for (const effect of this.hitEffects) {
+						if (effect.hitBackingCanvas !== field) continue;
+						if (effect.hitBackingWidth !== fieldWidthBefore) {
+							effect.hitBackingReferenceWidth = fieldWidthBefore;
+							effect.hitBackingReferenceX = effect.x;
+						}
+						effect.x = effect.hitBackingReferenceX * (field.width / effect.hitBackingReferenceWidth);
+						effect.hitBackingWidth = field.width;
 					}
-					this.canvas.width = Math.round(cssWidth * pixelRatio);
-					this.canvas.height = Math.round(cssHeight * pixelRatio);
-
-					// 在 4K/高 DPI 尺寸下，竖屏游戏缓冲必须随主画布一起增大；
-					// 否则它会在 PC 合成过程中被拉伸放大。
-					if (this.gameCanvas) {
-						const gameHeight = Math.max(1920, this.canvas.height);
-						this.gameCanvas.height = gameHeight;
-						this.gameCanvas.width = Math.round(gameHeight * 9 / 16);
-					}
-				} else {
-					const parts = this.ratio.split(':').map(Number);
-					const aspectRatio = parts[0] / parts[1];
-
-					if (screenRatio > aspectRatio) {
-						cssHeight = screenHeight;
-						cssWidth = screenHeight * aspectRatio;
-					} else {
-						cssWidth = screenWidth;
-						cssHeight = screenWidth / aspectRatio;
-					}
-					this.canvas.width = Math.round(cssWidth * pixelRatio);
-					this.canvas.height = Math.round(cssHeight * pixelRatio);
 				}
-			} else {
-				// 恢复原比例
+			}
+		}
+
+		scheduleFullscreenLayout(settle = false) {
+			if (!this.isOwnedFullscreen()) return;
+			const update = () => {
+				if (this.isOwnedFullscreen()) this.updateCanvasForFullscreen(true);
+			};
+			if (this._fullscreenResizeFrame == null) {
+				this._fullscreenResizeFrame = requestAnimationFrame(() => {
+					this._fullscreenResizeFrame = null;
+					update();
+				});
+			}
+			if (!settle || (this.ratio !== 'auto' && this.ratio !== 'custom')) return;
+			if (this._fullscreenFollowupFrame != null) cancelAnimationFrame(this._fullscreenFollowupFrame);
+			this._fullscreenFollowupFrame = requestAnimationFrame(() => {
+				this._fullscreenFollowupFrame = requestAnimationFrame(() => {
+					this._fullscreenFollowupFrame = null;
+					update();
+				});
+			});
+			// 兼容漏发最后一次 resize 的应用内浏览器。
+			if (this._fullscreenSettleTimer != null) window.clearTimeout(this._fullscreenSettleTimer);
+			if (typeof window.setTimeout === 'function') {
+				this._fullscreenSettleTimer = window.setTimeout(() => {
+					this._fullscreenSettleTimer = null;
+					update();
+				}, 320);
+			}
+		}
+
+		bindCustomRatioSetting() {
+			const group = this.container.querySelector('.rizplayer-drawer-group');
+			const panel = group?.querySelector('.rizplayer-drawer-panel');
+			if (!panel) return;
+			this._customSettingsGroup = group;
+			this._customSettingsPanel = panel;
+			this._customSettingsButton = group.querySelector('.rizplayer-drawer-btn');
+			const add = (parent, tag, className, text, css) => {
+				const el = document.createElement(tag);
+				if (className) el.className = className;
+				if (text) el.textContent = text;
+				if (css) el.style.cssText = css;
+				parent.appendChild(el);
+				return el;
+			};
+			const details = add(panel, 'details', 'rizplayer-custom-ratio', '', 'max-width:100%;box-sizing:border-box');
+			add(details, 'summary', '', '自定义比例', 'cursor:pointer;line-height:36px;min-height:36px');
+			const fields = add(details, 'div', '', '',
+				'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:0 0 6px');
+			const field = (side, name) => {
+				const label = add(fields, 'label', '', name, 'display:flex;flex-direction:column;gap:3px;min-width:0');
+				const input = add(label, 'input', 'rizplayer-custom-ratio-' + side, '',
+					'width:100%;min-width:0;min-height:36px;box-sizing:border-box;font-size:16px');
+				input.type = 'text';
+				input.inputMode = 'decimal';
+				input.maxLength = 17;
+				input.autocomplete = 'off';
+				return input;
+			};
+			const width = field('width', '宽'), height = field('height', '高');
+			const apply = add(details, 'button', 'rizplayer-custom-ratio-apply', '应用比例',
+				'min-height:36px;width:100%;box-sizing:border-box;cursor:pointer');
+			apply.type = 'button';
+			const status = add(details, 'div', 'rizplayer-custom-ratio-status', '', 'margin-top:4px;overflow-wrap:anywhere');
+			status.setAttribute('role', 'status');
+			let edited = false;
+			const populate = () => {
+				if (edited) return;
+				const initial = this._customDisplayRatio?.label || (this.ratio === 'pc' ? '16:9'
+					: this.ratio === 'auto' ? '9:16' : this.ratio);
+				[width.value, height.value] = initial.split(':');
+			};
+			const splitPair = input => {
+				const pair = input.value.split(/[:：]/);
+				if (pair.length !== 2 || !pair[0].trim() || !pair[1].trim()) return;
+				width.value = pair[0].trim();
+				height.value = pair[1].trim();
+			};
+			const clearErrors = () => {
+				width.removeAttribute('aria-invalid');
+				height.removeAttribute('aria-invalid');
+				status.textContent = '';
+			};
+			const commit = () => {
+				splitPair(width);
+				splitPair(height);
+				clearErrors();
+				const result = this.setCustomRatio(width.value, height.value);
+				if (result.error) {
+					const input = result.side === 'height' ? height : width;
+					input.setAttribute('aria-invalid', 'true');
+					status.textContent = result.error;
+					this.scheduleCustomSettingsLayout();
+					input.focus({ preventScroll: true });
+					return;
+				}
+				width.value = String(result.width);
+				height.value = String(result.height);
+				edited = false;
+				status.textContent = '已应用 ' + result.label;
+				if (document.activeElement === width || document.activeElement === height) apply.focus({ preventScroll: true });
+			};
+			for (const input of [width, height]) {
+				input.addEventListener('input', () => {
+					edited = true;
+					splitPair(input);
+					clearErrors();
+				});
+				input.addEventListener('keydown', event => {
+					if (event.key !== 'Enter' || event.isComposing) return;
+					event.preventDefault();
+					commit();
+				});
+			}
+			apply.addEventListener('click', commit);
+			details.addEventListener('toggle', () => {
+				if (details.open) populate();
+				this.scheduleCustomSettingsLayout();
+			});
+			this._customSettingsButton?.addEventListener('click', () => this.scheduleCustomSettingsLayout());
+			if (typeof MutationObserver === 'function') {
+				this._customSettingsObserver = new MutationObserver(() => this.scheduleCustomSettingsLayout());
+				this._customSettingsObserver.observe(group, { attributes: true, attributeFilter: ['class'] });
+			}
+			const viewport = () => this.scheduleCustomSettingsLayout();
+			window.addEventListener('scroll', viewport, { passive: true });
+			window.addEventListener('resize', viewport);
+			window.visualViewport?.addEventListener('resize', viewport);
+			window.visualViewport?.addEventListener('scroll', viewport);
+			populate();
+		}
+
+		bindPreviewFpsSetting() {
+			const panel = this.container.querySelector('.rizplayer-drawer-panel');
+			if (!panel) return;
+			const label = document.createElement('label');
+			label.className = 'rizplayer-preview-fps-setting';
+			const title = document.createElement('span');
+			title.textContent = '预览帧率上限';
+			const select = document.createElement('select');
+			select.className = 'rizplayer-preview-fps';
+			select.title = '只影响预览，实际帧率不会超过屏幕和浏览器；不影响导出';
+			const option = (value, text) => {
+				const item = document.createElement('option');
+				item.value = String(value);
+				item.textContent = text;
+				select.appendChild(item);
+			};
+			const pointer = window.matchMedia?.('(pointer: coarse), (hover: none) and (any-pointer: coarse)');
+			option(0, this.isCoarseInputDevice() ? '自动（60）' : '自动（120）');
+			for (const fps of PREVIEW_FPS_CAPS) option(fps, fps + ' FPS');
+			const apply = value => {
+				const cap = Number(value);
+				this.previewFpsCap = PREVIEW_FPS_CAPS.includes(cap) ? cap : 0;
+				select.value = String(this.previewFpsCap);
+				this._previewNextPaintAt = null;
+			};
+			let saved;
+			try { saved = window.localStorage?.getItem(PREVIEW_FPS_PREF); } catch (_) {}
+			apply(saved);
+			select.addEventListener('change', () => {
+				apply(select.value);
+				try { window.localStorage?.setItem(PREVIEW_FPS_PREF, select.value); } catch (_) {}
+				window.dispatchEvent(new CustomEvent(PREVIEW_FPS_EVENT, { detail: select.value }));
+			});
+			window.addEventListener(PREVIEW_FPS_EVENT, event => apply(event.detail));
+			window.addEventListener('storage', event => { if (event.key === PREVIEW_FPS_PREF) apply(event.newValue); });
+			pointer?.addEventListener?.('change', () => {
+				select.options[0].textContent = this.isCoarseInputDevice() ? '自动（60）' : '自动（120）';
+				if (!this.previewFpsCap) this._previewNextPaintAt = null;
+			});
+			label.append(title, select);
+			panel.appendChild(label);
+		}
+
+		notePreviewPointer(event) {
+			const onStage = event.pointerType === 'mouse' && this.stage?.contains(event.target) &&
+				!event.target.closest?.('button, input, select, textarea, a, label, summary');
+			if (!onStage) {
+				this.clearPreviewCursor(true);
+				return;
+			}
+			this._previewMouseAt = performance.now();
+			this.setPreviewCursorHidden(false);
+			this.syncPreviewCursor();
+		}
+
+		setPreviewCursorHidden(hidden) {
+			if (this._previewCursorHidden === hidden || (!hidden && !this._previewCursorHidden)) return;
+			this._previewCursorHidden = hidden;
+			for (const node of [this.stage, this.canvas]) node?.style?.setProperty('cursor', hidden ? 'none' : 'auto', 'important');
+		}
+
+		clearPreviewCursor(forget = false) {
+			if (this._previewCursorTimer != null) clearTimeout(this._previewCursorTimer);
+			this._previewCursorTimer = null;
+			if (forget) this._previewMouseAt = null;
+			this.setPreviewCursorHidden(false);
+		}
+
+		syncPreviewCursor() {
+			if (!this.isOwnedFullscreen() || this._previewMouseAt == null || this.isPaused || !this.isPlaying ||
+				this._openControlPopup || this._progressScrub || document.hidden) {
+				this.clearPreviewCursor();
+				return;
+			}
+			if (this._previewCursorTimer != null) return;
+			const remaining = this._previewMouseAt + 3000 - performance.now();
+			if (remaining <= 0) this.setPreviewCursorHidden(true);
+			else this._previewCursorTimer = setTimeout(() => {
+				this._previewCursorTimer = null;
+				this.syncPreviewCursor();
+			}, remaining);
+		}
+
+		scheduleCustomSettingsLayout() {
+			if (!this._customSettingsPanel || this._customSettingsFrame != null ||
+				(this.ratio !== 'custom' && !this._customSettingsStyles)) return;
+			this._customSettingsFrame = requestAnimationFrame(() => {
+				this._customSettingsFrame = null;
+				this.layoutCustomSettings();
+			});
+		}
+
+		clearCustomSettingsLayout() {
+			if (this._customSettingsFrame != null) cancelAnimationFrame(this._customSettingsFrame);
+			this._customSettingsFrame = null;
+			this.restoreSavedStyles(this._customSettingsStyles);
+			this._customSettingsStyles = null;
+		}
+
+		layoutCustomSettings() {
+			const menu = this._customSettingsPanel, button = this._customSettingsButton;
+			if (this.ratio !== 'custom' || this.isOwnedFullscreen() ||
+				!button || !this._customSettingsGroup?.classList.contains('open')) {
+				this.clearCustomSettingsLayout();
+				return;
+			}
+			const needed = Math.max(menu.scrollHeight || 0, menu.offsetHeight || 0);
+			if (!(needed > 0)) return;
+			const host = this.container.getBoundingClientRect(), anchor = button.getBoundingClientRect();
+			const view = window.visualViewport;
+			const viewportTop = view?.offsetTop || 0;
+			const viewportBottom = viewportTop + (view?.height || window.innerHeight || 0);
+			const above = Math.max(0, anchor.top - viewportTop - 8);
+			const below = Math.max(0, viewportBottom - anchor.bottom - 8);
+			const fitsCard = needed + 8 <= anchor.top - host.top;
+			if (fitsCard && needed <= above) {
+				this.clearCustomSettingsLayout();
+				return;
+			}
+			const save = this._customSettingsStyles ||= new Map();
+			// 宽画面可能比设置菜单还矮；菜单打开时，
+			// 只允许它越过会裁剪的播放器祖先元素，
+			// 不为容纳控件拉伸或扭曲谱面。
+			for (let el = menu.parentElement; el; el = el.parentElement) {
+				const css = window.getComputedStyle(el);
+				if (/^(hidden|clip|auto|scroll)$/.test(css.getPropertyValue('overflow-y'))) {
+					this.setSavedStyles(save, el, { 'overflow-x': 'visible', 'overflow-y': 'visible' });
+				}
+				if (el === this.container) break;
+			}
+			const down = above < Math.min(needed, 132) && below > above;
+			const rules = {
+				'max-height': Math.max(36, down ? below : above) + 'px',
+				'overflow-y': 'auto', 'overscroll-behavior-y': 'contain'
+			};
+			if (window.getComputedStyle(menu).getPropertyValue('position') === 'absolute') {
+				rules.top = down ? 'calc(100% + 6px)' : 'auto';
+				rules.bottom = down ? 'auto' : 'calc(100% + 6px)';
+			}
+			this.setSavedStyles(save, menu, rules);
+		}
+
+		bindCustomInlineCanvas(custom) {
+			const save = this._customInlineStyles ||= new Map();
+			this.setSavedStyles(save, this.canvas, {
+				display: 'block', width: 'min(100%, ' + (custom.aspect * 72) + 'vh)', height: 'auto',
+				'max-width': '100%', 'max-height': 'none', 'min-width': '0', 'min-height': '0',
+				'padding-top': '0', 'padding-right': '0', 'padding-bottom': '0', 'padding-left': '0',
+				'border-top-width': '0', 'border-right-width': '0', 'border-bottom-width': '0', 'border-left-width': '0',
+				'box-sizing': 'content-box',
+				'aspect-ratio': custom.width + ' / ' + custom.height
+			});
+			if (typeof ResizeObserver === 'function') {
+				this._customInlineObserver = new ResizeObserver(() => this.scheduleCustomInlineLayout());
+				this._customInlineObserver.observe(this.container);
+				if (this.stage) this._customInlineObserver.observe(this.stage);
+				this._customInlineObserver.observe(this.canvas);
+			}
+			this.sizeCustomInlineCanvas();
+		}
+
+		clearCustomInlineCanvas() {
+			if (this._customInlineFrame != null) cancelAnimationFrame(this._customInlineFrame);
+			this._customInlineFrame = null;
+			this._customInlineObserver?.disconnect();
+			this._customInlineObserver = null;
+			this._customInlineLayout = null;
+			this.clearCustomSettingsLayout();
+			this.restoreSavedStyles(this._customInlineStyles);
+			this._customInlineStyles = null;
+		}
+
+		scheduleCustomInlineLayout() {
+			if (!this._customInlineStyles || this._customInlineFrame != null ||
+				this.isOwnedFullscreen()) return;
+			this._customInlineFrame = requestAnimationFrame(() => {
+				this._customInlineFrame = null;
+				if (this._customInlineStyles && !this.isOwnedFullscreen()) this.sizeCustomInlineCanvas();
+			});
+		}
+
+		sizeCustomInlineCanvas() {
+			if (this.exportMode) { this._exportPreviewLayoutDeferred = true; return; }
+			const { width, height } = this.getFullscreenContentBox(this.canvas);
+			if (!(width > 0 && height > 0)) return;
+			const dpr = Math.min(this.maxRenderPixelRatio, Math.max(1, Number(window.devicePixelRatio) || 1));
+			const old = this._customInlineLayout;
+			if (old && old.width === width && old.height === height && old.dpr === dpr) return;
+			this._customInlineLayout = { width, height, dpr };
+			nativeFullscreenAspect.set(this.canvas, width / height);
+			this.resizePreview(width, height, dpr);
+			this.scheduleSongProgressLayout();
+			this.scheduleCustomSettingsLayout();
+			if (this.chart && (this.isPaused || !this.isPlaying)) this.render(this.pauseTime);
+		}
+
+		readCustomSafeArea() {
+			if (!this._customSafeAreaProbe && this.container.appendChild) {
+				const probe = document.createElement('div');
+				probe.setAttribute('aria-hidden', 'true');
+				probe.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;width:0;height:0;' +
+					'padding-top:env(safe-area-inset-top,0px);padding-right:env(safe-area-inset-right,0px);' +
+					'padding-bottom:env(safe-area-inset-bottom,0px);padding-left:env(safe-area-inset-left,0px)';
+				this.container.appendChild(probe);
+				this._customSafeAreaProbe = probe;
+			}
+			const probe = this._customSafeAreaProbe;
+			if (!probe) return [0, 0, 0, 0];
+			const css = window.getComputedStyle(probe);
+			return ['top', 'right', 'bottom', 'left'].map(side =>
+				Math.max(0, parseFloat(css.getPropertyValue('padding-' + side)) || 0));
+		}
+
+		bindSongProgress() {
+			const canvas = this.mainCanvas || this.canvas;
+			if (!canvas?.getBoundingClientRect || !this.container.appendChild) return;
+			const track = document.createElement('div');
+			const fill = document.createElement('div');
+			track.className = 'rizplayer-song-progress';
+			fill.className = 'rizplayer-song-progress-fill';
+			track.setAttribute('role', 'progressbar');
+			track.setAttribute('aria-label', '歌曲播放进度');
+			track.setAttribute('aria-valuemin', '0');
+			track.setAttribute('aria-valuemax', '100');
+			track.style.cssText =
+				'position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:hidden;' +
+				'z-index:1;pointer-events:none;border:1px solid #fff;border-radius:999px;' +
+				'background:#DCDAE5;box-shadow:0 0 0 1px rgba(42,41,73,.45);';
+			fill.style.cssText =
+				'position:absolute;inset:0;pointer-events:none;border-radius:inherit;' +
+				'background:#35346E;transform:translateX(-100%);will-change:transform;';
+			track.appendChild(fill);
+			this.container.appendChild(track);
+			this._songProgressTrack = track;
+			this._songProgressBar = fill;
+			let enabled = true;
+			try { enabled = window.localStorage?.getItem(SONG_PROGRESS_PREF) !== 'off'; } catch (_) {}
+			this._songProgressEnabled = enabled;
+			this.bindSongProgressSetting();
+
+			const queue = () => this.scheduleSongProgressLayout();
+			window.addEventListener('resize', queue);
+			window.visualViewport?.addEventListener('resize', queue);
+			if (typeof ResizeObserver === 'function') {
+				this._songProgressObserver = new ResizeObserver(queue);
+				this._songProgressObserver.observe(this.container);
+				this._songProgressObserver.observe(canvas);
+				if (this.stage) this._songProgressObserver.observe(this.stage);
+			}
+			queue();
+		}
+
+		bindSongProgressSetting() {
+			const group = this.container.querySelector('.rizplayer-drawer-group');
+			const panel = group?.querySelector('.rizplayer-drawer-panel');
+			if (panel) {
+				const label = document.createElement('label');
+				const control = document.createElement('input');
+				label.className = 'rizplayer-song-progress-setting';
+				label.style.cssText =
+					'display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;white-space:nowrap';
+				control.className = 'rizplayer-song-progress-switch';
+				control.type = 'checkbox';
+				control.setAttribute('role', 'switch');
+				control.checked = this._songProgressEnabled;
+				control.style.cssText = 'accent-color:#5755a2;flex:0 0 auto';
+				label.appendChild(control);
+				const text = document.createElement('span');
+				text.textContent = '顶部进度条';
+				label.appendChild(text);
+				panel.appendChild(label);
+				this._songProgressSwitch = control;
+				control.addEventListener('change', () => {
+					this.setSongProgressEnabled(control.checked);
+					try { window.localStorage?.setItem(SONG_PROGRESS_PREF, control.checked ? 'on' : 'off'); } catch (_) {}
+					// 同页的其他播放器也共享这一设置；
+					// 即使存储被拦截，当前播放器仍可切换。
+					window.dispatchEvent(new CustomEvent(SONG_PROGRESS_EVENT, { detail: control.checked }));
+				});
+			}
+			window.addEventListener(SONG_PROGRESS_EVENT, event => {
+				if (typeof event.detail === 'boolean') this.setSongProgressEnabled(event.detail);
+			});
+			window.addEventListener('storage', event => {
+				if (event.key === SONG_PROGRESS_PREF) this.setSongProgressEnabled(event.newValue !== 'off');
+			});
+		}
+
+		setSongProgressEnabled(enabled) {
+			if (this._songProgressEnabled === enabled) return;
+			this._songProgressEnabled = enabled;
+			if (this._songProgressSwitch) this._songProgressSwitch.checked = enabled;
+			if (enabled) {
+				this.updateSongProgress(this._songProgressTime);
+				if (this._songProgressTicks != null && Number.isFinite(this.currentTick)) {
+					this.updateSongProgressTheme(this.currentTick);
+				}
+			} else this.hideSongProgress();
+		}
+
+		hideSongProgress() {
+			if (this._songProgressTicks == null) return;
+			this._songProgressTicks = this._songProgressPct = null;
+			this._songProgressTrack.style.display = 'none';
+			this._songProgressTrack.removeAttribute('aria-valuenow');
+		}
+
+		scheduleSongProgressLayout() {
+			if (!this._songProgressTrack || this._songProgressFrame != null) return;
+			this._songProgressFrame = requestAnimationFrame(() => {
+				this._songProgressFrame = null;
+				this.layoutSongProgress();
+			});
+		}
+
+		layoutSongProgress() {
+			const track = this._songProgressTrack;
+			const canvas = (this.mainCanvas || this.canvas).getBoundingClientRect();
+			if (!(canvas.width > 0 && canvas.height > 0)) return;
+			const host = this.container.getBoundingClientRect();
+			const left = canvas.left - host.left - (this.container.clientLeft || 0) + (this.container.scrollLeft || 0);
+			const top = canvas.top - host.top - (this.container.clientTop || 0) + (this.container.scrollTop || 0);
+			const rail = getSongProgressRailGeometry(canvas.width, canvas.height);
+			const full = this.isOwnedFullscreen();
+			const px = n => Math.round(n * 100) / 100 + 'px';
+			const rim = px(Math.max(.75, Math.min(1.5, rail.rim)));
+			const rules = {
+				left: px(left + rail.x), width: px(rail.width),
+				top: full
+					? 'max(' + px(top + rail.y) + ', calc(env(safe-area-inset-top, 0px) + ' + px(rail.safeY) + '))'
+					: px(top + rail.y),
+				height: px(Math.max(5, Math.min(15, rail.height))),
+				'border-width': rim,
+				'box-shadow': '0 0 0 ' + rim + ' rgba(0, 0, 0, .20)'
+			};
+			for (const [property, value] of Object.entries(rules)) {
+				if (track.style.getPropertyValue(property) !== value) track.style.setProperty(property, value);
+			}
+		}
+
+		updateSongProgress(time) {
+			const track = this._songProgressTrack;
+			if (!track) return;
+			this._songProgressTime = time;
+			if (!this._songProgressEnabled) return;
+			if (!Number.isFinite(time) || !Number.isFinite(this.audioDuration) || !(this.audioDuration > 0)) {
+				this.hideSongProgress();
+				return;
+			}
+			const fraction = Math.max(0, Math.min(1, time / this.audioDuration));
+			const ticks = Math.round(fraction * 10000);
+			const initial = this._songProgressTicks == null;
+			const percent = Math.floor(fraction * 100);
+			// 用合成层变换推进裁剪框内的圆头填充条。
+			// 每帧不读取几何、不改布局宽度，也不开单独的定时器。
+			if (ticks !== this._songProgressTicks) {
+				this._songProgressTicks = ticks;
+				this._songProgressBar.style.transform = 'translateX(' + ((ticks - 10000) / 100) + '%)';
+			}
+			if (percent !== this._songProgressPct) {
+				this._songProgressPct = percent;
+				track.setAttribute('aria-valuenow', String(percent));
+			}
+			if (initial) {
+				track.style.display = 'block';
+				this.scheduleSongProgressLayout();
+			}
+		}
+
+		getSongProgressRailColors(tick) {
+			// 原版关卡 UI 取主题里下标为 2 的颜色；网页进度条和导出共用这套配色。
+			const color = this.chart?.themes?.length ? this.getThemeColor(tick, 2) : SONG_PROGRESS_THEME_FALLBACK;
+			const { r, g, b } = Number.isFinite(color?.r) && Number.isFinite(color?.g) &&
+				Number.isFinite(color?.b) ? color : SONG_PROGRESS_THEME_FALLBACK;
+			const key = ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+			if (this._songProgressRailColors?.key === key) return this._songProgressRailColors;
+			const luma = .2126 * r + .7152 * g + .0722 * b;
+			const contrast = luma > 145 ? 145 / luma : 1;
+			const tones = [r, g, b].map(value => Math.round(value * contrast));
+			const pale = tones.map(value => Math.round((value * 46 + 255 * 209) / 255));
+			return this._songProgressRailColors = {
+				key, fill: 'rgb(' + tones.join(',') + ')', track: 'rgb(' + pale.join(',') + ')'
+			};
+		}
+
+		updateSongProgressTheme(tick) {
+			const colors = this.getSongProgressRailColors(tick);
+			if (this._songProgressThemeKey === colors.key) return;
+			this._songProgressThemeKey = colors.key;
+			this._songProgressBar.style.backgroundColor = colors.fill;
+			this._songProgressTrack.style.backgroundColor = colors.track;
+		}
+
+		createExportSongProgressPainter(ctx, width, height) {
+			const { x, y, width: w, height: h, rim } = getSongProgressRailGeometry(width, height);
+			const insideX = x + rim, insideY = y + rim, insideW = w - 2 * rim, insideH = h - 2 * rim;
+			return fraction => {
+				const progress = Math.max(0, Math.min(1, fraction));
+				const colors = this.getSongProgressRailColors(this.currentTick);
+				ctx.save();
+				try {
+					ctx.setTransform(1, 0, 0, 1, 0, 0);
+					ctx.globalAlpha = 1;
+					ctx.globalCompositeOperation = 'source-over';
+					songProgressPill(ctx, x - rim, y - rim, w + 2 * rim, h + 2 * rim);
+					ctx.fillStyle = 'rgba(0, 0, 0, .20)';
+					ctx.fill();
+					songProgressPill(ctx, x, y, w, h);
+					ctx.fillStyle = '#fff';
+					ctx.fill();
+					songProgressPill(ctx, insideX, insideY, insideW, insideH);
+					ctx.fillStyle = colors.track;
+					ctx.fill();
+					if (progress > 0) {
+						ctx.clip();
+						songProgressPill(ctx, insideX - (1 - progress) * insideW, insideY, insideW, insideH);
+						ctx.fillStyle = colors.fill;
+						ctx.fill();
+					}
+				} finally {
+					ctx.restore();
+				}
+			};
+		}
+
+		bindControlPopups() {
+			const names = ['mixer', 'drawer'];
+			this._controlPopups = names.flatMap(name => {
+				const group = this.container.querySelector('.rizplayer-' + name + '-group');
+				const button = group?.querySelector('.rizplayer-' + name + '-btn');
+				const panel = group?.querySelector('.rizplayer-' + name + '-panel');
+				if (!button || !panel) return [];
+				if (!panel.id) {
+					let id;
+					do {
+						id = 'rizplayer-controls-popup-' + (++controlPopupSequence);
+					} while (document.getElementById?.(id));
+					panel.id = id;
+				}
+				button.setAttribute('aria-controls', panel.id);
+				return [{ name, group, button, panel }];
+			});
+			if (!this._controlPopups.length) return;
+			const initial = this._controlPopups.find(popup => popup.group.classList.contains('open')) || null;
+			for (const popup of this._controlPopups) {
+				popup.button.addEventListener('click', () => {
+					if (this.isLocked) return;
+					this.setControlPopup(this._openControlPopup === popup ? null : popup,
+						{ focus: popup.button });
+				});
+			}
+			document.addEventListener('click', event => {
+				const popup = this._openControlPopup;
+				if (popup && !popup.group.contains(event.target)) this.setControlPopup(null);
+			});
+			this.setControlPopup(initial);
+		}
+
+		setControlPopup(next, { focus = null, immediate = false } = {}) {
+			const popups = this._controlPopups;
+			if (!popups?.length || (next && this.isLocked)) return;
+			const previous = this._openControlPopup;
+			this._openControlPopup = next;
+			const active = document.activeElement;
+			if (previous && previous !== next && previous.panel.contains(active)) {
+				// 切换到按钮时把焦点留在该按钮；点外部不抢外部控件的焦点。
+				if (focus && !focus.disabled) focus.focus({ preventScroll: true });
+				else active?.blur?.();
+			}
+			// 先关闭旧面板再打开新面板。切换时立即隐藏旧外框，
+			// 不让 CSS visibility 的收起动画短暂覆盖新面板。
+			for (const popup of popups) {
+				if (popup === next) continue;
+				popup.group.classList.remove('open');
+				popup.button.setAttribute('aria-expanded', 'false');
+				popup.panel.inert = true;
+				popup.panel.setAttribute('aria-hidden', 'true');
+				if (next || immediate) popup.panel.hidden = true;
+			}
+			if (previous?.name === 'drawer' && previous !== next) this.clearCustomSettingsLayout();
+			if (next) {
+				next.panel.hidden = false;
+				next.panel.inert = false;
+				next.panel.removeAttribute('aria-hidden');
+				next.button.setAttribute('aria-expanded', 'true');
+				next.group.classList.add('open');
+			}
+			if (previous !== next && (previous || next)) this.showControls();
+		}
+
+		bindControlsFocusRetention() {
+			const wrapper = this.container.querySelector('.rizplayer-controls-wrapper');
+			if (!wrapper) return;
+			this._controlsWrapper = wrapper;
+			this._controlsKeyboardFocus = () => !this._controlsPointerFocus && wrapper.contains(document.activeElement);
+			wrapper.addEventListener('pointerdown', () => {
+				this._controlsPointerFocus = true;
+				this.showControls();
+			}, { capture: true, passive: true });
+			wrapper.addEventListener('keydown', () => {
+				this._controlsPointerFocus = false;
+				this.showControls();
+			});
+			wrapper.addEventListener('focusin', () => this.showControls());
+			wrapper.addEventListener('focusout', event => {
+				if (!wrapper.contains(event.relatedTarget)) {
+					this._controlsPointerFocus = false;
+					if (this.controlsVisible) this.showControls();
+				}
+			});
+		}
+
+		bindInlineControlsLayout() {
+			const wrapper = this.container.querySelector('.rizplayer-controls-wrapper');
+			// Wiki 的控制栏是播放器容器直属的覆盖层。
+			// 分支站点若让控件处于正常文档流，不改其布局。
+			if (!wrapper || wrapper.parentElement !== this.container || !this.timeDisplay) return;
+			this._inlineControls = wrapper;
+			this._inlineControlRow = wrapper.querySelector('.rizplayer-controls');
+			this._inlineControlGroups = wrapper.querySelectorAll('.rizplayer-ctrl-left, .rizplayer-ctrl-right');
+			this._toolbarDrawer = wrapper.querySelector('.rizplayer-drawer-group');
+			this._toolbarDrawerButton = this._toolbarDrawer?.querySelector('.rizplayer-drawer-btn');
+			this._toolbarPanel = this._toolbarDrawer?.querySelector('.rizplayer-drawer-panel');
+			if (this._toolbarDrawerButton && this._toolbarPanel) {
+				this._toolbarActions = [
+					['.rizplayer-export-btn', '导出视频'],
+					['.rizplayer-restart-btn', '重新播放'],
+					['.rizplayer-lock-btn', '锁定画面']
+				].flatMap(([selector, label]) => {
+					const source = wrapper.querySelector(selector);
+					return source ? [{ source, label }] : [];
+				});
+				this._toolbarDrawerButton.addEventListener('click', () => {
+					for (const action of this._toolbarActions) {
+						if (action.proxy) action.proxy.disabled = !!action.source.disabled;
+					}
+				});
+			}
+			const queue = () => this.scheduleInlineControlsLayout();
+			window.addEventListener('resize', queue);
+			window.addEventListener('orientationchange', queue);
+			window.visualViewport?.addEventListener('resize', queue);
+			if (typeof ResizeObserver === 'function') {
+				this._inlineControlObserver = new ResizeObserver(queue);
+				this._inlineControlObserver.observe(this.container);
+				if (this.stage) this._inlineControlObserver.observe(this.stage);
+				this._inlineControlObserver.observe(wrapper);
+				if (this._inlineControlRow) this._inlineControlObserver.observe(this._inlineControlRow);
+				this._inlineControlObserver.observe(this.timeDisplay);
+			}
+			queue();
+		}
+
+		scheduleInlineControlsLayout() {
+			if (!this._inlineControls || this._inlineControlFrame != null) return;
+			this._inlineControlFrame = requestAnimationFrame(() => {
+				this._inlineControlFrame = null;
+				this.layoutInlineControls();
+				this.layoutSingleRowToolbar();
+			});
+		}
+
+		layoutInlineControls() {
+			const wrapper = this._inlineControls;
+			const { width } = this.container.getBoundingClientRect();
+			if (!(width > 0) || width > 400 || this.isOwnedFullscreen()) {
+				this.restoreSavedStyles(this._inlineControlStyles);
+				this._inlineControlStyles = null;
+				return;
+			}
+			const save = this._inlineControlStyles ||= new Map();
+			const css = window.getComputedStyle(wrapper);
+			if (css.getPropertyValue('position') !== 'absolute' ||
+				wrapper.offsetParent !== this.container || !this.stage) return;
+			const stage = this.stage.getBoundingClientRect(), current = wrapper.getBoundingClientRect();
+			const edge = this.container.getBoundingClientRect().bottom -
+				(Number.parseFloat(window.getComputedStyle(this.container).getPropertyValue('border-bottom-width')) || 0);
+			const marginBottom = Number.parseFloat(css.getPropertyValue('margin-bottom')) || 0;
+			if (stage.height > 0 && current.height > 0 && Math.abs(stage.bottom - current.bottom) > 1) {
+				const bottom = Math.max(0, edge - stage.bottom - marginBottom);
+				// 以舞台或卡片底边为准，不用居中的 9:16 画布边缘或另一个视口。
+				// 保留原横向偏移。
+				this.setSavedStyles(save, wrapper, { top: 'auto', bottom: bottom + 'px' });
+			}
+		}
+
+		layoutSingleRowToolbar() {
+			const row = this._inlineControlRow, wrapper = this._inlineControls;
+			if (!row || !/flex/.test(window.getComputedStyle(row).getPropertyValue('display'))) return;
+			const available = wrapper.clientWidth;
+			if (!available) return; // 折叠或隐藏时不测量，等播放器显示后再量。
+			if (available > 420) {
+				this.restoreSavedStyles(this._toolbarStyles);
+				this._toolbarStyles = null;
+				this.resetToolbarActions();
+				this._toolbarFitKey = null;
+				return;
+			}
+			const save = this._toolbarStyles ||= new Map();
+			const full = this.isOwnedFullscreen();
+			const padding = side => full ? 'max(6px, env(safe-area-inset-' + side + ', 0px))' : '6px';
+			this.setSavedStyles(save, wrapper, { 'padding-left': padding('left'), 'padding-right': padding('right') });
+			this.setSavedStyles(save, this.timeDisplay, {
+				'white-space': 'nowrap', 'flex-shrink': '0', 'font-variant-numeric': 'tabular-nums'
+			});
+			this.setSavedStyles(save, row, { 'flex-wrap': 'nowrap' });
+			for (const group of this._inlineControlGroups) {
+				if (/flex/.test(window.getComputedStyle(group).getPropertyValue('display'))) {
+					this.setSavedStyles(save, group, {
+						'flex-grow': '0', 'flex-shrink': '0', 'flex-basis': 'auto',
+						'flex-wrap': 'nowrap', width: 'max-content', 'min-width': '0'
+					});
+				}
+			}
+
+			const key = [available, row.clientWidth, this.timeDisplay.offsetWidth, full, this.isLocked].join(':');
+			if (key === this._toolbarFitKey) return;
+			this._toolbarFitKey = key;
+			const focusedProxy = (this._toolbarActions || []).find(action => action.proxy === document.activeElement)?.proxy;
+			this.resetToolbarActions({ keepFocus: true });
+			let gap = 3;
+			const setGap = value => {
+				gap = value;
+				this.setSavedStyles(save, row, { 'column-gap': gap + 'px' });
+				for (const group of this._inlineControlGroups) {
+					if (/flex/.test(window.getComputedStyle(group).getPropertyValue('display'))) {
+						this.setSavedStyles(save, group, { 'column-gap': gap + 'px' });
+					}
+				}
+			};
+			setGap(3);
+			// 按控件分组测量，不用 scrollWidth。
+			// 绝对定位的设置菜单可越过触发按钮，但不占控制栏的行宽。
+			const children = [...row.children];
+			const needed = () => {
+				let total = 0, count = 0;
+				for (const el of children) {
+					const width = el.offsetWidth;
+					if (!width) continue;
+					const css = window.getComputedStyle(el);
+					total += width + (parseFloat(css.getPropertyValue('margin-left')) || 0)
+						+ (parseFloat(css.getPropertyValue('margin-right')) || 0);
+					count++;
+				}
+				const css = window.getComputedStyle(row);
+				return total + gap * Math.max(0, count - 1)
+					+ (parseFloat(css.getPropertyValue('padding-left')) || 0)
+					+ (parseFloat(css.getPropertyValue('padding-right')) || 0);
+			};
+			if (needed() > row.clientWidth) setGap(1);
+			for (const action of this._toolbarActions || []) {
+				if (needed() <= row.clientWidth) break;
+				if (!action.source.offsetWidth) continue;
+				this.moveToolbarAction(action);
+			}
+			if (focusedProxy && document.activeElement !== focusedProxy && !focusedProxy.hidden) {
+				focusedProxy.focus({ preventScroll: true });
+			} else if (focusedProxy?.hidden) {
+				this._toolbarDrawerButton?.focus({ preventScroll: true });
+			}
+		}
+
+		resetToolbarActions({ keepFocus = false } = {}) {
+			this.restoreSavedStyles(this._toolbarActionStyles);
+			this._toolbarActionStyles = null;
+			for (const action of this._toolbarActions || []) {
+				if (!action.proxy) continue;
+				if (!keepFocus && document.activeElement === action.proxy) this._toolbarDrawerButton?.focus({ preventScroll: true });
+				action.proxy.hidden = true;
+				action.proxy.style.setProperty('display', 'none', 'important');
+			}
+		}
+
+		moveToolbarAction(action) {
+			if (!action.proxy) {
+				const button = document.createElement('button');
+				button.type = 'button';
+				button.className = 'rizplayer-drawer-overflow-action';
+				button.textContent = action.label;
+				button.style.cssText = 'box-sizing:border-box;width:100%;min-height:36px;margin:3px 0;' +
+					'padding:5px 8px;border:1px solid currentColor;border-radius:5px;' +
+					'background:transparent;color:inherit;font:inherit;white-space:nowrap;cursor:pointer';
+				button.addEventListener('click', event => {
+					event.stopPropagation();
+					if (action.source.disabled) {
+						button.disabled = true;
+						return;
+					}
+					this.setControlPopup(null, { focus: this._toolbarDrawerButton });
+					action.source.click();
+				});
+				this._toolbarPanel.appendChild(button);
+				action.proxy = button;
+			}
+			this.setSavedStyles(this._toolbarActionStyles ||= new Map(), action.source, { display: 'none' });
+			action.proxy.hidden = false;
+			action.proxy.disabled = !!action.source.disabled;
+			action.proxy.style.removeProperty('display');
+		}
+
+		setFullscreenStyles(element, overrides) {
+			this.setSavedStyles(this._nativeFullscreenInlineStyle ||= new Map(), element, overrides);
+		}
+
+		setSavedStyles(originals, element, overrides) {
+			const style = element.style;
+			let properties = originals.get(element);
+			if (!properties) originals.set(element, properties = new Map());
+			for (const [name, value] of Object.entries(overrides)) {
+				const oldValue = style.getPropertyValue(name), oldPriority = style.getPropertyPriority(name);
+				if (!properties.has(name)) properties.set(name, [oldValue, oldPriority]);
+				if (oldValue !== value || oldPriority !== 'important') style.setProperty(name, value, 'important');
+			}
+		}
+
+		clearNativeFullscreenCanvas() {
+			if (this._fullscreenResizeFrame != null) cancelAnimationFrame(this._fullscreenResizeFrame);
+			if (this._fullscreenFollowupFrame != null) cancelAnimationFrame(this._fullscreenFollowupFrame);
+			if (this._fullscreenSettleTimer != null) window.clearTimeout(this._fullscreenSettleTimer);
+			this._fullscreenResizeFrame = this._fullscreenFollowupFrame = this._fullscreenSettleTimer = null;
+			this._fullscreenObserver?.disconnect();
+			this._fullscreenObserver = null;
+			this._fillLayout = null;
+			this.clearMobileFillViewport();
+			nativeFullscreenAspect.delete(this.canvas);
+			if (this.gameCanvas) nativeFullscreenAspect.delete(this.gameCanvas);
+			this.restoreSavedStyles(this._nativeFullscreenInlineStyle);
+			this._nativeFullscreenInlineStyle = null;
+		}
+
+		restoreSavedStyles(originals) {
+			for (const [element, properties] of originals || []) {
+				for (const [name, [value, priority]] of properties) {
+					if (value) element.style.setProperty(name, value, priority);
+					else element.style.removeProperty(name);
+				}
+			}
+		}
+
+		getFullscreenContentBox(element) {
+			const { width, height, left: x = 0, top: y = 0 } = element.getBoundingClientRect();
+			const css = window.getComputedStyle(element);
+			const px = name => Number.parseFloat(css.getPropertyValue(name)) || 0;
+			const padding = ['top', 'right', 'bottom', 'left'].map(side => px('padding-' + side));
+			const border = ['top', 'right', 'bottom', 'left'].map(side => px('border-' + side + '-width'));
+			const [top, right, bottom, left] = padding;
+			return {
+				width: width - left - right - border[1] - border[3],
+				height: height - top - bottom - border[0] - border[2],
+				top, right, bottom, left,
+				x: x + left + border[3], y: y + top + border[0],
+				paddingX: x + border[3], paddingY: y + border[0],
+				rect: { x, y, width, height }
+			};
+		}
+
+		isDesktopInlineFill() {
+			return !this.isOwnedFullscreen() && !this.isCoarseInputDevice() &&
+				!!window.matchMedia?.('(pointer: fine) and (hover: hover)')?.matches;
+		}
+
+		isMobileFillFullscreen() {
+			return this.ratio === 'auto' && this.isOwnedFullscreen() && this.isCoarseInputDevice();
+		}
+
+		getMobileFillViewport(host) {
+			if (!this.isMobileFillFullscreen()) return null;
+			const view = window.visualViewport, focus = document.activeElement;
+			// 双指缩放、输入法和过渡中的无效数据不参与布局。
+			// 若全屏容器原本已滞后，则保留最近一次可信的可见区域，避免退回旧方向。
+			const editing = focus?.isContentEditable || focus?.tagName === 'TEXTAREA' ||
+				(focus?.tagName === 'INPUT' && !/^(button|checkbox|color|file|image|radio|range|reset|submit)$/i.test(focus.type)) ||
+				window.navigator?.virtualKeyboard?.boundingRect?.height > 0;
+			const { width: vw, height: vh, offsetLeft, offsetTop, scale } = view || {};
+			const trusted = !editing && [vw, vh, offsetLeft, offsetTop, scale].every(Number.isFinite) &&
+				Math.abs(scale - 1) <= .01 && vw >= 160 && vh >= 160 && offsetLeft >= -1 && offsetTop >= -1;
+			const rect = trusted ? { width: vw, height: vh, x: offsetLeft, y: offsetTop } : this._mobileFillViewportRect;
+			if (!rect) return null;
+			const { width, height, x, y } = rect, old = host.rect;
+			const dx = x - old.x, dy = y - old.y, dw = width - old.width, dh = height - old.height;
+			if ([dx, dy, dx + dw, dy + dh].every(delta => Math.abs(delta) <= 1)) return null;
+			const box = { ...host, x: host.x + dx, y: host.y + dy, width: host.width + dw, height: host.height + dh,
+				left: host.left + dx, top: host.top + dy };
+			if (!(box.width > 0 && box.height > 0)) return null;
+			this._mobileFillViewportRect = rect;
+			return { box, extendsHost: dx < -1 || dy < -1 || dx + dw > 1 || dy + dh > 1 };
+		}
+
+		clearMobileFillViewport() {
+			this._mobileFillViewportRect = null;
+			this.restoreSavedStyles(this._mobileFillOverflowStyles);
+			this._mobileFillOverflowStyles = null;
+			this.clearMobileFillControls();
+		}
+
+		clearMobileFillControls() {
+			if (!this._mobileFillControlStyles) return;
+			this.restoreSavedStyles(this._mobileFillControlStyles);
+			this._mobileFillControlStyles = null;
+			this.scheduleInlineControlsLayout();
+		}
+
+		positionMobileFillChrome(host, viewport) {
+			if (!viewport) {
+				this.clearMobileFillViewport();
+				return;
+			}
+			if (viewport.extendsHost) {
+				// 旋转时新可见区域可能比尚未更新的全屏容器宽/高。
+				// 仅解除播放器容器的裁剪，不更改全屏容器尺寸或页面布局。
+				this.setSavedStyles(this._mobileFillOverflowStyles ||= new Map(), this.container,
+					{ 'overflow-x': 'visible', 'overflow-y': 'visible' });
+			} else if (this._mobileFillOverflowStyles) {
+				this.restoreSavedStyles(this._mobileFillOverflowStyles);
+				this._mobileFillOverflowStyles = null;
+			}
+			const wrapper = this._inlineControls;
+			const css = wrapper && window.getComputedStyle(wrapper);
+			if (!css || wrapper.offsetParent !== this.container || css.getPropertyValue('position') !== 'absolute') {
+				this.clearMobileFillControls();
+				return;
+			}
+			const px = name => Number.parseFloat(css.getPropertyValue(name)) || 0;
+			const { box } = viewport, left = box.x - host.paddingX - px('margin-left');
+			const right = host.x + host.width + host.right - box.x - box.width - px('margin-right');
+			const bottom = host.y + host.height + host.bottom - box.y - box.height - px('margin-bottom');
+			const scrollX = Number(this.container.scrollLeft) || 0;
+			const scrollY = Number(this.container.scrollTop) || 0;
+			this.setSavedStyles(this._mobileFillControlStyles ||= new Map(), wrapper, {
+				top: 'auto', bottom: bottom - scrollY + 'px', left: left + scrollX + 'px', right: right - scrollX + 'px',
+				width: 'auto'
+			});
+			this.scheduleInlineControlsLayout();
+		}
+
+		sizeNativeFullscreenCanvas(pixelRatio, customAspect = 0) {
+			const host = this.getFullscreenContentBox(this.container);
+			const viewport = !customAspect && this.getMobileFillViewport(host);
+			this.positionMobileFillChrome(host, viewport);
+			const fill = viewport?.box || host;
+			if (!(fill.width > 0 && fill.height > 0)) return false;
+			const stage = this.stage?.style && this.stage.getBoundingClientRect ? this.stage : this.container;
+			const independentBox = {
+				position: 'absolute', 'margin-top': '0', 'margin-right': '0', 'margin-bottom': '0', 'margin-left': '0',
+				'transition-property': 'none', transform: 'none',
+				translate: 'none', rotate: 'none', scale: 'none',
+				'min-width': '0', 'min-height': '0', 'max-width': 'none', 'max-height': 'none',
+				'aspect-ratio': 'auto', 'box-sizing': 'border-box'
+			};
+			if (stage !== this.container) {
+				// 让舞台脱离按内容收缩并居中的 flex/grid 布局，
+				// 避免浏览器界面重现时，旧竖屏框被再次挪动。
+				this.setFullscreenStyles(stage, independentBox);
+				// Wiki 表格单元格可能构成定位上下文。用其内边距框原点
+				// 作坐标基准，不采用它的尺寸或对齐方式。
+				const parent = stage.offsetParent || this.container;
+				const anchor = parent === this.container ? host : this.getFullscreenContentBox(parent);
+				const x = fill.x - anchor.paddingX + (Number(parent.scrollLeft) || 0);
+				const y = fill.y - anchor.paddingY + (Number(parent.scrollTop) || 0);
+				this.setFullscreenStyles(stage, {
+					width: fill.width + 'px', height: fill.height + 'px',
+					top: y + 'px', left: x + 'px', right: 'auto', bottom: 'auto'
+				});
+			}
+			if (!this._fullscreenObserver && typeof ResizeObserver === 'function') {
+				this._fullscreenObserver = new ResizeObserver(() => {
+					if (this.ratio === 'auto' || this.ratio === 'custom') this.scheduleFullscreenLayout();
+				});
+				this._fullscreenObserver.observe(this.container);
+				if (stage !== this.container) this._fullscreenObserver.observe(stage);
+			}
+			const box = stage === this.container ? fill : this.getFullscreenContentBox(stage);
+			if (!(box.width > 0 && box.height > 0)) return false;
+			let w = box.width, h = box.height, x = box.left, y = box.top;
+			if (customAspect) {
+				const [safeTop, safeRight, safeBottom, safeLeft] = this.readCustomSafeArea();
+				const insetLeft = Math.max(0, host.paddingX + safeLeft - box.x);
+				const insetTop = Math.max(0, host.paddingY + safeTop - box.y);
+				const insetRight = Math.max(0, box.x + box.width - (host.x + host.width + host.right - safeRight));
+				const insetBottom = Math.max(0, box.y + box.height - (host.y + host.height + host.bottom - safeBottom));
+				const usableWidth = w - insetLeft - insetRight;
+				const usableHeight = h - insetTop - insetBottom;
+				if (!(usableWidth > 0 && usableHeight > 0)) return false;
+				h = Math.min(usableHeight, usableWidth / customAspect);
+				w = h * customAspect;
+				x += insetLeft + (usableWidth - w) / 2;
+				y += insetTop + (usableHeight - h) / 2;
+			}
+			this.setFullscreenStyles(this.canvas, {
+				...independentBox, width: w + 'px', height: h + 'px',
+				top: y + 'px', left: x + 'px', right: 'auto', bottom: 'auto',
+				...(customAspect ? {
+					'padding-top': '0', 'padding-right': '0', 'padding-bottom': '0', 'padding-left': '0',
+					'border-top-width': '0', 'border-right-width': '0', 'border-bottom-width': '0', 'border-left-width': '0'
+				} : {})
+			});
+
+			// 按实测画布内容框确定谱面布局，不用 window.innerWidth，
+			// 也不用取整后的后备像素。横竖屏只切换实际绘制方式；
+			// 宽屏合成时仍保留 "auto" (填充) 选项。
+			const { width, height } = this.getFullscreenContentBox(this.canvas);
+			if (!(width > 0 && height > 0)) return false;
+			const landscape = !customAspect && width > height;
+			const old = this._fillLayout;
+			if (old && old.width === width && old.height === height && old.pixelRatio === pixelRatio &&
+				old.landscape === landscape && this.pcMode === landscape) return false;
+			if (old && old.landscape !== landscape && this.isMobileFillFullscreen()) this._cancelStageContact?.();
+			this._fillLayout = { width, height, pixelRatio, landscape };
+			this.pcMode = landscape;
+			if (landscape) {
+				this.ensureGameCanvas();
+				nativeFullscreenAspect.set(this.gameCanvas, GAME_REFERENCE_ASPECT);
+			} else if (this.gameCanvas) {
+				nativeFullscreenAspect.delete(this.gameCanvas);
+			}
+			nativeFullscreenAspect.set(this.canvas, width / height);
+			this.resizePreview(width, height, pixelRatio);
+			return true;
+		}
+
+		updateCanvasForFullscreen(isFullscreen) {
+			if (this.exportMode) { this._exportPreviewLayoutDeferred = true; return; }
+			if (!isFullscreen) {
 				this.setRatio(this.ratio);
 				return;
 			}
-
-			// 重置变换
-			if (this.pcMode && this.gameCanvas) {
-				this.gameCtx.setTransform(1, 0, 0, 1, 0, 0);
-				this.gameCtx.translate(this.gameCanvas.width / 2, this.gameCanvas.height / 2 + this.getJudgeLineOffset());
+			this.scheduleSongProgressLayout();
+			const pixelRatio = Math.min(this.maxRenderPixelRatio, Math.max(1, Number(window.devicePixelRatio) || 1));
+			if (this.ratio === 'auto' || this.ratio === 'custom') {
+				const aspect = this.ratio === 'custom' ? this._customDisplayRatio.aspect : 0;
+				if (!this.sizeNativeFullscreenCanvas(pixelRatio, aspect)) return;
 			} else {
-				this.ctx.setTransform(1, 0, 0, 1, 0, 0);
-				this.ctx.translate(this.canvas.width / 2, this.canvas.height / 2 + this.getJudgeLineOffset());
+				const [w, h] = this.pcMode ? [16, 9] : this.ratio.split(':').map(Number);
+				const aspect = w / h;
+				const height = Math.max(1, Math.min(window.innerHeight, window.innerWidth / aspect));
+				this.resizePreview(height * aspect, height, pixelRatio);
 			}
 
-			// 调整画布尺寸会清空其后备缓冲。播放暂停时立即重绘；
-			// 正在播放时会在下一个动画帧重绘。
 			if (this.chart && (this.isPaused || !this.isPlaying)) {
 				this.render(this.pauseTime);
 			}
 		}
 
 		/**
-		 * 切换锁定状态
+		 * 切换锁屏状态
 		 */
 		toggleLock() {
-			this.isLocked = !this.isLocked;
+			this.setLockState(!this.isLocked);
+		}
 
-			// 更新 UI
+		setLockState(locked, automatic = false) {
+			if (this.isLocked === locked) return;
+			const coarse = this.isCoarseInputDevice();
+			const focus = coarse || automatic ? null : document.activeElement;
+			const unlockBtn = focus ? this.container.querySelector('.rizplayer-unlock-btn') : null;
+			this.isLocked = locked;
+			if (locked) {
+				this.finishProgressScrub(this._progressScrub);
+				this.setControlPopup(null, { immediate: true });
+			}
+			// 按锁定时的实际设备与全屏归属记录，不按日后接入鼠标或键盘重新判定。
+			this._mobileFullscreenLock = locked && coarse && this.isOwnedFullscreen();
+			this._cancelStageContact?.();
+			this.scheduleInlineControlsLayout();
+
+			// 更新界面
 			this.container.classList.toggle('locked', this.isLocked);
+			if (this._controlsWrapper) this._controlsWrapper.inert = this.isLocked;
+			this.updateLockedChartInput?.();
+			this.syncPreviewCursor();
 
 			const lockBtn = this.container.querySelector('.rizplayer-lock-btn');
 			if (lockBtn) {
 				lockBtn.classList.toggle('locked', this.isLocked);
 			}
 
-			// 短暂显示提示
-			if (this.lockIndicator) {
+			// 短暂显示状态提示
+			if (!automatic && this.lockIndicator) {
 				const indicatorSpan = this.lockIndicator.querySelector('span');
 				indicatorSpan.textContent = this.isLocked ? '已锁定' : '已解锁';
 
@@ -2592,42 +4834,63 @@
 				}, 1500);
 			}
 
-			// 若为解锁则显示控件
-			if (!this.isLocked) {
+			// 沿用按钮的原生 Tab、回车和空格行为，不新增解锁快捷键。
+			if (this.isLocked) {
+				const controls = this.container.querySelector('.rizplayer-controls-wrapper');
+				if (unlockBtn && focus && controls?.contains(focus)) unlockBtn.focus({ preventScroll: true });
+			} else {
 				this.showControls();
+				if (unlockBtn && focus === unlockBtn) {
+					const target = lockBtn && !lockBtn.disabled && lockBtn.getClientRects().length
+						? lockBtn : this._toolbarDrawerButton;
+					target?.focus({ preventScroll: true });
+				}
 			}
 		}
 
 		/**
-		 * 显示控件并重置隐藏定时器
+		 * 显示控制栏并重置自动收起的时限
 		 */
 		showControls() {
+			this.syncPreviewCursor();
 			if (this.isLocked) return;
-
 			this.controlsVisible = true;
-			this.container.classList.add('show-controls');
-
-			// 清除已有的定时器
-			if (this.controlsHideTimeout) {
-				clearTimeout(this.controlsHideTimeout);
-			}
-
-			// 若正在播放且未暂停，则 3 秒后自动隐藏
-			if (this.isPlaying && !this.isPaused) {
-				this.controlsHideTimeout = setTimeout(() => {
-					this.hideControls();
-				}, 3000);
+			if (this._controlsWrapper) this._controlsWrapper.inert = false;
+			if (!this.container.classList.contains('show-controls')) this.container.classList.add('show-controls');
+			if (this.isPlaying && !this.isPaused && !this._progressScrub && !this._openControlPopup && !this._controlsKeyboardFocus?.()) {
+				// 鼠标移动只延长同一个截止时间，
+				// 不为每次高频事件新建定时器。
+				this._controlsHideAt = performance.now() + 3000;
+				if (this.controlsHideTimeout == null) this.scheduleControlsHide(3000);
+			} else {
+				this.clearControlsHideTimer();
 			}
 		}
 
+		scheduleControlsHide(delay) {
+			this.controlsHideTimeout = setTimeout(() => {
+				this.controlsHideTimeout = null;
+				if (this.isLocked || !this.isPlaying || this.isPaused || this._progressScrub || this._openControlPopup || this._controlsKeyboardFocus?.()) return;
+				const remaining = this._controlsHideAt - performance.now();
+				if (remaining > 0) this.scheduleControlsHide(remaining);
+				else this.hideControls();
+			}, delay);
+		}
+
+		clearControlsHideTimer() {
+			if (this.controlsHideTimeout != null) clearTimeout(this.controlsHideTimeout);
+			this.controlsHideTimeout = null;
+		}
+
 		/**
-		 * 隐藏控件
+		 * 隐藏控制栏，不影响播放
 		 */
 		hideControls() {
-			if (this.isLocked) return;
-
+			if (this.isLocked || this._progressScrub || this._openControlPopup || this._controlsKeyboardFocus?.()) return;
+			this.clearControlsHideTimer();
 			this.controlsVisible = false;
-			this.container.classList.remove('show-controls');
+			if (this._controlsWrapper) this._controlsWrapper.inert = true;
+			if (this.container.classList.contains('show-controls')) this.container.classList.remove('show-controls');
 		}
 
 		_enterBuffering() {
@@ -2647,7 +4910,7 @@
 		}
 
 		_waitForBuffer() {
-			// 每 500ms 轮询一次，直到前方缓冲达到 2 秒以上，然后恢复播放
+			// 每 500ms 检查一次，前方缓冲达到 2 秒后恢复播放。
 			if (this._bufferCheckTimer) clearTimeout(this._bufferCheckTimer);
 			this._bufferCheckTimer = setTimeout(() => {
 				if (!this._isBuffering || !this.isPlaying || this.isPaused) return;
@@ -2662,7 +4925,7 @@
 						break;
 					}
 				}
-				// 若缓冲达到 2 秒以上或已接近曲目末尾，则恢复播放
+				// 缓冲达到 2 秒或接近曲末时恢复
 				if (ahead >= 2 || cur >= this.audioDuration - 2) {
 					this._exitBuffering();
 					this.html5Audio.play().catch(() => {});
@@ -2673,6 +4936,7 @@
 		}
 
 		getCurrentTime() {
+			if (this._progressScrub) return this._progressScrub.time;
 			if (this.useHtml5Audio && this.html5Audio) {
 				return this.html5Audio.currentTime;
 			} else if (this.audioContext && this.isPlaying && !this.isPaused) {
@@ -2690,32 +4954,37 @@
 			}
 		}
 
-		setMasterVolume(vol) {
-			this.masterVolume = Math.max(0, Math.min(1, vol));
-			if (this.masterGainNode) {
-				this.masterGainNode.gain.value = this.masterVolume;
-			}
+		setMasterVolume(vol, requireMediaVolume = false) {
+			const value = Math.max(0, Math.min(1, vol));
 			if (this.useHtml5Audio && this.html5Audio) {
-				this.html5Audio.volume = this.masterVolume;
+				// 部分系统不允许原生媒体元素改音量，不把这种情况显示成已调节。
+				try {
+					this.html5Audio.volume = value;
+					if (requireMediaVolume && Math.abs(this.html5Audio.volume - value) > 0.005) return false;
+				} catch (_) { if (requireMediaVolume) return false; }
 			}
+			this.masterVolume = value;
+			if (this.masterGainNode) this.masterGainNode.gain.value = value;
+			return true;
 		}
 
-		adjustMasterVolume(delta) {
+		adjustMasterVolume(delta, requireMediaVolume = false) {
 			const newVol = Math.max(0, Math.min(1, this.masterVolume + delta));
-			this.setMasterVolume(newVol);
-			// 更新混音器滑条的 UI
+			if (!this.setMasterVolume(newVol, requireMediaVolume)) return false;
+			// 更新混音器滑块界面
 			const slider = this.container.querySelector('.rizplayer-master-vol');
 			if (slider) {
 				slider.value = Math.round(newVol * 100);
 				const valSpan = slider.nextElementSibling;
 				if (valSpan) valSpan.textContent = Math.round(newVol * 100);
 			}
+			return true;
 		}
 
 		setPlaybackRate(rate) {
 			const oldRate = this.playbackRate;
 			this.playbackRate = Math.max(0.25, Math.min(2, rate));
-			// 记录当前播放位置，使速率变化后时间公式仍然正确
+			// 先记录当前播放位置，变更倍速后仍可按正确的时间基准计算。
 			if (this.isPlaying && !this.isPaused && !this.useHtml5Audio && this.audioContext) {
 				this.pauseTime = this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * oldRate;
 				this._startCtxTime = this.audioContext.currentTime;
@@ -2732,27 +5001,44 @@
 		 * 显示导出对话框
 		 */
 		async showExportDialog() {
+			const custom = this.ratio === 'custom' ? this._customDisplayRatio : null;
+			const supportsCustom = this.exporter
+				? this.exporter.supportsCustomAspectRatio === true ||
+					this.exporter.constructor?.supportsCustomAspectRatio === true
+				: window.RizPlayerExporter?.supportsCustomAspectRatio === true;
+			if (custom && !supportsCustom) {
+				alert('当前导出模块尚未同步自定义比例，请切换到固定比例再导出。');
+				return;
+			}
 			if (!this.chart) {
-				// 自动加载谱面与音频，然后暂停以便配置导出
+				// 自动加载谱面和音频，暂停以配置导出
 				await this.load();
 				if (!this.chart) return;
-				// 用暂停代替停止 —— 保持覆盖层隐藏，使导出对话框可见
+				// 暂停而不是停止，避免遮盖层盖住导出窗口。
 				if (this.isPlaying && !this.isPaused) {
 					this.togglePause();
 				}
 			}
 
-			// 若导出器不存在则初始化
-			if (!this.exporter && window.RizPlayerExporter) {
-				this.exporter = new window.RizPlayerExporter(this);
+			// 与旧固定比例流程一致，加载完成后再初始化模块。
+			const Exporter = window.RizPlayerExporter;
+			if (!this.exporter && Exporter) {
+				this.exporter = new Exporter(this);
 			}
 
 			if (this.exporter) {
-				// 若正在播放则暂停
+				// 正在播放时先暂停
 				if (this.isPlaying && !this.isPaused) {
 					this.togglePause();
 				}
-				this.exporter.showExportDialog();
+				if (custom) {
+					this.exporter.showExportDialog({
+						customRatio: custom.label,
+						getCustomFrame: resolution => getCustomExportFrame(custom, resolution)
+					});
+				} else {
+					this.exporter.showExportDialog();
+				}
 			} else {
 				alert('导出模块未加载，请检查浏览器控制台');
 			}
@@ -2760,8 +5046,8 @@
 	}
 
 	// ============================================================
-	// 6. CANVAS OBJECT 类
-	// 管理画布的移动与流速
+	// 6. Canvas 对象
+	// 管理画布移动和速度
 	// ============================================================
 
 	class CanvasObject {
@@ -2769,7 +5055,7 @@
 			this.player = player;
 			this.index = index;
 
-			// 查找该画布对应的移动数据
+			// 查找该画布的移动数据
 			this.moveData = player.chart.canvasMoves.find(m => m.index === index) || {
 				xPositionKeyPoints: [],
 				speedKeyPoints: []
@@ -2792,7 +5078,7 @@
 				);
 			}
 
-			// 重新计算流速关键点的 floorPosition
+			// 重新计算速度关键帧的 floor 位置
 			this.recalculateFloorPositions();
 
 			this.x = 0;
@@ -2802,8 +5088,8 @@
 		recalculateFloorPositions() {
 			if (this.sK.length === 0) return;
 
-			// 优化：若已有预计算的 floorPosition 则直接使用 (与游戏的结构一致)
-			// 谱面 JSON 中已为流速关键点带着显式的 floorPosition
+			// 优化：有预计算的 floorPosition 就直接使用 (与原版结构一致)
+			// 谱面 JSON 已为速度关键帧给出 floorPosition。
 			if (this.sK[0].floorPosition !== undefined) {
 				for (let i = 0; i < this.sK.length; i++) {
 					this.sK[i].fp = this.sK[i].floorPosition;
@@ -2811,7 +5097,7 @@
 				return;
 			}
 
-			// 回退方案：由积分计算得出 (旧版行为)
+			// 回退：通过积分计算 (旧版行为)
 			this.sK[0].fp = 0;
 			for (let i = 1; i < this.sK.length; i++) {
 				const prev = this.sK[i - 1];
@@ -2826,8 +5112,8 @@
 		speedToFP(timeSeconds) {
 			if (this.sK.length === 0) return 0;
 
-			// 找到不晚于该时间的最后一个关键点。旧实现会在每个渲染帧
-			// 扫描并重新换算每一个事件。
+			// 找到当前时间或之前的最后一个关键帧，
+			// 避免旧版每帧重复遍历、换算全部事件。
 			let left = 0;
 			let right = this.speedTimes.length - 1;
 			let targetIndex = 0;
@@ -2848,22 +5134,158 @@
 			return current.fp + timeDelta * current.value;
 		}
 
+		nativePlacementFloorAt(tick) {
+			if (!this.sK.length) return 0;
+			// SetNotes 的门限用原版单精度 floor；同一时刻仍取前一个速度点。
+			const f = nativeF32;
+			const t = f(tick);
+			let lo = 0, hi = this.sK.length;
+			while (lo < hi) {
+				const i = (lo + hi) >>> 1;
+				if (f(this.sK[i].time) < t) lo = i + 1;
+				else hi = i;
+			}
+			const key = this.sK[Math.max(0, lo - 1)], keyTick = f(key.time);
+			const { bpmShifts, bPM } = this.player.chart;
+			const elapsed = bpmShifts.length <= 1
+				? (t - keyTick) * (60 / (f(bPM) * (bpmShifts.length ? f(bpmShifts[0].value) : 1)))
+				: tickToSeconds(t, bpmShifts, bPM) - tickToSeconds(keyTick, bpmShifts, bPM);
+			return f(f(key.fp) + f(f(elapsed) * f(key.value)));
+		}
+
 		update(tick, timeSeconds, scale, camX) {
 			const cvs = this.player.canvas;
 
 			// 计算 x 坐标
 			const xValue = findValue(tick, this.xM);
-			this.x = (xValue - camX) * scale * cvs.width;
+			this.nativeCurveX = nativeF32(nativeF32(xValue) * GAME_SCENE_WIDTH);
+			this.x = (xValue - camX) * scale * getPlayfieldWidth(cvs);
 
-			// 计算 floorPosition
+			// 计算 floor 位置
 			this.fp = this.speedToFP(timeSeconds);
 		}
 	}
 
 	// ============================================================
-	// 7. LINE OBJECT 类
+	// 7. 判定线对象
 	// 绘制带缓动曲线的判定线
 	// ============================================================
+
+	const DEFAULT_JUDGED_LINE_COLOR = { r: 200, g: 200, b: 200, a: 255 };
+
+	function sameJudgedLineColor(a, b) {
+		// 对 8 位 RGBA，原版归一化色差阈值只允许四个通道完全相同。
+		return Number.isInteger(a?.r) && a.r >= 0 && a.r <= 255 && a.r === b?.r
+			&& Number.isInteger(a.g) && a.g >= 0 && a.g <= 255 && a.g === b.g
+			&& Number.isInteger(a.b) && a.b >= 0 && a.b <= 255 && a.b === b.b
+			&& Number.isInteger(a.a) && a.a >= 0 && a.a <= 255 && a.a === b.a;
+	}
+
+	// A transparent LineRenderer uses a continuous strip, not overlapping
+	// round strokes. Consistent subpath winding blends each renderer once.
+	function appendJudgedLineQuad(ctx, ax, ay, anx, any, bx, by, bnx, bny) {
+		const x0 = ax + anx, y0 = ay + any, x1 = bx + bnx, y1 = by + bny;
+		const x2 = bx - bnx, y2 = by - bny, x3 = ax - anx, y3 = ay - any;
+		const q = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+		const r = (x2 - x0) * (y3 - y0) - (y2 - y0) * (x3 - x0);
+		if (q <= 0 && r <= 0) {
+			ctx.moveTo(x0, y0);
+			ctx.lineTo(x1, y1);
+			ctx.lineTo(x2, y2);
+			ctx.lineTo(x3, y3);
+			ctx.closePath();
+		} else {
+			// A subpixel reversal can fold one triangle of the strip.
+			// Keep both faces rather than letting opposite winding erase one.
+			ctx.moveTo(x0, y0);
+			ctx.lineTo(q > 0 ? x2 : x1, q > 0 ? y2 : y1);
+			ctx.lineTo(q > 0 ? x1 : x2, q > 0 ? y1 : y2);
+			ctx.closePath();
+			ctx.moveTo(x0, y0);
+			ctx.lineTo(r > 0 ? x3 : x2, r > 0 ? y3 : y2);
+			ctx.lineTo(r > 0 ? x2 : x3, r > 0 ? y2 : y3);
+			ctx.closePath();
+		}
+	}
+
+	function saveJudgedLineCrossSection(mesh, x, y, nx, ny) {
+		const i = mesh.num++;
+		mesh.xs[i] = x;
+		mesh.ys[i] = y;
+		mesh.nxs[i] = nx;
+		mesh.nys[i] = ny;
+	}
+
+	function appendJudgedLinePoint(mesh, x, y, radius) {
+		if (!mesh.hasPoint) {
+			mesh.hasPoint = true;
+			mesh.x = x;
+			mesh.y = y;
+			return;
+		}
+		const dx = x - mesh.x, dy = y - mesh.y;
+		const length = Math.sqrt(dx * dx + dy * dy);
+		if (!(length > 0) || !Number.isFinite(length)) return;
+		const nx = -dy / length, ny = dx / length;
+		let jx = nx, jy = ny;
+		if (mesh.hasEdge) {
+			const px = mesh.nx, py = mesh.ny;
+			jx = px;
+			jy = py;
+			const m0 = Math.max(-1e5, Math.min(1e5, -px / py));
+			const m1 = Math.max(-1e5, Math.min(1e5, -nx / ny));
+			const diff = m0 - m1;
+			if (Math.abs(diff) >= 1e-5) {
+				const ix = (ny - nx * m1 - py + px * m0) / diff;
+				const iy = m0 * (ix - px) + py;
+				const dot = px * nx + py * ny;
+				const w = Math.max(0, Math.min(1, 100 * (1 - Math.abs(dot))));
+				jx += (ix - jx) * w;
+				jy += (iy - jy) * w;
+				const max = Math.max(1, 3 * Math.min(1, mesh.limitLength / (4 * radius)));
+				const magSquared = jx * jx + jy * jy;
+				if (magSquared > max * max) {
+					const q = max / Math.sqrt(magSquared);
+					jx *= q;
+					jy *= q;
+				}
+			}
+		}
+		saveJudgedLineCrossSection(mesh, mesh.x, mesh.y, radius * jx, radius * jy);
+		mesh.limitLength = mesh.hasEdge ? mesh.edgeLength : length;
+		mesh.edgeLength = length;
+		mesh.hasEdge = true;
+		mesh.x = x;
+		mesh.y = y;
+		mesh.nx = nx;
+		mesh.ny = ny;
+		mesh.radius = radius;
+	}
+
+	function appendJudgedLineCap(ctx, x, y, nx, ny, standalone = true) {
+		// Three added vertices per semicircle, at 45-degree intervals.
+		const tx = ny, ty = -nx, d = Math.SQRT1_2;
+		if (standalone) ctx.moveTo(x + nx, y + ny);
+		ctx.lineTo(x + (nx + tx) * d, y + (ny + ty) * d);
+		ctx.lineTo(x + tx, y + ty);
+		ctx.lineTo(x + (tx - nx) * d, y + (ty - ny) * d);
+		ctx.lineTo(x - nx, y - ny);
+		if (standalone) ctx.closePath();
+	}
+
+	function fillStraightJudgedLine(ctx, x1, y1, x2, y2, radius) {
+		const dx = x2 - x1, dy = y2 - y1, length = Math.sqrt(dx * dx + dy * dy);
+		if (!(length > 0) || !Number.isFinite(length)) return;
+		const nx = -dy * radius / length, ny = dx * radius / length;
+		ctx.beginPath();
+		ctx.moveTo(x1 + nx, y1 + ny);
+		ctx.lineTo(x2 + nx, y2 + ny);
+		appendJudgedLineCap(ctx, x2, y2, nx, ny, false);
+		ctx.lineTo(x1 - nx, y1 - ny);
+		appendJudgedLineCap(ctx, x1, y1, -nx, -ny, false);
+		ctx.closePath();
+		ctx.fill();
+	}
 
 	class LineObject {
 		constructor(player, index, info) {
@@ -2874,14 +5296,14 @@
 			this.lineColor = info.lineColor || [];
 			this.judgeRingColor = info.judgeRingColor || [];
 
-			// 优化：索引跟踪器 (与游戏的 nowLineColorIndex / nowColorIndex 一致)
+			// 优化：记录颜色索引 (与游戏的 nowLineColorIndex / nowColorIndex 一致)
 			this.lineColorIndex = { index: 0 };
 			this.ringColorIndex = { index: 0 };
 
 			// 优化：判定线静止性检查 (与游戏的 lineIsStatic 一致)
 			this.isStatic = info.lineIsStatic || false;
 
-			// 连接线支持 (与游戏的 hasEndLine 一致)
+			// 支持连接判定线 (与游戏的 hasEndLine 一致)
 			this.hasEndLine = info.hasEndLine || false;
 			this.endLineInformation = info.endLineInformation || null;
 
@@ -2890,15 +5312,47 @@
 			this.nowColor = { r: 255, g: 255, b: 255, a: 255 };
 			this.lastAlpha = 1;
 			this.nowAlpha = 1;
-			this.targetAlpha = 1; // Appear/Disappear 的控制目标值
+			this.targetAlpha = 1; // Appear/Disappear 的目标透明度
 
-			// 预先计算各点的 floorPosition
+			// 预计算各端点的 floor 位置
 			this.initPointFloorPositions();
+			this.initLineFloorBound();
 
-			// 优化：把计算与绘制分离
-			// 使用对象池以降低 GC 压力
+			// 优化：把几何计算与绘制分开
+			// 用对象池减轻 GC 压力
 			this.segmentPool = [];
 			this.activeSegmentCount = 0;
+			this.judgedLineGroups = [];
+			this.judgedlineFrame = 0;
+
+		}
+
+		buildJudgedLineGroups(plan) {
+			const canvases = this.player.canvasInstances;
+			const f = nativeF32;
+			let previous = null, previousStatic = false, group = null;
+			for (let i = 0; i + 1 < this.points.length; i++) {
+				const start = this.points[i], end = this.points[i + 1];
+				if (!canvases[start.canvasIndex] || !canvases[end.canvasIndex]) {
+					previousStatic = false;
+					continue;
+				}
+				const isStatic = start.canvasIndex === end.canvasIndex;
+				const merge = previousStatic && isStatic
+					&& sameJudgedLineColor(previous.color, start.color)
+					&& sameJudgedLineColor(start.color, end.color);
+				if (!merge) {
+					// 各线段按起点时间定深度；同画布、同色的静态续段沿用上一组深度。
+					const depth = f(f(0.6) + f(f(start.time) * f(-1e-5)));
+					group = { line: this, depth: Number.isFinite(depth) ? depth : f(0.6),
+						order: plan.length, frame: -1, begin: 0, end: 0, first: i, last: i };
+					plan.push(group);
+				}
+				group.last = i;
+				this.judgedLineGroups[i] = group;
+				previous = start;
+				previousStatic = isStatic;
+			}
 		}
 
 		// 模拟游戏的 Appear/Disappear 逻辑
@@ -2906,11 +5360,11 @@
 		disappear() { this.targetAlpha = 0; }
 		
 		updateAlpha() {
-			// 将当前 alpha 平滑插值到目标 alpha (lerp 系数 0.2)
+			// 将当前 alpha 逐步逼近目标 alpha (lerp 0.2)
 			this.lastAlpha = this.nowAlpha;
 			this.nowAlpha = this.lastAlpha + (this.targetAlpha - this.lastAlpha) * 0.2;
 			
-			// 足够接近时直接吸附到目标值，避免浮点无穷逼近
+			// 足够接近时直接取目标值，避免浮点值反复更新。
 			if (Math.abs(this.targetAlpha - this.nowAlpha) < 0.001) {
 				this.nowAlpha = this.targetAlpha;
 			}
@@ -2918,14 +5372,14 @@
 
 		initPointFloorPositions() {
 			for (const point of this.points) {
-				// 优化：若已有预计算的 floorPosition 则直接使用 (与游戏的 LinePoint 结构一致)
-				// 这样可避免运行时做昂贵的流速积分，并保证精度
+				// 优化：有预计算的 floorPosition 就直接使用 (与原版 LinePoint 一致)
+				// 避免运行时积分速度，也能保持位置精度。
 				if (point.floorPosition !== undefined) {
 					point.fp = point.floorPosition;
 					continue;
 				}
 
-				// 回退方案：由流速事件计算得出 (旧版行为)
+				// 回退：从速度事件计算 (旧版行为)
 				const canvasObj = this.player.canvasInstances[point.canvasIndex];
 				if (canvasObj) {
 					const timeSeconds = tickToSeconds(point.time, this.player.chart.bpmShifts, this.player.chart.bPM);
@@ -2934,10 +5388,27 @@
 			}
 		}
 
-		update(tick, scale) {
+		initLineFloorBound() {
+			this.lineBoundCanvas = null;
+			if (this.points.length < 2) return;
+			const index = this.points[0].canvasIndex;
+			if (index == null || !this.player.canvasInstances[index]) return;
+			let min = Infinity, max = -Infinity;
+			for (const point of this.points) {
+				if (point.canvasIndex !== index || !Number.isFinite(point.fp)) return;
+				min = Math.min(min, point.fp);
+				max = Math.max(max, point.fp);
+			}
+			this.lineBoundFloorMin = min;
+			this.lineBoundFloorMax = max;
+			this.lineBoundCanvas = index;
+		}
+
+		update(tick, scale, frameGeometry) {
 			this.updateAlpha();
+			const frame = ++this.judgedlineFrame;
 			
-			// 若不可见则跳过计算
+			// 不可见时跳过计算
 			if (this.nowAlpha <= 0.001) {
 				this.activeSegmentCount = 0;
 				return;
@@ -2945,8 +5416,26 @@
 
 			const cvs = this.player.canvas;
 			
-			// 重置活动计数 (复用池)
+			// 中间值仅供当前帧使用，并保留浮点乘法顺序。
+			const fieldWidth = frameGeometry?.fieldWidth ?? getPlayfieldWidth(cvs);
+			const sceneScale = frameGeometry?.sceneScale ?? getSceneScale(cvs);
+			const speed = frameGeometry?.speed ?? this.player.realSpeed;
+			const height = frameGeometry?.height ?? cvs.height;
+			const topCull = frameGeometry?.topCull ?? -cvs.height * 1.5;
+			// 重置活跃数量，复用对象池
 			this.activeSegmentCount = 0;
+
+			if (frameGeometry?.rejectable && this.lineBoundCanvas !== null) {
+				const base = this.player.canvasInstances[this.lineBoundCanvas]?.fp;
+				if (Number.isFinite(base)) {
+					// 同一画布内的投影在这些正比例下保持单调。沿用每个乘法的顺序
+					// 和原有的严格裁剪边界；画面边缘及跨画布的轨迹仍逐段计算。
+					const bottom = -(this.lineBoundFloorMin - base) * height * sceneScale * speed * scale;
+					if (bottom < topCull) return;
+					const top = -(this.lineBoundFloorMax - base) * height * sceneScale * speed * scale;
+					if (top > height) return;
+				}
+			}
 
 			for (let i = 0; i < this.points.length; i++) {
 				const point = this.points[i];
@@ -2959,7 +5448,7 @@
 
 				if (!canvasObj || !nextCanvasObj) continue;
 
-				// 确保 fp 已计算 (安全检查)
+				// 确认 fp 已计算
 				if (point.fp === undefined) {
 					const timeSeconds = tickToSeconds(point.time, this.player.chart.bpmShifts, this.player.chart.bPM);
 					point.fp = canvasObj.speedToFP(timeSeconds);
@@ -2971,22 +5460,23 @@
 
 				// 计算位置
 				// 注意：即使是静止判定线，y 也会随滚动 (canvasObj.fp) 变化
-				const x1 = point.xPosition * scale * cvs.width + canvasObj.x;
-				const y1 = -(point.fp - canvasObj.fp) * cvs.height * this.player.realSpeed * scale;
-				const x2 = nextPoint.xPosition * scale * cvs.width + nextCanvasObj.x;
-				const y2 = -(nextPoint.fp - nextCanvasObj.fp) * cvs.height * this.player.realSpeed * scale;
+				const x1 = point.xPosition * scale * fieldWidth + canvasObj.x;
+				const y1 = -(point.fp - canvasObj.fp) * height * sceneScale * speed * scale;
+				const x2 = nextPoint.xPosition * scale * fieldWidth + nextCanvasObj.x;
+				const y2 = -(nextPoint.fp - nextCanvasObj.fp) * height * sceneScale * speed * scale;
 
 				// 剔除屏幕外的线段
-				if (Math.max(y1, y2) < -cvs.height * 1.5) continue;
-				if (Math.min(y1, y2) > cvs.height) continue;
+				if (Math.max(y1, y2) < topCull) continue;
+				if (Math.min(y1, y2) > height) continue;
 
-				// 对象池：复用已有对象或新建一个
+				// 对象池：有可复用的对象就复用，否则创建
 				let seg = this.segmentPool[this.activeSegmentCount];
 				if (!seg) {
 					seg = {};
 					this.segmentPool[this.activeSegmentCount] = seg;
 				}
 
+				seg.index = i;
 				seg.point = point;
 				seg.nextPoint = nextPoint;
 				seg.x1 = x1;
@@ -2995,150 +5485,285 @@
 				seg.y2 = y2;
 				seg.scale = scale;
 				
+				const group = this.judgedLineGroups[i];
+				if (group) {
+					if (group.frame !== frame) {
+						group.frame = frame;
+						group.begin = this.activeSegmentCount;
+						if (frameGeometry && group.depthOrder > frameGeometry.lastRearDepthOrder)
+							frameGeometry.lastRearDepthOrder = group.depthOrder;
+					}
+					group.end = this.activeSegmentCount + 1;
+				}
 				this.activeSegmentCount++;
 			}
 		}
 
-		draw(tick, drawRingsOnly = false) {
-			// 不可见时跳过
+		draw(tick, drawRingsOnly = false, begin = 0, end = this.activeSegmentCount) {
+			// 不可见时跳过绘制
 			if (this.nowAlpha <= 0.001 || this.activeSegmentCount === 0) return;
 
 			const ctx = this.player.ctx;
-			
-			// 应用判定线的整体 alpha
-			ctx.save();
-			ctx.globalAlpha = this.nowAlpha;
+			const cvs = this.player.canvas;
+			const halfWidth = cvs.width / 2;
+			const top = drawRingsOnly ? 0 : -cvs.height / 2 - this.player.getJudgeLineOffset();
+			const bottom = top + cvs.height;
 
-			for (let i = 0; i < this.activeSegmentCount; i++) {
+			// 大多判定环绘制轮次在当前 tick 没有可画的线段。
+			// 等到第一笔实际绘制时，再调整绘图上下文。
+			let saved = false;
+			let meshOpen = false, lastGroup = null, lastIndex = -1;
+			let lastScale, padding, lineOverride, colorResolved = false, visibleColor;
+			const mesh = this.player.judgedLineMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
+
+			for (let i = begin; i < end; i++) {
 				const seg = this.segmentPool[i];
 				const { point, nextPoint, x1, y1, x2, y2, scale } = seg;
 
 				if (drawRingsOnly) {
-					// 只绘制判定环
+					// 仅绘制判定环
 					if (point.time === nextPoint.time) {
 						const duration = 0.4;
 						if (tick >= point.time && tick < point.time + duration) {
 							const progress = (tick - point.time) / duration;
+							if (!saved) {
+								ctx.save();
+								ctx.globalAlpha = this.nowAlpha;
+								saved = true;
+							}
 							this.drawInstantLineRings(ctx, tick, point, x1, x2, progress, scale);
 						}
 					} else if (tick >= point.time && tick < nextPoint.time) {
-						this.drawJudgeRing(ctx, tick, point, nextPoint, x1, x2, scale);
+						if (!saved) {
+							ctx.save();
+							ctx.globalAlpha = this.nowAlpha;
+							saved = true;
+						}
+						this.drawJudgeRing(ctx, tick, seg);
 					}
 				} else {
-					// 计算混合色 —— 使用该点自身的时间以获得稳定的颜色
-					// 使用索引跟踪优化以提升性能
-
-					// 1. 带跟踪地获取当前判定线颜色 (两端使用同一颜色，与模拟器一致)
-					let currentLineColor = getCurrentLineColorWithIndex(this.lineColor, tick, this.lineColorIndex);
-
-					// 2. 与点颜色混合 (若 point.color 缺失则使用默认灰色)
-					const defaultColor = { r: 200, g: 200, b: 200, a: 255 };
-					let mixedColor1;
-					const c1 = point.color || defaultColor;
-					const c2 = nextPoint.color || defaultColor;
-					if (currentLineColor) {
-						mixedColor1 = mixColor(c1, currentLineColor);
-					} else {
-						mixedColor1 = { ...c1 };
+					if (scale !== lastScale) {
+						lastScale = scale;
+						padding = getLineWidth(cvs, scale) / 2;
 					}
+					if (Math.max(x1, x2) + padding < -halfWidth || Math.min(x1, x2) - padding > halfWidth
+						|| Math.max(y1, y2) + padding < top || Math.min(y1, y2) - padding > bottom) continue;
 
-					// 3. 第二个端点也使用同一 lineColor (与模拟器一致)
-					let mixedColor2;
-					if (currentLineColor) {
-						mixedColor2 = mixColor(c2, currentLineColor);
-					} else {
-						mixedColor2 = { ...c2 };
+					// 同一 tick 和绘制区间，两个端点使用同一轨道颜色。
+					if (!colorResolved) {
+						colorResolved = true;
+						lineOverride = getCurrentLineColorWithIndex(this.lineColor, tick, this.lineColorIndex);
 					}
-					
-					// 已移除帧间颜色平滑 (与模拟器保持一致)
-					this.lastColor = { ...mixedColor1 };
-					this.nowColor = { ...mixedColor1 };
-
-					// 绘制曲线 (不做边缘淡出 —— 边缘淡出由遮罩处理)
-					this.drawCurve(ctx, point, x1, y1, x2, y2, mixedColor1, mixedColor2, scale);
+					const c1 = point.color || DEFAULT_JUDGED_LINE_COLOR;
+					const c2 = nextPoint.color || DEFAULT_JUDGED_LINE_COLOR;
+					if (c1.a === 0 && c2.a === 0) continue;
+					const mixedColor1 = lineOverride ? mixColor(c1, lineOverride) : c1;
+					const mixedColor2 = lineOverride && c1 !== c2 ? mixColor(c2, lineOverride) :
+						(c1 === c2 ? mixedColor1 : c2);
+					visibleColor = mixedColor1;
+					if (!saved) {
+						ctx.save();
+						ctx.globalAlpha = 1;
+						saved = true;
+					}
+					const group = this.judgedLineGroups[seg.index], easeType = point.easeType;
+					const merge = !!group && group.first !== group.last && sameJudgedLineColor(mixedColor1, mixedColor2);
+					const dx = x2 - x1;
+					const affine = dx === 0 || (easeTable[easeType] || easeTable[0]) === easeTable[0]
+						|| easeType === 13 || easeType === 14;
+					let stride = 1;
+					// 独立的直线不会生成中间顶点；合并的直线仍保留接缝样点。
+					if (merge || !affine) {
+						const state = this.player.nativeCurveFrame;
+						stride = curveStrideForEndpoints(point, nextPoint, state,
+							this.player.canvasInstances[point.canvasIndex], this.player.canvasInstances[nextPoint.canvasIndex]);
+					}
+					if (meshOpen && (!merge || group !== lastGroup || seg.index !== lastIndex + 1
+						|| Math.abs(x1 + getEaseValue(easeType, 0) * dx - mesh.x) > 1e-9 || Math.abs(y1 - mesh.y) > 1e-9)) {
+						this.finishJudgedLineMesh(ctx, mesh, lastIndex === lastGroup.last);
+						meshOpen = false;
+					}
+					if (merge) {
+						if (!meshOpen) {
+							this.beginJudgedLineMesh(ctx, mesh, getRGBAString(mixedColor1), seg.index === group.first);
+							meshOpen = true;
+						}
+						this.appendJudgedLineCurve(mesh, point, x1, y1, x2, y2, padding, stride, true);
+						lastGroup = group;
+						lastIndex = seg.index;
+					} else {
+						this.drawCurve(ctx, point, x1, y1, x2, y2, mixedColor1, mixedColor2, scale, 1, stride, nextPoint, padding);
+					}
 				}
 			}
 
-			// 恢复整体 alpha
-			ctx.restore();
+			if (meshOpen) this.finishJudgedLineMesh(ctx, mesh, lastIndex === lastGroup.last);
+			if (visibleColor) {
+				this.lastColor = { ...visibleColor };
+				this.nowColor = { ...visibleColor };
+			}
+			// 仅在绘制保存过上下文时恢复整体 alpha。
+			if (saved) ctx.restore();
 		}
 
-		drawCurve(ctx, point, x1, y1, x2, y2, color1, color2, scale, fadeAlpha = 1) {
-			// 跳过零长度的线
-			if (x1 === x2 && y1 === y2) return;
+		drawCurve(ctx, point, x1, y1, x2, y2, color1, color2, scale, fadeAlpha = 1, stride = 1, nextPoint = null, activeRadius) {
+			if (x1 === x2 && y1 === y2) {
+				// 同一谱面端点写两次时，原版仍绘制两个圆角线帽。
+				// 不把跨画布或不同时间的投影重合当作谱面圆点。
+				if (this.points.length !== 2 || !nextPoint || point.canvasIndex !== nextPoint.canvasIndex
+					|| point.time !== nextPoint.time
+					|| point.xPosition !== nextPoint.xPosition || !Number.isFinite(point.fp) || point.fp !== nextPoint.fp
+					|| color1.a === 0 || color1.a !== color2.a || color1.r !== color2.r
+					|| color1.g !== color2.g || color1.b !== color2.b) return;
 
-			const cvs = this.player.canvas;
-			const easeFunc = getEaseFunc(point.easeType || 0);
-
-			ctx.save();
-			ctx.globalAlpha = fadeAlpha;
-			ctx.lineCap = 'round';
-			ctx.lineJoin = 'round';
-			ctx.beginPath();
-			ctx.moveTo(x1, y1);
-
-			// 带缓动地绘制曲线
-			const steps = 16;
-			for (let t = 1 / steps; t <= 1; t += 1 / steps) {
-				const easeValue = easeFunc(t);
-				const x = x1 + easeValue * (x2 - x1);
-				const y = y1 + t * (y2 - y1);
-				ctx.lineTo(x, y);
+				const radius = activeRadius ?? getLineWidth(this.player.canvas, scale) / 2;
+				const diagonal = radius * Math.SQRT1_2;
+				if (activeRadius === undefined) {
+					ctx.save();
+					ctx.globalAlpha = fadeAlpha;
+				}
+				ctx.fillStyle = getRGBAString(color1);
+				ctx.beginPath();
+				ctx.moveTo(x1 + radius, y1);
+				ctx.lineTo(x1 + diagonal, y1 + diagonal);
+				ctx.lineTo(x1, y1 + radius);
+				ctx.lineTo(x1 - diagonal, y1 + diagonal);
+				ctx.lineTo(x1 - radius, y1);
+				ctx.lineTo(x1 - diagonal, y1 - diagonal);
+				ctx.lineTo(x1, y1 - radius);
+				ctx.lineTo(x1 + diagonal, y1 - diagonal);
+				ctx.closePath();
+				ctx.fill();
+				if (activeRadius === undefined) ctx.restore();
+				return;
 			}
 
-			// 线宽最小 0.5px，以保证细线可见
-			// 使用游戏常量做精确的宽度缩放
-			ctx.lineWidth = Math.max(0.5, LINE_W_BASE * scale * (cvs.width / 360));
-
-			// 大多数谱面线段两端颜色相同。此时纯色描边在像素上完全一致，
-			// 还能避免每帧都分配一个渐变对象。
+			let style;
 			if (color1.r === color2.r && color1.g === color2.g
 				&& color1.b === color2.b && color1.a === color2.a) {
-				ctx.strokeStyle = getRGBAString(color1);
+				style = getRGBAString(color1);
 			} else {
+				// Preserve the existing projected endpoint gradient.
 				const gradient = ctx.createLinearGradient(x1, y1, x2, y2);
 				gradient.addColorStop(0, getRGBAString(color1));
 				gradient.addColorStop(1, getRGBAString(color2));
-				ctx.strokeStyle = gradient;
+				style = gradient;
 			}
-
-			ctx.stroke();
-			ctx.restore();
+			// 主线绘制已保存上下文；独立调用仍保持原来的恢复语义。
+			if (activeRadius === undefined) {
+				ctx.save();
+				ctx.globalAlpha = fadeAlpha;
+			}
+			const width = activeRadius ?? getLineWidth(this.player.canvas, scale) / 2;
+			const dx = x2 - x1, easeType = point.easeType;
+			const table = easeTable[easeType] || easeTable[0];
+			if (dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14) {
+				ctx.fillStyle = style;
+				fillStraightJudgedLine(ctx, easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2, width);
+				if (activeRadius === undefined) ctx.restore();
+				return;
+			}
+			const mesh = this.player.judgedLineMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
+			this.beginJudgedLineMesh(ctx, mesh, style, true);
+			this.appendJudgedLineCurve(mesh, point, x1, y1, x2, y2,
+				width, stride);
+			this.finishJudgedLineMesh(ctx, mesh, true);
+			if (activeRadius === undefined) ctx.restore();
 		}
 
-		drawJudgeRing(ctx, tick, point, nextPoint, x1, x2, scale) {
+		beginJudgedLineMesh(ctx, mesh, style, beginCap) {
+			mesh.hasPoint = mesh.hasEdge = false;
+			mesh.num = 0;
+			mesh.beginCap = beginCap;
+			ctx.fillStyle = style;
+			ctx.beginPath();
+		}
+
+		appendJudgedLineCurve(mesh, point, x1, y1, x2, y2, radius, stride, joins = false) {
+			const dx = x2 - x1, dy = y2 - y1, easeType = point.easeType;
+			const table = easeTable[easeType] || easeTable[0];
+			const from = getEaseValue(easeType, 0), to = table[EASE_SAMPLES];
+			const px = from === 0 ? x1 : from === 1 ? x2 : x1 + from * dx;
+			if (!mesh.hasPoint || Math.abs(px - mesh.x) > 1e-9 || Math.abs(y1 - mesh.y) > 1e-9)
+				appendJudgedLinePoint(mesh, px, y1, radius);
+			const affine = dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14;
+			if (affine && joins) {
+				// Retain native-length chords on BOTH sides of a join so its
+				// shifted cross-section never tapers an entire straight leg.
+				const ex = (to - from) * dx, last = Math.floor((EASE_SAMPLES - 1) / stride) * stride;
+				for (let i = stride; i <= last; i += stride) {
+					if (i > 2 * stride && i < last - stride) i = last - stride;
+					appendJudgedLinePoint(mesh, px + ex * (i / EASE_SAMPLES), y1 + dy * (i / EASE_SAMPLES), radius);
+				}
+			} else if (!affine) {
+				const yStep = dy / EASE_SAMPLES;
+				for (let i = stride; i < EASE_SAMPLES; i += stride)
+					appendJudgedLinePoint(mesh, x1 + table[i] * dx, y1 + i * yStep, radius);
+			}
+			appendJudgedLinePoint(mesh, to === 0 ? x1 : to === 1 ? x2 : x1 + to * dx, y2, radius);
+		}
+
+		finishJudgedLineMesh(ctx, mesh, endCap) {
+			if (!mesh.hasEdge) return;
+			const nx = mesh.nx * mesh.radius, ny = mesh.ny * mesh.radius;
+			saveJudgedLineCrossSection(mesh, mesh.x, mesh.y, nx, ny);
+			const {xs, ys, nxs, nys, num} = mesh;
+			const end = num - 1;
+			let folded = false;
+			for (let i = 1; i < num; i++) {
+				const x0 = xs[i - 1] + nxs[i - 1], y0 = ys[i - 1] + nys[i - 1];
+				const x1 = xs[i] + nxs[i], y1 = ys[i] + nys[i];
+				const x2 = xs[i] - nxs[i], y2 = ys[i] - nys[i];
+				const x3 = xs[i - 1] - nxs[i - 1], y3 = ys[i - 1] - nys[i - 1];
+				if ((x1 - x0) * (y2 - y0) > (y1 - y0) * (x2 - x0)
+					|| (x2 - x0) * (y3 - y0) > (y2 - y0) * (x3 - x0)) {
+					folded = true;
+					break;
+				}
+			}
+			if (!folded) {
+				ctx.moveTo(xs[0] + nxs[0], ys[0] + nys[0]);
+				for (let i = 1; i < num; i++) ctx.lineTo(xs[i] + nxs[i], ys[i] + nys[i]);
+				if (endCap) appendJudgedLineCap(ctx, xs[end], ys[end], nx, ny, false);
+				else ctx.lineTo(xs[end] - nx, ys[end] - ny);
+				for (let i = end - 1; i >= 0; i--) ctx.lineTo(xs[i] - nxs[i], ys[i] - nys[i]);
+				if (mesh.beginCap) appendJudgedLineCap(ctx, xs[0], ys[0], -nxs[0], -nys[0], false);
+				ctx.closePath();
+			} else {
+				// In a reversal, keep consistent winding without a hole; normal
+				// monotonic strips take the single paired-contour fast path.
+				for (let i = 1; i < num; i++)
+					appendJudgedLineQuad(ctx, xs[i - 1], ys[i - 1], nxs[i - 1], nys[i - 1],
+						xs[i], ys[i], nxs[i], nys[i]);
+				if (mesh.beginCap) appendJudgedLineCap(ctx, xs[0], ys[0], -nxs[0], -nys[0]);
+				if (endCap) appendJudgedLineCap(ctx, xs[end], ys[end], nx, ny);
+			}
+			ctx.fill();
+		}
+
+
+		drawJudgeRing(ctx, tick, segment) {
 			const cvs = this.player.canvas;
-			const easeFunc = getEaseFunc(point.easeType || 0);
+			const { point, nextPoint, x1, y1, x2, y2, scale } = segment;
+			const x = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
+			const y = 0; // 判定线始终在 y=0
 
-			const progress = (tick - point.time) / (nextPoint.time - point.time);
-			const easeValue = easeFunc(Math.max(0, Math.min(1, progress)));
-			const x = x1 + easeValue * (x2 - x1);
-			const y = 0; // 判定线始终位于 y=0
-
-			// 带索引跟踪优化地获取判定环颜色
+			// 通过颜色索引获取判定环颜色
 			let ringColor = getCurrentLineColorWithIndex(this.judgeRingColor, tick, this.ringColorIndex);
 
-			// 若未找到 (例如数组为空) 则回退
+			// 没找到颜色时使用回退 (例如数组为空)
 			if (!ringColor) {
 				ringColor = getCurrentLineColor(this.judgeRingColor, tick);
 			}
 
-			if (ringColor) {
-				const currentLineColor = getCurrentLineColorWithIndex(this.lineColor, tick, this.lineColorIndex);
-				if (currentLineColor && !(ringColor.a === 0 && isOpaqueWhiteColor(currentLineColor))) {
-					ringColor = mixColor(ringColor, currentLineColor);
-				}
-			} else {
-				return;
-			}
+			// 判定环直接使用谱面的环颜色，轨道颜色不参与混合。
+			if (!ringColor || ringColor.a === 0) return;
 
-			if (ringColor.a === 0) return;
-
-			const ringRadius = 16 * scale * (cvs.width / 360);
+			const ringRadius = 0.5 * JUDGE_RING_WORLD_DIAMETER * scale * getSceneUnit(cvs);
 
 			ctx.save();
 			ctx.globalAlpha = ringColor.a / 255;
-			// 若有 Ring_40px.png 贴图则使用它
+			// 有 Ring_40px.png 就使用该贴图
 			if (this.player.texReady('Ring_40px')) {
 				const sz = ringRadius * 2;
 				const tex = this.player.textures.Ring_40px;
@@ -3146,13 +5771,12 @@
 					tex.naturalWidth || 512,
 					Math.max(128, Math.ceil(sz))
 				);
-				const tinted = tintImg(tex, ringColor, rasterSize, rasterSize);
+				const tinted = tintImgCached(tex, ringColor, rasterSize, rasterSize);
 				ctx.drawImage(tinted, x - sz/2, y - sz/2, sz, sz);
 			} else {
 				ctx.beginPath();
 				ctx.strokeStyle = getRGBAString(ringColor);
-				const baseWidth = LINE_W_BASE;
-				ctx.lineWidth = baseWidth * 2 * scale * (cvs.width / 360);
+				ctx.lineWidth = 2 * getLineWidth(cvs, scale);
 				ctx.arc(x, y, ringRadius, 0, Math.PI * 2);
 				ctx.stroke();
 			}
@@ -3176,7 +5800,7 @@
 			if (ringColor.a === 0) return;
 
 			const alpha = Math.max(0, 1 - progress);
-			const ringRadius = 16 * scale * (cvs.width / 360);
+			const ringRadius = 0.5 * JUDGE_RING_WORLD_DIAMETER * scale * getSceneUnit(cvs);
 			// 单个判定环沿判定线移动 (与模拟器一致)
 			const x = x1 + progress * (x2 - x1);
 
@@ -3189,12 +5813,11 @@
 					tex.naturalWidth || 512,
 					Math.max(128, Math.ceil(sz))
 				);
-				const tinted = tintImg(tex, ringColor, rasterSize, rasterSize);
+				const tinted = tintImgCached(tex, ringColor, rasterSize, rasterSize);
 				ctx.drawImage(tinted, x - sz/2, y - sz/2, sz, sz);
 			} else {
-				const baseWidth = LINE_W_BASE;
 				ctx.strokeStyle = getRGBAString(ringColor);
-				ctx.lineWidth = baseWidth * 2 * scale * (cvs.width / 360);
+				ctx.lineWidth = 2 * getLineWidth(cvs, scale);
 				ctx.beginPath();
 				ctx.arc(x, y, ringRadius, 0, Math.PI * 2);
 				ctx.stroke();
@@ -3204,28 +5827,34 @@
 	}
 
 	// ============================================================
-	// 8. NOTE OBJECT 类
-	// 绘制音符 (单击、滑动、长按)
+	// 8. 音符对象
+	// 绘制 Tap、Drag、Hold 音符
 	// ============================================================
 
 	class NoteObject {
-		constructor(player, index, info, lineInfo) {
+		constructor(player, index, info, lineInfo, emissionIndex = index) {
 			this.player = player;
 			this.index = index;
+			this.emissionIndex = emissionIndex;
 			this.info = info;
 			this.lineInfo = lineInfo;
 			this.points = lineInfo.linePoints || [];
 			this.otherInfo = info.otherInformations || [];
+			this.holdTailSeconds = info.type === 2 && Number.isFinite(this.otherInfo[0])
+				? tickToSeconds(this.otherInfo[0], player.chart.bpmShifts, player.chart.bPM)
+				: null;
 
 			this.isHit = false;
 			this.isPlayHit = false;
 			this.isBad = false;
-			this.isTailHit = false; // 长按尾部命中标志
+			this.isTailHit = false; // 长按尾部命中标记
 
 			// 查找该音符时间点对应的判定线关键点
 			this.foundPoints = this.findPoints(info.time);
+			this.nativeNoteOwner = nativeNoteOwner(this.points, info.time);
+			this.nativeHoldLocalDepth = null;
 
-			// 计算 floorPosition
+			// 计算 floor 位置
 			const canvasObj = player.canvasInstances[this.foundPoints[0]?.canvasIndex];
 			this.activationTick = Number.isFinite(canvasObj?.activationTick)
 				? canvasObj.activationTick
@@ -3237,8 +5866,6 @@
 				this.fp = info.floorPosition || 0;
 			}
 
-			// 长按柱体长度平滑 (与游戏的 NoteInformation.lastFrameHoldLineLength 一致)
-			this.lastHoldLineLength = 0;
 			this.frameVisible = false;
 		}
 
@@ -3260,25 +5887,40 @@
 			];
 		}
 
-		prepare(tick, scale) {
+		getHitEffectX(tick, scale, fallbackX) {
+			const [point, nextPoint] = this.findPoints(tick);
+			const canvas = this.player.canvasInstances[point?.canvasIndex];
+			const nextCanvas = this.player.canvasInstances[nextPoint?.canvasIndex];
+			if (!canvas || !nextCanvas) return fallbackX;
+
+			// 使用命中帧的活动线段，与 drawJudgeRing 使用同一套投影和交点算法。
+			// 不依赖绘制剔除，以保留实际位于视口外的环心。
+			const cvs = this.player.canvas;
+			const width = getPlayfieldWidth(cvs);
+			const sceneScale = getSceneScale(cvs);
+			const speed = this.player.realSpeed;
+			const x1 = point.xPosition * scale * width + canvas.x;
+			const x2 = nextPoint.xPosition * scale * width + nextCanvas.x;
+			const y1 = -(point.fp - canvas.fp) * cvs.height * sceneScale * speed * scale;
+			const y2 = -(nextPoint.fp - nextCanvas.fp) * cvs.height * sceneScale * speed * scale;
+			const x = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
+			return Number.isFinite(x) ? x : fallbackX;
+		}
+
+		prepare(tick, scale, headScale = this.getHoldHeadScale(tick)) {
 			this.frameVisible = false;
 
-			// 在游戏中，CanvasMove 对象在其首个移动事件之前并不存在。
-			// 在此之前隐藏它们的音符，可避免谱面开头出现未来音符挤在 x=0 的问题
-			// (例如 Crush Alcohol 的 tick 0-16)。
+			// 原版 CanvasMove 直到首个移动事件才出现。
+			// 此前先隐藏它的音符，避免开头有未来音符挤到 x=0；
+			// 例如 Crush Alcohol 的 tick 0–16。
 			if (tick < this.activationTick) return;
 
-			// drawMode：'all' = 全部，'holdBody' = 仅长按柱体，'noteHead' = 仅音符头
-			// 若已命中则跳过 (长按音符除外) —— 另加 0.3s 淡出 (与模拟器一致)
-			if (this.isHit && tick > this.info.time && this.info.type !== 2) {
-				const past = tick - this.info.time;
-				if (past > 0.3) return;
-			}
+			// Tap/Drag 自动判定后不再提交本体；跳转标记的已判定音符也不绘制。
+			const isHold = this.info.type === 2;
+			if (!isHold && this.isHit) return;
 
-			// 对长按音符，若已超过结束时间则跳过
-			if (this.info.type === 2 && this.otherInfo[0] !== undefined) {
-				if (tick >= this.otherInfo[0] + 0.5) return;
-			}
+			// 尾端过渡只保留仍有画面面积的 Hold 头；条身仍按原有尾端条件剔除。
+			if (this.info.type === 2 && !(headScale > 0)) return;
 
 			const cvs = this.player.canvas;
 
@@ -3291,89 +5933,138 @@
 
 			if (!canvasObj) return;
 
-			// 带缓动地计算 x 坐标
-			const x1 = points[0].xPosition * scale * cvs.width + canvasObj.x;
+			const width = scale * getPlayfieldWidth(cvs);
+			const height = cvs.height * getSceneScale(cvs) * this.player.realSpeed * scale;
+			const x1 = points[0].xPosition * width + canvasObj.x;
 			let x = x1;
+			let y = -(this.fp - canvasObj.fp) * height;
 
 			if (points[1] && points[0] !== points[1]) {
-				const x2 = points[1].xPosition * scale * cvs.width + (nextCanvasObj?.x ?? canvasObj.x);
+				const nextCanvas = nextCanvasObj ?? canvasObj;
+				const x2 = points[1].xPosition * width + nextCanvas.x;
 				const timeDiff = points[1].time - points[0].time;
-
-				if (timeDiff > 0) {
-					const progress = (this.info.time - points[0].time) / timeDiff;
-					const easeFunc = getEaseFunc(points[0].easeType || 0);
-					x = x1 + easeFunc(Math.max(0, Math.min(1, progress))) * (x2 - x1);
-				}
+				const y1 = -(points[0].fp - canvasObj.fp) * height;
+				const y2 = -(points[1].fp - nextCanvas.fp) * height;
+				const renderedSpan = y2 - y1;
+				// 在音符头的实际高度求它与渲染轨迹的交点。
+				// 退化线段和旧谱面仍按原来的时间逻辑回退。
+				const progress = Number.isFinite(renderedSpan) && renderedSpan !== 0
+					? (y - y1) / renderedSpan
+					: timeDiff > 0 ? (this.info.time - points[0].time) / timeDiff : 0;
+				x = x1 + getEaseValue(points[0].easeType, progress) * (x2 - x1);
 			}
 
-			// 对正在按住的长按音符，跟随判定线的当前位置
+			// 正在按住的 Hold 跟随判定环的同一交点。
 			if (this.info.type === 2 && tick >= this.info.time) {
-				const currentPoints = this.findPoints(tick);
-				if (currentPoints[0] && currentPoints[1]) {
-					const curCanvas = this.player.canvasInstances[currentPoints[0].canvasIndex];
-					const nextCanvas = this.player.canvasInstances[currentPoints[1].canvasIndex];
-
-					if (curCanvas && nextCanvas) {
-						const cx1 = currentPoints[0].xPosition * scale * cvs.width + curCanvas.x;
-						const cx2 = currentPoints[1].xPosition * scale * cvs.width + nextCanvas.x;
-						const timeDiff = currentPoints[1].time - currentPoints[0].time;
-
-						if (timeDiff > 0) {
-							const progress = (tick - currentPoints[0].time) / timeDiff;
-							const easeFunc = getEaseFunc(currentPoints[0].easeType || 0);
-							x = cx1 + easeFunc(Math.max(0, Math.min(1, progress))) * (cx2 - cx1);
-						}
-					}
+				const [currentPoint, nextPoint] = this.findPoints(tick);
+				const curCanvas = this.player.canvasInstances[currentPoint?.canvasIndex];
+				const nextCanvas = this.player.canvasInstances[nextPoint?.canvasIndex];
+				if (curCanvas && nextCanvas) {
+					const cx1 = currentPoint.xPosition * width + curCanvas.x;
+					const cx2 = nextPoint.xPosition * width + nextCanvas.x;
+					const cy1 = -(currentPoint.fp - curCanvas.fp) * height;
+					const cy2 = -(nextPoint.fp - nextCanvas.fp) * height;
+					x = getLineXAtJudge(currentPoint, nextPoint, tick, cx1, cy1, cx2, cy2);
 				}
 			}
 
-			// 计算 y 坐标
-			let y = -(this.fp - canvasObj.fp) * cvs.height * this.player.realSpeed * scale;
-
+			// 延长的是头部可见时间，不在补帧、延迟回调或冷启时补放旧的 Hold 打击特效。
+			const canEmitHit = this.info.type !== 2 || !(tick >= this.otherInfo[0] + .5);
 			// 处理命中状态
-			if (!this.isHit && !this.isPlayHit && tick >= this.info.time) {
-				this.player.addHitEffect(x, tick, this.isBad);
+			if (canEmitHit && !this.isHit && !this.isPlayHit && tick >= this.info.time) {
+				this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, this.isBad, this.info.time, this.emissionIndex * 2);
 				if (!this.isBad) {
 					this.player.playHitSound(this.info.type);
 				}
 				this.isPlayHit = true;
 			}
 
-			// 处理长按尾部的打击特效 (仅有视觉效果，不播放声音)
-			if (this.info.type === 2 && !this.isTailHit) {
+			// 处理 Hold 尾部命中特效 (只有画面，无打击音)
+			if (canEmitHit && this.info.type === 2 && !this.isTailHit) {
 				const endTime = this.otherInfo[0];
 				if (endTime !== undefined && tick >= endTime) {
-					this.player.addHitEffect(x, tick, false);
+					this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, false, this.info.time, this.emissionIndex * 2 + 1);
 					this.isTailHit = true;
 				}
 			}
 
 			if (tick >= this.info.time) {
 				this.isHit = true;
-				// 命中后所有音符类型都停留在判定线 (y=0) 上
+				// 先生成本次打击特效和音效，再从同一帧移除 Tap/Drag。
+				if (!isHold) return;
 				y = 0;
 			}
 
-			// 若在屏幕外则跳过
+			// 在屏幕外则跳过
 			if (y < -cvs.height * 1.5) return;
-
-			// 计算边缘淡出 alpha (仅顶部边缘；左右由侧边遮罩处理)
-			let fadeAlpha = this.player.getEdgeFadeAlpha(y);
-			// Tap/Drag 命中后 0.3s 淡出 (与模拟器一致)
-			if (this.isHit && this.info.type !== 2) {
-				const past = tick - this.info.time;
-				fadeAlpha *= Math.max(0, 1 - past / 0.3);
-			}
-			if (fadeAlpha <= 0) return;
 
 			this.frameTick = tick;
 			this.frameCanvas = cvs;
 			this.frameScale = scale;
 			this.frameX = x;
 			this.frameY = y;
-			this.frameFadeAlpha = fadeAlpha;
+			this.frameFadeAlpha = 1;
 			this.frameNoteType = this.info.type;
+			this.frameNativeHoldHeadScale = headScale;
 			this.frameVisible = true;
+		}
+
+		rememberNativeHoldDepth(tick, scene, previous, headScale) {
+			if (!this.nativeNoteOwner.moving || this.info.type !== 2 || this.nativeHoldLocalDepth != null ||
+				!(tick >= this.info.time && tick >= this.activationTick) ||
+				!Number.isFinite(this.otherInfo[0]) || !((headScale ?? this.getHoldHeadScale(tick)) > 0)) return;
+			// 动态 Hold 命中时保留最后已放置的局部 Z，之后继续跟随同一 Game 根缩放。
+			// 跳转、首次加载和离线导出没有原始帧历史，以音符起点的镜头缩放重建。
+			const placed = previous && previous.tick >= this.activationTick && previous.tick < this.info.time
+				&& this.nativePreviousHoldPlacementAllowed(previous);
+			const zoom = placed ? previous.zoom : this.player.getCameraScale(this.info.time);
+			this.nativeHoldLocalDepth = nativeMovingNoteLocalDepth(2, placed ? previous.scene : scene, zoom);
+		}
+
+		nativePreviousHoldPlacementAllowed(previous) {
+			const i = this.nativeNoteOwner.segmentIndex;
+			const p0 = this.points[i], p1 = this.points[i + 1];
+			const c0 = this.player.canvasInstances[p0?.canvasIndex], c1 = this.player.canvasInstances[p1?.canvasIndex];
+			const f = nativeF32;
+			const speed = f(this.player.realSpeed);
+			if (!c0 || !c1 || !(speed > 0) || !Number.isFinite(speed)) return false;
+			const a = f(p0.fp), b = f(p1.fp);
+			const x = c0.nativePlacementFloorAt(previous.tick), y = c1.nativePlacementFloorAt(previous.tick);
+			if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(x) || !Number.isFinite(y)) return false;
+			// The two checks are independent: different endpoints may pass each one.
+			const front = f(8 / speed), back = f(3 / speed);
+			return (a <= f(x + front) || b <= f(y + front)) &&
+				(a >= f(x - back) || b >= f(y - back));
+		}
+
+		drawNativeNotePart(part, material) {
+			const { frameCanvas: cvs, frameX: x, frameY: y, frameScale: zoom, frameTick: tick, frameFadeAlpha: alpha } = this;
+			const { ctx } = this.player;
+			if (part === NOTE_HOLD_BACK || part === NOTE_HOLD_BLACK || part === NOTE_HOLD_WHITE) {
+				const name = part === NOTE_HOLD_BACK ? 'background' : part === NOTE_HOLD_BLACK ? 'black' : 'white';
+				this.drawNativeHoldHead(ctx, cvs, x, y, zoom, tick, alpha, name, this.frameNativeHoldHeadScale);
+			} else if (part === NOTE_HOLD_EDGE || part === NOTE_HOLD_BODY) {
+				const g = this.frameNativeHoldGeometry;
+				if (part === NOTE_HOLD_EDGE) {
+					if (!this.drawUnmaskedHoldEdges(ctx, x, y, g.height, g.holdWidth, alpha))
+						this.drawFallbackHoldEdges(ctx, x, y, alpha, g);
+				} else {
+					this.player._drawWithRiztimeColors(tick, 1, color =>
+						this.drawHoldBody(ctx, cvs, x, y, zoom, color, tick, alpha, g, true));
+				}
+			} else {
+				const which = part === NOTE_TAP_BACK ? 'background' : 'core';
+				const color = part === NOTE_TAP_IN ? material.inside : part === NOTE_TAP_OUT ? material.outside : material.single;
+				const draw = () => {
+					ctx.save(); ctx.globalAlpha = alpha;
+					this.drawNativeTapDragHead(ctx, cvs, part === NOTE_DRAG ? 1 : 0, x, y, zoom, color, which);
+					ctx.restore();
+				};
+				// Tap 底影和 Drag 不受遮罩影响。Tap 的两个着色圆处在不同的深度。
+				if (material.region && part === NOTE_TAP_IN) this.player._clipToRiztimeMask(ctx, material.region, draw);
+				else if (material.region && part === NOTE_TAP_OUT) this.player._clipOutsideRiztimeMask(ctx, material.region, draw);
+				else draw();
+			}
 		}
 
 		drawPrepared(drawMode = 'all') {
@@ -3391,69 +6082,124 @@
 				? this.getHoldBodyGeometry(cvs, y, scale, tick)
 				: null;
 
-			// 原始 ChallengeTime 使用独立的 noteOutside/noteInside 材质。
-			// 让两种固定颜色都经过同一套屏幕空间遮罩，这样跨越边界的音符或
-			// 长按音符就会在像素级别被切开。
+			if (drawMode === 'holdBody' && !holdGeometry) return;
+			if (noteType === 2 && !holdGeometry) {
+				this.drawNativeHoldHead(ctx, cvs, x, y, scale, tick, fadeAlpha, 'all', this.frameNativeHoldHeadScale);
+				return;
+			}
+
+			let holdEdgesDrawn = false;
+			const beforeSplit = holdGeometry && this.player._getRiztimeThemeState(tick).transition
+				? () => {
+					const { height, holdWidth } = holdGeometry;
+					holdEdgesDrawn = this.drawUnmaskedHoldEdges(ctx, x, y, height, holdWidth, fadeAlpha);
+				}
+				: null;
+			// 两种材质都取主题中的音符颜色：外部只画外侧，内部只画内侧。
+			// Hold 的独立黑边先画一次，不参与这两个互斥遮罩。
 			this.player._drawWithRiztimeColors(tick, 1, noteColor => {
 				if (holdGeometry) {
-					this.drawHoldBody(ctx, cvs, x, y, scale, noteColor, tick, fadeAlpha, holdGeometry);
+					this.drawHoldBody(ctx, cvs, x, y, scale, noteColor, tick, fadeAlpha, holdGeometry, holdEdgesDrawn);
 				}
 
-				if (drawMode === 'holdBody') return;
-
-				// 根据类型绘制音符头 (纹理支持与模拟器一致)
-				const baseRadius = noteType === 1 ? 15 : 12; // Drag=0.6/0.48*12=15，Tap/Hold=12
-				const noteRadius = baseRadius * scale * this.getHoldHeadScale(tick) * (cvs.width / 360);
+				if (drawMode === 'holdBody' || noteType === 2) return;
 
 				ctx.save();
 				ctx.globalAlpha = fadeAlpha;
-
-				if (noteType === 1) {
-					// 滑动 (DRAG)：使用 project_tl_drag.png 贴图
-					if (this.player.texReady('project_tl_drag')) {
-						const sz = noteRadius * 2;
-						ctx.drawImage(this.player.textures.project_tl_drag, x - sz/2, y - sz/2, sz, sz);
-					} else {
-						ctx.beginPath(); ctx.arc(x, y, noteRadius, 0, Math.PI * 2);
-						ctx.fillStyle = 'black'; ctx.fill();
-						ctx.beginPath(); ctx.arc(x, y, noteRadius * 0.62, 0, Math.PI * 2);
-						ctx.fillStyle = 'white'; ctx.fill();
-					}
-				} else {
-					// 单击与长按：灰色描边 + NoteBackground.png + 着色后的 Circle.png
-					ctx.beginPath();
-					ctx.arc(x, y, noteRadius * 1.15, 0, Math.PI * 2);
-					ctx.fillStyle = 'rgba(50, 50, 50, 0.6)';
-					ctx.fill();
-
-					if (this.player.texReady('NoteBackground') && this.player.texReady('Circle')) {
-						const bgSz = noteRadius * 2.1;
-						ctx.drawImage(this.player.textures.NoteBackground, x - bgSz/2, y - bgSz/2, bgSz, bgSz);
-						const innerR = noteRadius * 0.62;
-						const inSz = innerR * 2;
-						const circleTex = this.player.textures.Circle;
-						const tintSize = Math.min(
-							circleTex.naturalWidth || 512,
-							Math.max(64, Math.ceil(inSz * 1.5))
-						);
-						const tinted = tintImgCached(
-							circleTex,
-							noteType === 0 ? noteColor : {r:255,g:255,b:255,a:255},
-							tintSize,
-							tintSize
-						);
-						ctx.drawImage(tinted, x - inSz/2, y - inSz/2, inSz, inSz);
-					} else {
-						ctx.beginPath(); ctx.arc(x, y, noteRadius, 0, Math.PI * 2);
-						ctx.fillStyle = 'black'; ctx.fill();
-						ctx.beginPath(); ctx.arc(x, y, noteRadius * 0.62, 0, Math.PI * 2);
-						ctx.fillStyle = noteType === 0 ? getRGBAString(noteColor) : 'white';
-						ctx.fill();
-					}
+				if (noteType === 0 || noteType === 1) {
+					this.drawNativeTapDragHead(ctx, cvs, noteType, x, y, scale, noteColor);
 				}
-
 				ctx.restore();
-			});
+			}, undefined, beforeSplit);
+
+			if (noteType === 2 && drawMode !== 'holdBody') {
+				this.drawNativeHoldHead(ctx, cvs, x, y, scale, tick, fadeAlpha, 'all', this.frameNativeHoldHeadScale);
+			}
+		}
+
+		drawNativeHoldHead(ctx, canvas, x, y, cameraZoom, tick, fadeAlpha, part = 'all', headScale = this.getHoldHeadScale(tick)) {
+			const unit = getSceneUnit(canvas) * cameraZoom * headScale;
+			if (!(unit > 0) || !Number.isFinite(unit) || !(fadeAlpha > 0)) return;
+
+			const player = this.player;
+			ctx.save();
+			ctx.globalAlpha = fadeAlpha;
+			if (part === 'all' || part === 'background') {
+				const backgroundWidth = HOLD_HEAD_BACKGROUND_DIAMETER * unit;
+				const background = player.texReady('NoteBackground') ? player.textures.NoteBackground : null;
+				if (background && canReadHoldHeadTexture(background)) {
+					ctx.drawImage(background, x - backgroundWidth/2, y - backgroundWidth/2, backgroundWidth, backgroundWidth);
+				} else {
+					this.fillHoldHeadCircle(ctx, x, y, backgroundWidth, "rgba(0,0,0,0.4)");
+					this.fillHoldHeadCircle(ctx, x, y, backgroundWidth * (464 / 512), 'black');
+				}
+			}
+			if (part !== 'background') {
+				const circle = player.texReady('Circle') ? player.textures.Circle : null;
+				const white = circle && canReadHoldHeadTexture(circle) ? circle : null;
+				if (part !== 'white') {
+					const d = HOLD_HEAD_BLACK_DIAMETER * unit;
+					const black = white && getHoldHeadBlackCircle(white);
+					if (black) ctx.drawImage(black, x - d/2, y - d/2, d, d);
+					else this.fillHoldHeadCircle(ctx, x, y, d, 'black');
+				}
+				if (part !== 'black') {
+					const d = HOLD_HEAD_WHITE_DIAMETER * unit;
+					if (white) ctx.drawImage(white, x - d/2, y - d/2, d, d);
+					else this.fillHoldHeadCircle(ctx, x, y, d, 'white');
+				}
+			}
+			ctx.restore();
+		}
+
+		fillHoldHeadCircle(ctx, x, y, diameter, color) {
+			ctx.beginPath();
+			ctx.arc(x, y, diameter / 2, 0, Math.PI * 2);
+			ctx.fillStyle = color;
+			ctx.fill();
+		}
+
+		drawNativeTapDragHead(ctx, canvas, noteType, x, y, cameraZoom, noteColor, part = 'all') {
+			const unit = getSceneUnit(canvas) * cameraZoom;
+			const disk = (r, fill) => {
+				ctx.beginPath();
+				ctx.arc(x, y, r, 0, Math.PI * 2);
+				ctx.fillStyle = fill;
+				ctx.fill();
+			};
+			if (noteType === 1) {
+				const fullWidth = DRAG_SPRITE_WORLD_DIAMETER * unit;
+				if (this.player.texReady('project_tl_drag')) {
+					ctx.drawImage(this.player.textures.project_tl_drag, x - fullWidth/2, y - fullWidth/2, fullWidth, fullWidth);
+				} else {
+					// 透明留边不是黑色外圈；匹配原版可见的圆直径，
+					// 不要把 512px 的整张贴图当成有效直径。
+					disk(fullWidth * (278 / 512) / 2, 'black');
+					disk(fullWidth * (196 / 512) / 2, 'white');
+				}
+				return;
+			}
+			const backgroundWidth = TAP_BACKGROUND_WORLD_DIAMETER * unit;
+			const coreWidth = TAP_CORE_WORLD_DIAMETER * unit;
+			if (part !== 'core') {
+				if (this.player.texReady('NoteBackground')) {
+					// Tap 贴图本身已带半透明外缘，
+					// 原版并不会在外面再另外画一圈。
+					ctx.drawImage(this.player.textures.NoteBackground, x - backgroundWidth/2, y - backgroundWidth/2, backgroundWidth, backgroundWidth);
+				} else {
+					disk(backgroundWidth / 2, 'rgba(0,0,0,0.4)');
+					disk(backgroundWidth * (464 / 512) / 2, 'black');
+				}
+			}
+			if (part === 'background') return;
+			if (this.player.texReady('Circle')) {
+				const tex = this.player.textures.Circle;
+				const tintSize = Math.min(tex.naturalWidth || 512, Math.max(64, Math.ceil(coreWidth * 1.5)));
+				const tinted = tintImgCached(tex, noteColor, tintSize, tintSize);
+				ctx.drawImage(tinted, x - coreWidth/2, y - coreWidth/2, coreWidth, coreWidth);
+			} else {
+				disk(coreWidth / 2, getRGBAString(noteColor));
+			}
 		}
 
 		getHoldBodyGeometry(cvs, y, scale, tick) {
@@ -3468,8 +6214,8 @@
 			const endTime = this.otherInfo[0];
 			let endFp;
 
-			// 优化：若有预计算的 HoldEndFloorPosition 则直接使用 (下标 2)
-			// 与游戏 Note.otherInformations 的说明一致：2:HoldEndFloorPosition
+			// 优化：有预计算的 HoldEndFloorPosition 就直接使用 (索引 2)
+			// 与原版 Note.otherInformations 的说明一致：2:HoldEndFloorPosition
 			if (this.otherInfo[2] !== undefined) {
 				endFp = this.otherInfo[2];
 			} else {
@@ -3477,155 +6223,335 @@
 				endFp = canvasObj.speedToFP(endTimeSeconds);
 			}
 
-			const endY = (canvasObj.fp - endFp) * cvs.height * this.player.realSpeed * scale;
-		
-			// 长按柱体长度平滑 (与游戏的 NoteInformation.lastFrameHoldLineLength 一致)
-			const targetHeight = endY - y;
-			const smoothedHeight = this.lastHoldLineLength + 
-				(targetHeight - this.lastHoldLineLength) * 0.2;
-			this.lastHoldLineLength = smoothedHeight;
+			const endY = (canvasObj.fp - endFp) * cvs.height * getSceneScale(cvs) * this.player.realSpeed * scale;
 			return {
-				height: smoothedHeight,
-				holdWidth: 12 * scale * (cvs.width / 360)
+				height: endY - y,
+				holdWidth: HOLD_STRIP_WORLD_WIDTH * getSceneUnit(cvs) * scale
 			};
 		}
 
-		drawHoldBody(ctx, cvs, x, y, scale, color, tick, fadeAlpha = 1, geometry = null) {
+		getHoldStripTexture(height, holdWidth) {
+			if (!this.player.texReady('HoldLine512px')) return null;
+			const tex = this.player.textures.HoldLine512px;
+			return tex.naturalWidth < HOLD_STRIP_SOURCE_W || tex.naturalHeight < HOLD_STRIP_SOURCE_H ||
+				!Number.isFinite(height) || !(holdWidth > 0) ? null : tex;
+		}
+
+		paintHoldStripEdges(ctx, span, holdWidth, edge) {
+			const half = span / 2;
+			const edgeWidth = holdWidth / 4;
+			const right = holdWidth / 2, left = -right - edgeWidth;
+			// 靠头半段纯黑，靠尾半段用同一贴图的透明度。
+			ctx.drawImage(edge, left, -span, edgeWidth, half);
+			ctx.drawImage(edge, right, -span, edgeWidth, half);
+			ctx.fillStyle = 'black';
+			ctx.fillRect(left, -half, edgeWidth, half);
+			ctx.fillRect(right, -half, edgeWidth, half);
+		}
+
+		drawUnmaskedHoldEdges(ctx, x, y, height, holdWidth, fadeAlpha) {
+			const tex = this.getHoldStripTexture(height, holdWidth);
+			if (!tex) return false;
+			if (!height) return true;
+			const state = getHoldStripState(tex);
+			if (!state) return false;
+
+			ctx.save();
+			ctx.translate(x, y);
+			if (height > 0) ctx.scale(1, -1);
+			ctx.imageSmoothingEnabled = true;
+			ctx.globalAlpha = fadeAlpha;
+			this.paintHoldStripEdges(ctx, Math.abs(height), holdWidth, state.edge);
+			ctx.restore();
+			return true;
+		}
+
+		drawTexturedHoldBody(ctx, x, y, height, holdWidth, color, fadeAlpha, centerOnly) {
+			const tex = this.getHoldStripTexture(height, holdWidth);
+			if (!tex) return false;
+			if (!height) return true;
+			const layers = getHoldStripLayers(tex, color);
+			if (!layers) return false;
+			const { edge, body } = layers;
+			const span = Math.abs(height), bodyLeft = -holdWidth / 2;
+
+			ctx.save();
+			ctx.translate(x, y);
+			// 锚点仍是音符头。若尾端落在头部下方，按同一头尾关系翻转贴图。
+			if (height > 0) ctx.scale(1, -1);
+			ctx.imageSmoothingEnabled = true;
+			ctx.globalAlpha = fadeAlpha;
+			// 没有实际分色时，主体和黑边仍走原来的单次绘制。
+			if (!centerOnly) this.paintHoldStripEdges(ctx, span, holdWidth, edge);
+
+			ctx.globalAlpha = fadeAlpha * (color.a / 255);
+			ctx.drawImage(body, bodyLeft, -span, holdWidth, span);
+			ctx.restore();
+			return true;
+		}
+
+		drawHoldBody(ctx, cvs, x, y, scale, color, tick, fadeAlpha = 1, geometry = null, centerOnly = false) {
 			const holdGeometry = geometry || this.getHoldBodyGeometry(cvs, y, scale, tick);
 			if (!holdGeometry) return;
 			const { height, holdWidth } = holdGeometry;
+			if (this.drawTexturedHoldBody(ctx, x, y, height, holdWidth, color, fadeAlpha, centerOnly)) return;
 
+			// 贴图尚未加载或无法使用时，保留旧版渐变及细描边。
 			ctx.save();
 			ctx.globalAlpha = fadeAlpha;
 
-			// 创建由音符颜色渐变到透明的渐变 (同色，alpha 到 0)
+			// 创建从音符原色渐变到透明的填充 (颜色不变，alpha 降至 0)
 			const colorStr = `rgba(${color.r}, ${color.g}, ${color.b}`;
 			const gradient = ctx.createLinearGradient(x, y, x, y + height);
 			gradient.addColorStop(0, `${colorStr}, ${color.a / 255})`);
 			gradient.addColorStop(0.7, `${colorStr}, ${color.a / 255 * 0.8})`);
-			gradient.addColorStop(1, `${colorStr}, 0)`); // 同色，仅透明
+			gradient.addColorStop(1, `${colorStr}, 0)`); // 颜色不变，只将 alpha 设为 0
 
 			ctx.fillStyle = gradient;
 
-			// 为长按柱体绘制简单矩形 (尾部不做圆角)
+			// Hold 长条使用矩形，尾部不做圆角
 			ctx.fillRect(x - holdWidth / 2, y, holdWidth, height);
 
-			// 只描左右两条边 (不描底部/尾部)
-			// 边框宽度为线宽的 0.25 倍 (非常细)
-			ctx.strokeStyle = 'black';
-			ctx.lineWidth = 2 * scale * (cvs.width / 360);
-			ctx.beginPath();
-			// 左边线
-			ctx.moveTo(x - holdWidth / 2, y);
-			ctx.lineTo(x - holdWidth / 2, y + height);
-			// 右边线
-			ctx.moveTo(x + holdWidth / 2, y);
-			ctx.lineTo(x + holdWidth / 2, y + height);
-			ctx.stroke();
-
+			if (!centerOnly) this.paintFallbackHoldEdges(ctx, x, y, holdGeometry);
 			ctx.restore();
 		}
 
-		getHoldHeadScale(tick) {
-			if (this.info.type !== 2) return 1;
+		drawFallbackHoldEdges(ctx, x, y, alpha, geometry) {
+			ctx.save();
+			ctx.globalAlpha = alpha;
+			this.paintFallbackHoldEdges(ctx, x, y, geometry);
+			ctx.restore();
+		}
 
-			const endTime = this.otherInfo[0];
-			if (endTime === undefined || tick < endTime) return 1;
+		paintFallbackHoldEdges(ctx, x, y, geometry) {
+			const { height, holdWidth } = geometry;
+			// 与贴图路径相同：黑边各占中条的四分之一，且只在外侧。
+			const half = holdWidth / 2;
+			const edgeWidth = holdWidth / 4;
+			ctx.fillStyle = 'black';
+			ctx.fillRect(x - half - edgeWidth, y, edgeWidth, height);
+			ctx.fillRect(x + half, y, edgeWidth, height);
+		}
 
-			if (tick >= endTime && tick <= endTime + 0.5) {
-				const easeFunc = getEaseFunc(1); // easeInQuad
-				return 1 - easeFunc((tick - endTime) / 0.5);
-			}
+		getHoldHeadScale(tick, timeSeconds) {
+			const endTick = this.otherInfo[0];
+			if (this.info.type !== 2 || endTick === undefined) return 1;
+			const end = this.holdTailSeconds;
+			if (!Number.isFinite(end)) return 0;
+			if (tick <= endTick) return 1;
 
-			return 0;
+			// 成功 Hold 的头部用同一个 0.25 秒 InQuad XYZ 缩放；网页以谱面尾端时间为起点。
+			const now = timeSeconds ?? tickToSeconds(tick, this.player.chart.bpmShifts, this.player.chart.bPM);
+			if (!Number.isFinite(now) || now >= end + NATIVE_HOLD_HEAD_TAIL_SECONDS) return 0;
+			const u = nativeF32(Math.max(0, (now - end) / NATIVE_HOLD_HEAD_TAIL_SECONDS));
+			return nativeF32(1 - nativeF32(u * u));
 		}
 	}
 
 	// ============================================================
-	// 9. HIT EFFECT 类
-	// 音符被命中时的粒子特效
+	// 9. 打击特效对象
+	// 命中音符时的粒子特效
 	// ============================================================
 
+	const PERFECT_PARTICLE_LIFETIME = 0.5;
+	const PERFECT_SPRAY_RATE = 100;
+	const PERFECT_SPRAY_COUNT = 5;
+	const PERFECT_SPRAY_SCALE = 1.55;
+	const PERFECT_TRAVEL_SAMPLES = 100;
+
+	// sharedassets5 的粒子 157：加权速度曲线只积分一次。
+	function createPerfectTravelTable() {
+		const table = new Float64Array(PERFECT_TRAVEL_SAMPLES + 1);
+		const outWeight = 0.078651674;
+		const outValue = 1 - 9.493332863 * outWeight;
+		const inValue = 0.104364902;
+		let previousSpeed = 1;
+		for (let i = 1; i <= PERFECT_TRAVEL_SAMPLES; i++) {
+			const progress = i / PERFECT_TRAVEL_SAMPLES;
+			let low = 0;
+			let high = 1;
+			for (let iteration = 0; iteration < 16; iteration++) {
+				const param = (low + high) / 2;
+				const x = 3 * (1 - param) ** 2 * param * outWeight + param ** 3;
+				if (x < progress) low = param;
+				else high = param;
+			}
+			const param = (low + high) / 2;
+			const inverse = 1 - param;
+			const speed = inverse ** 3 + 3 * inverse ** 2 * param * outValue
+				+ 3 * inverse * param ** 2 * inValue;
+			table[i] = table[i - 1] + (previousSpeed + speed) / (2 * PERFECT_TRAVEL_SAMPLES);
+			previousSpeed = speed;
+		}
+		return table;
+	}
+
+	const perfectTravel = createPerfectTravelTable();
+
+	// sharedassets5 粒子 #158 / sharedassets2 #365：按寿命归一化的两键 Hermite 阻力。
+	function baseParticleDrag(u) {
+		const u2 = u * u, u3 = u2 * u;
+		return (2 * u3 - 3 * u2 + 1) * 0.00885009765625
+			+ (u3 - 2 * u2 + u) * 24.159265518188477
+			+ (3 * u2 - 2 * u3) - (u3 - u2) * 8.176969528198242;
+	}
+
+	function buildBaseFlightReference(frameDuration = HITFX_MOTION_FRAME) {
+		// 模拟时间由命中时刻锚定；普通步等分为不超过原作 30ms 的子步。
+		const step = frameDuration / Math.max(1, Math.ceil(frameDuration / HITFX_MOTION_MAX_STEP));
+		const stride = Math.ceil(HITFX_PARTICLE_LIFETIME / step) + 2;
+		return Array.from({ length: HITFX_PARTICLE_COUNT }, (_, phase) => {
+			const birth = (phase + 1) * HITFX_PARTICLE_INTERVAL;
+			const first = (Math.floor(birth / step + HITFX_PARTICLE_TIME_EPSILON) + 1) * step - birth;
+			const paths = new Float32Array((HITFX_MOTION_SPEED_BINS + 1) * stride);
+			for (let bin = 0; bin <= HITFX_MOTION_SPEED_BINS; bin++) {
+				let speed = HITFX_MOTION_SPEED_MIN + bin / HITFX_MOTION_SPEED_BINS * HITFX_MOTION_SPEED_RANGE;
+				let age = 0, offset = 0;
+				for (let i = 1; i < stride; i++) {
+					const nextAge = Math.min(HITFX_PARTICLE_LIFETIME, first + (i - 1) * step);
+					const dt = nextAge - age;
+					// 新粒子的首步仅取出生后的剩余时间。先更新速度，再用新速度移动。
+					speed = Math.max(0, speed - dt * baseParticleDrag(age / HITFX_PARTICLE_LIFETIME) * speed * speed);
+					offset += dt * speed;
+					paths[bin * stride + i] = offset;
+					age = nextAge;
+				}
+			}
+			return { first, step, stride, paths };
+		});
+	}
+
+	const baseFlightReference = buildBaseFlightReference();
+
+	function baseParticleTravel(reference, age, speed) {
+		if (age <= 0) return 0;
+		const { first, step, stride, paths } = reference;
+		const k = age < first ? 0 : 1 + Math.floor((age - first) / step);
+		const leftTime = k ? first + (k - 1) * step : 0;
+		const rightTime = Math.min(HITFX_PARTICLE_LIFETIME, first + k * step);
+		const t = rightTime > leftTime ? Math.min(1, (age - leftTime) / (rightTime - leftTime)) : 0;
+		const bin = Math.max(0, Math.min(HITFX_MOTION_SPEED_BINS,
+			(speed - HITFX_MOTION_SPEED_MIN) * HITFX_MOTION_SPEED_BINS / HITFX_MOTION_SPEED_RANGE));
+		const firstBin = Math.min(HITFX_MOTION_SPEED_BINS - 1, Math.floor(bin));
+		const low = firstBin * stride + k, high = low + stride;
+		const slow = paths[low] + t * (paths[low + 1] - paths[low]);
+		const fast = paths[high] + t * (paths[high + 1] - paths[high]);
+		return slow + (bin - firstBin) * (fast - slow);
+	}
+
+	function createBaseHitParticles(judgementTick, emissionKey) {
+		// 谱面 tick + 音符/头尾索引固定随机序列，与预览、导出分辨率及帧率无关。
+		let seed = (Math.imul(Math.round(judgementTick * 65536), 0x9E3779B1) ^
+			Math.imul(emissionKey + 1, 0x85EBCA6B)) || 1;
+		const random = () => {
+			seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+			return (seed >>> 0) / 0x100000000;
+		};
+		const particles = Array.from({ length: HITFX_PARTICLE_COUNT }, (_, i) => {
+			const angle = random() * Math.PI * 2;
+			return {
+				delay: (i + 1) * HITFX_PARTICLE_INTERVAL,
+				dx: Math.cos(angle), dy: Math.sin(angle),
+				diameter: 0.15 + random() * 0.15
+			};
+		});
+		// 在已有角度、直径取样之后再取速度与环形起点，保持原来的确定性形状。
+		for (let i = 0; i < particles.length; i++) {
+			const p = particles[i];
+			p.launchSpeed = HITFX_MOTION_SPEED_MIN + random() * HITFX_MOTION_SPEED_RANGE;
+			p.startRadius = HITFX_MOTION_RADIUS * Math.sqrt(HITFX_MOTION_INNER_RADIUS_SQUARED + (1 - HITFX_MOTION_INNER_RADIUS_SQUARED) * random());
+			p.flightPhase = i;
+		}
+		return particles;
+	}
+
+	function baseParticleSize(progress) {
+		const t = Math.max(0, (progress - HITFX_PARTICLE_SIZE_HOLD) / (1 - HITFX_PARTICLE_SIZE_HOLD));
+		const t2 = t * t;
+		return Math.max(0, 1 + t2 * (2 * t - 3) + t2 * (t - 1) * (1 - HITFX_PARTICLE_SIZE_HOLD) * HITFX_PARTICLE_SIZE_END_SLOPE);
+	}
+
+	const BAD_HITFX_COLOR = { r: 82, g: 82, b: 82, a: 255 };
+
 	class HitEffect {
-		constructor(player, x, time, tick, isBad) {
+		constructor(player, x, time, tick, isBad, judgementTick = tick, emissionKey = 0) {
 			this.player = player;
 			this.x = x;
+			this.hitBackingCanvas = player.canvas;
 			this.startTime = time;
 			this.tick = tick;
 			this.duration = HITFX_DURATION;
 			this.isBad = Boolean(isBad);
 
-			// BadHit 使用同一套动画，但精灵固定为灰色且没有粒子。
-			this.color = this.isBad
-				? { r: 82, g: 82, b: 82, a: 255 }
-				: player.getThemeColor(tick, 2);
-			this.colorStr = getRGBAString(this.color);
+			if (!this.isBad) this.baseParticles = createBaseHitParticles(judgementTick, emissionKey);
 
-			// 恢复 player.js15 中普通命中的放射状迸发：仅 3-4 个方块，
-			// 共用 80px 的移动距离，并以缓动方式淡出。
-			this.blockCount = 0;
-			this.blocks = [];
-			if (!this.isBad) {
-				this.blockCount = Math.floor(Math.random() * 2) + 3;
-				for (let i = 0; i < this.blockCount; i++) {
-					this.blocks.push({
-						angle: Math.random() * 360,
-						size: Math.random() * 21 + 10
-					});
-				}
-			}
-
-			// 恢复 player.js15 中的 RizTime 上浮圆圈。
-			const challengeIndex = player.getChallengeTimeIndex(tick);
-			if (challengeIndex !== -1 && !this.isBad) {
-				this.riztimeCircles = [];
-				const circleCount = Math.floor(Math.random() * 5) + 1;
-				for (let i = 0; i < circleCount; i++) {
-					this.riztimeCircles.push({
-						offset: Math.random() * 150 + 200,
-						offsetX: (Math.random() - 0.5) * 80,
-						size: Math.random() * 5 + 5
-					});
-				}
+			// NoteJudgeControl 将 (start, end] 内的音符归入 Perfect 池。
+			// 自动播放预览假定挑战保持完成状态。
+			const perfect = !this.isBad && player.chart.challengeTimes?.some(challenge =>
+				challenge.start < judgementTick && judgementTick <= challenge.end
+			);
+			if (perfect) {
+				this.perfectSpray = Array.from({ length: PERFECT_SPRAY_COUNT }, (_, i) => {
+					const angle = (86 + Math.random() * 8) * Math.PI / 180;
+					return {
+						delay: (i + 1) / PERFECT_SPRAY_RATE,
+						xDirection: Math.cos(angle),
+						yDirection: -Math.sin(angle),
+						speed: 25 + Math.random() * 25,
+						diameter: 0.05 + Math.random() * 0.05,
+						startRadius: 0.2 * (0.8 + Math.random() * 0.2)
+					};
+				});
 			}
 		}
 
-		draw(time, tick) {
+		draw(time, tick, liveColor) {
 			const ctx = this.player.ctx;
 			const cvs = this.player.canvas;
-			const scale = this.player.getCameraScale(tick);
-			const elapsed = time - this.startTime;
-			if (elapsed < 0 || elapsed > this.duration) return;
+			// 打击特效独立于谱面根节点，保留显示缩放，不随谱面镜头变焦。
+			const scale = this.player.scale;
+			let elapsed = time - this.startTime;
+			if (elapsed < 0) {
+				// 拍数和秒数往返会留下一点浮点误差，只有贴近零的负值算作首帧。
+				const slack = 2 * Number.EPSILON * Math.max(1, Math.abs(time), Math.abs(this.startTime));
+				if (!Number.isFinite(elapsed) || elapsed < -slack) return;
+				elapsed = 0;
+			}
+			if (elapsed > this.duration) return;
 
-			const particleTime = elapsed / HITFX_PARTICLE_LIFETIME;
-			if (!this.isBad && particleTime >= 0 && particleTime <= 1) {
-				this.drawParticles(ctx, cvs, scale, particleTime);
-				if (this.riztimeCircles) {
-					this.drawRiztimeCircles(ctx, cvs, scale, particleTime);
-				}
+			const color = this.isBad ? BAD_HITFX_COLOR : (liveColor ?? this.player.getThemeColor(tick, 2));
+			if (this.baseParticles && elapsed + HITFX_PARTICLE_TIME_EPSILON >= HITFX_PARTICLE_INTERVAL &&
+				elapsed < HITFX_PARTICLE_COUNT * HITFX_PARTICLE_INTERVAL + HITFX_PARTICLE_LIFETIME) {
+				this.drawParticles(ctx, cvs, scale, elapsed, color);
+			}
+			if (this.perfectSpray) {
+				this.drawPerfectSpray(ctx, cvs, elapsed, tick);
 			}
 
-			this.drawSprite(ctx, cvs, scale, elapsed);
+			this.drawSprite(ctx, cvs, scale, elapsed, color);
 		}
 
-		drawSprite(ctx, cvs, scale, elapsed) {
-			const spriteSize = (this.isBad ? BAD_HITFX_SIZE_PX : HITFX_SIZE_PX)
-				* scale * (cvs.width / 360);
+		drawSprite(ctx, cvs, scale, elapsed, color) {
+			// 效果池是独立的世界节点：以正交相机高度投影，不吃谱面宽高比或镜头缩放。
+			const prefabScale = this.isBad ? BAD_HITFX_PREFAB_SCALE : HITFX_PREFAB_SCALE;
+			const spriteSize = HITFX_SPRITE_WORLD_SIZE * prefabScale * (cvs.height / CAMERA_HEIGHT) * scale;
 			const frame = Math.min(
 				HITFX_FRAME_LAST,
 				HITFX_FRAME_FIRST + Math.floor(elapsed * HITFX_FPS)
 			);
 
 			ctx.save();
-			ctx.globalAlpha = (this.color.a === undefined ? 255 : this.color.a) / 255;
+			ctx.globalAlpha = (color.a ?? 255) / 255;
 			if (this.player.texReady('HitFX')) {
-				const tinted = tintAtlasFrame(this.player.textures.HitFX, frame, this.color);
+				const tinted = tintAtlasFrame(this.player.textures.HitFX, frame, color);
 				ctx.drawImage(tinted, this.x - spriteSize / 2, -spriteSize / 2, spriteSize, spriteSize);
 			} else {
-				// 图集尚未加载完成时，保留一个小型后备图形以保证可见
-				const progress = Math.min(1, elapsed / this.duration);
-				ctx.strokeStyle = this.colorStr;
-				ctx.lineWidth = Math.max(1, 8 * (1 - progress) * scale * (cvs.width / 360));
+				// 图集还在加载时，先显示一个小的备用效果。
+				const progress = Math.min(1, elapsed / HITFX_FALLBACK_ANIMATION_DURATION);
+				// 备用圆环的笔触颜色已含 alpha，不再通过画布透明度重复乘一次。
+				ctx.globalAlpha = 1;
+				ctx.strokeStyle = getRGBAString(color);
+				ctx.lineWidth = Math.max(1, spriteSize * (1 - progress) / 12);
 				ctx.beginPath();
 				ctx.arc(
 					this.x,
@@ -3639,61 +6565,68 @@
 			ctx.restore();
 		}
 
-		drawParticles(ctx, cvs, scale, t) {
-			const easePos = getEaseFunc(11)(t);
-			const easeFade = getEaseFunc(10)(t);
-
-			for (const block of this.blocks) {
-				const angle = block.angle * Math.PI / 180;
-				const particleRadius = (block.size / 2) * scale * (cvs.width / 360) * (1 - easeFade);
-				const distance = easePos * 80 * scale * (cvs.width / 360);
-
-				const px = this.x + distance * Math.cos(angle);
-				const py = distance * Math.sin(angle);
-				const alpha = 1 - easeFade;
-
-				ctx.save();
-				ctx.globalAlpha = alpha;
-				ctx.fillStyle = this.colorStr;
-				ctx.beginPath();
-				ctx.arc(px, py, Math.max(1, particleRadius), 0, Math.PI * 2);
-				ctx.fill();
-				ctx.restore();
-			}
-		}
-
-		drawRiztimeCircles(ctx, cvs, scale, t) {
-			const posT = Math.min(1, t * 0.6);
-			const easePos = getEaseFunc(11)(posT);
-			const easeFade = getEaseFunc(10)(Math.min(1, t * 0.9));
-
-			for (const circle of this.riztimeCircles) {
-				const size = circle.size * scale * (cvs.width / 360);
-				const upwardOffset = easePos * circle.offset * scale * (cvs.width / 360);
-				const horizontalOffset = circle.offsetX * scale * (cvs.width / 360);
-				const x = this.x + horizontalOffset;
-				const y = -upwardOffset;
-
-				const currentSize = size * (1 - easeFade);
-				let alpha = 1 - easeFade;
-				alpha *= this.player.getEdgeFadeAlpha(y);
-
-				if (currentSize > 0 && alpha > 0) {
-					const colorWithAlpha = {
-						r: this.color.r,
-						g: this.color.g,
-						b: this.color.b,
-						a: Math.round(this.color.a * alpha)
-					};
-
-					ctx.save();
-					ctx.fillStyle = getRGBAString(colorWithAlpha);
+		drawParticles(ctx, cvs, scale, elapsed, color) {
+			const themeAlpha = (color.a ?? 255) / 255;
+			if (themeAlpha <= 0) return;
+			// 普通和 MaxPerfect 的公共粒子继承同一个 1.55：距离和直径都按世界单位投影。
+			const unit = (cvs.height / CAMERA_HEIGHT) * HITFX_PREFAB_SCALE * scale;
+			const tex = this.player.texReady('Circle') ? this.player.textures.Circle : null;
+			const raster = HITFX_PARTICLE_TINT_SIZE;
+			let tinted;
+			ctx.save();
+			if (!tex) ctx.fillStyle = `rgb(${color.r||0},${color.g||0},${color.b||0})`;
+			for (const particle of this.baseParticles) {
+				const age = elapsed - particle.delay;
+				if (age < -HITFX_PARTICLE_TIME_EPSILON || age >= HITFX_PARTICLE_LIFETIME - HITFX_PARTICLE_TIME_EPSILON) continue;
+				const progress = Math.max(0, age / HITFX_PARTICLE_LIFETIME);
+				const distance = (particle.startRadius + baseParticleTravel(baseFlightReference[particle.flightPhase], age, particle.launchSpeed)) * unit;
+				const x = this.x + distance * particle.dx;
+				const y = distance * particle.dy;
+				const d = particle.diameter * unit * baseParticleSize(progress);
+				if (d <= 0) continue;
+				ctx.globalAlpha = themeAlpha * Math.min(1, (1 - progress) / (1 - HITFX_PARTICLE_FADE_HOLD));
+				if (tex) {
+					tinted ??= tintHitRegion(tex, 0, 0, tex.naturalWidth, tex.naturalHeight, raster, color);
+					ctx.drawImage(tinted, 0, 0, raster, raster, x - d / 2, y - d / 2, d, d);
+				} else {
 					ctx.beginPath();
-					ctx.arc(x, y, Math.max(1, currentSize / 2), 0, Math.PI * 2);
+					ctx.arc(x, y, d / 2, 0, Math.PI * 2);
 					ctx.fill();
-					ctx.restore();
 				}
 			}
+			ctx.restore();
+		}
+
+		drawPerfectSpray(ctx, cvs, elapsed, tick) {
+			const pixelsPerUnit = cvs.height / CAMERA_HEIGHT * PERFECT_SPRAY_SCALE;
+			ctx.save();
+			ctx.fillStyle = getRGBAString(this.player.getThemeColor(tick, 2));
+			for (const particle of this.perfectSpray) {
+				const progress = (elapsed - particle.delay) / PERFECT_PARTICLE_LIFETIME;
+				if (progress < 0 || progress >= 1) continue;
+				const sample = progress * PERFECT_TRAVEL_SAMPLES;
+				const index = Math.floor(sample);
+				const travel = perfectTravel[index]
+					+ (sample - index) * (perfectTravel[index + 1] - perfectTravel[index]);
+				const distance = (particle.startRadius + particle.speed * PERFECT_PARTICLE_LIFETIME * travel) * pixelsPerUnit;
+
+				// 粒子生命的前半段，大小和 alpha 都保持不变。
+				const sizeProgress = Math.max(0, (progress - 0.5004164) / (1 - 0.5004164));
+				const square = sizeProgress * sizeProgress;
+				const size = Math.max(0, 1 + square * (2 * sizeProgress - 3)
+					- square * (sizeProgress - 1) * 4.257264 * (1 - 0.5004164));
+				ctx.globalAlpha = Math.min(1, 2 * (1 - progress));
+				ctx.beginPath();
+				ctx.arc(
+					this.x + particle.xDirection * distance,
+					particle.yDirection * distance,
+					Math.max(0.5, size * particle.diameter * pixelsPerUnit / 2),
+					0,
+					Math.PI * 2
+				);
+				ctx.fill();
+			}
+			ctx.restore();
 		}
 	}
 
@@ -3711,14 +6644,14 @@
 		});
 	}
 
-	// DOM 就绪时初始化
+	// DOM 就绪后初始化
 	if (document.readyState === 'loading') {
 		document.addEventListener('DOMContentLoaded', initAllPlayers);
 	} else {
 		initAllPlayers();
 	}
 
-	// 挂接到 MediaWiki 的内容加载流程
+	// 接入 MediaWiki 的内容加载钩子
 	if (typeof mw !== 'undefined' && mw.hook) {
 		mw.hook('wikipage.content').add(function($content) {
 			$content.find('.rizplayer-container').each(function() {

@@ -86,7 +86,9 @@ td.rizplayer-diff-bar {
 /* Locked state */
 .rizplayer-container.locked .rizplayer-controls-wrapper {
 	opacity: 0 !important;
+	visibility: hidden !important;
 	pointer-events: none !important;
+	transition: none;
 }
 
 .rizplayer-container.locked .rizplayer-canvas {
@@ -196,6 +198,86 @@ td.rizplayer-diff-bar {
 	max-height: none;
 }
 
+.rizplayer-chart-swipe-surface {
+	position: absolute;
+	z-index: 1;
+	display: none;
+	touch-action: pan-y pinch-zoom;
+}
+
+.rizplayer-container.playing:not(.locked) .rizplayer-chart-swipe-surface:not([hidden]) {
+	display: block;
+}
+
+/* Only a confirmed mobile fullscreen chart owns vertical drags. Preserve native pinch-zoom. */
+.rizplayer-container.rizplayer-owned-fullscreen .rizplayer-chart-swipe-surface.vertical {
+	touch-action: pinch-zoom;
+}
+
+.rizplayer-gesture-dim {
+	position: absolute;
+	z-index: 0;
+	pointer-events: none;
+	background: #000;
+	opacity: 0;
+	display: none;
+}
+
+.rizplayer-container.playing.rizplayer-owned-fullscreen .rizplayer-gesture-dim.dimmed {
+	display: block;
+}
+
+.rizplayer-gesture-hud {
+	position: absolute;
+	z-index: 9;
+	top: 50%;
+	left: max(30px, calc(env(safe-area-inset-left, 0px) + 8px));
+	transform: translateY(-50%);
+	display: none;
+	padding: 7px 9px;
+	color: #fff;
+	background: rgba(14, 17, 23, .93);
+	border: 1px solid rgba(255, 255, 255, .55);
+	border-radius: 7px;
+	font-size: 12px;
+	line-height: 1.25;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	pointer-events: none;
+	opacity: 0;
+	transition: opacity 120ms ease-out;
+}
+
+.rizplayer-container.playing.rizplayer-owned-fullscreen:not(.locked) .rizplayer-gesture-hud {
+	display: block;
+}
+
+.rizplayer-gesture-hud.right {
+	left: auto;
+	right: max(30px, calc(env(safe-area-inset-right, 0px) + 8px));
+}
+
+.rizplayer-gesture-hud.show { opacity: 1; }
+
+.rizplayer-gesture-meter {
+	height: 3px;
+	margin-top: 5px;
+	border-radius: 3px;
+	background: #777;
+}
+
+.rizplayer-gesture-meter i {
+	display: block;
+	height: 100%;
+	width: var(--rizplayer-level, 100%);
+	border-radius: inherit;
+	background: #fff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.rizplayer-gesture-hud { transition: none; }
+}
+
 /* ==================== Overlay ==================== */
 .rizplayer-overlay {
 	position: absolute;
@@ -287,32 +369,45 @@ td.rizplayer-diff-bar {
 	background: linear-gradient(0deg, rgba(0, 0, 0, 0.7) 0%, transparent 100%);
 	padding-top: 40px;
 	opacity: 0;
+	visibility: hidden;
 	pointer-events: none;
-	transition: opacity 0.3s ease;
+	transition: opacity 160ms cubic-bezier(.2,.7,.2,1), visibility 0s linear 160ms;
 }
 
 /* Show controls when chart is loaded (playing or paused) */
 .rizplayer-container.playing .rizplayer-controls-wrapper,
 .rizplayer-container.paused .rizplayer-controls-wrapper {
 	opacity: 1;
+	visibility: visible;
 	pointer-events: auto;
+	transition-delay: 0s;
 }
 
 /* Auto-hide when actively playing */
 .rizplayer-container.playing:not(.paused) .rizplayer-controls-wrapper {
 	opacity: 0;
+	visibility: hidden;
 	pointer-events: none;
+	transition-delay: 0s, 160ms;
 }
 
 .rizplayer-container.playing:not(.paused).show-controls .rizplayer-controls-wrapper {
 	opacity: 1;
+	visibility: visible;
 	pointer-events: auto;
+	transition-delay: 0s;
 }
 
 @media (hover: hover) {
 	.rizplayer-controls-wrapper:hover {
 		opacity: 1;
 		pointer-events: auto;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.rizplayer-container .rizplayer-controls-wrapper {
+		transition: none;
 	}
 }
 
@@ -445,7 +540,7 @@ td.rizplayer-diff-bar {
 
 .rizplayer-mixer-group.open .rizplayer-mixer-panel {
 	opacity: 1;
-	visibility: visible;
+	visibility: inherit;
 }
 
 .rizplayer-mixer-row {
@@ -525,7 +620,7 @@ td.rizplayer-diff-bar {
 
 .rizplayer-drawer-group.open .rizplayer-drawer-panel {
 	opacity: 1;
-	visibility: visible;
+	visibility: inherit;
 }
 
 /* Anomaly toggle button */
@@ -683,11 +778,15 @@ td.rizplayer-diff-bar {
 	}
 
 	.rizplayer-controls {
-		padding: 4px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+		padding: 4px 8px 8px;
 	}
 
 	.rizplayer-controls-wrapper {
 		left: 0;
+	}
+
+	/* Only player fullscreen needs the device bottom inset. */
+	.rizplayer-container:is(:fullscreen, :-webkit-full-screen) > .rizplayer-controls-wrapper {
 		padding-bottom: env(safe-area-inset-bottom, 0px);
 	}
 
@@ -1130,4 +1229,59 @@ td.rizplayer-diff-bar {
 	display: flex;
 	align-items: center;
 	gap: 12px;
+}
+
+/* Scoped to the actual chart canvas while its owning fullscreen player is locked. */
+canvas.rizplayer-locked-fullscreen-surface {
+	-webkit-touch-callout: none;
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+/* 预览帧率：沿用设置面板的深色控件，保留系统下拉菜单。 */
+.rizplayer-drawer-panel .rizplayer-preview-fps-setting {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px 12px;
+	margin-top: 8px;
+	padding-top: 8px;
+	border-top: 1px solid rgba(255, 255, 255, 0.10);
+	color: rgba(255, 255, 255, 0.88);
+	font-size: 0.82em;
+	line-height: 1.35;
+}
+
+.rizplayer-drawer-panel .rizplayer-preview-fps {
+	box-sizing: border-box;
+	min-height: 44px;
+	min-width: 108px;
+	max-width: 100%;
+	margin-inline-start: auto;
+	padding: 6px 10px;
+	border: 1px solid #78618d;
+	border-radius: 7px;
+	background-color: #292330;
+	color: #f0dcff;
+	color-scheme: dark;
+	font: inherit;
+	font-weight: 700;
+	cursor: pointer;
+}
+
+.rizplayer-drawer-panel .rizplayer-preview-fps option {
+	background-color: #292330;
+	color: #f7f0fc;
+}
+
+.rizplayer-drawer-panel .rizplayer-preview-fps:focus-visible {
+	outline: 2px solid #d3a5ff;
+	outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+	.rizplayer-drawer-panel .rizplayer-preview-fps:focus-visible {
+		outline-color: Highlight;
+	}
 }
