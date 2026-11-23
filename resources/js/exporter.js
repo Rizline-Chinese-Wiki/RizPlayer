@@ -1321,7 +1321,7 @@
 							<h3 class="rizplayer-export-completion-title" tabindex="-1">导出完成</h3>
 							<p class="rizplayer-export-completion-name"></p>
 							<p class="rizplayer-export-completion-tip" role="status"></p>
-							<video class="rizplayer-export-completion-video" aria-label="导出视频预览" controls playsinline preload="metadata" hidden></video>
+							<video class="rizplayer-export-completion-video" aria-label="导出视频预览" controls playsinline preload="auto" hidden></video>
 						</section>
 						<div class="rizplayer-export-settings">
 						<div class="rizplayer-export-section">
@@ -1499,11 +1499,18 @@
 			dialog.querySelector('.rizplayer-export-start').addEventListener('click', () => this.startExport());
 			dialog.querySelector('.rizplayer-export-open').addEventListener('click', () => this.openExportedVideo());
 			const preview = dialog.querySelector('.rizplayer-export-completion-video');
+			const revealPreview = () => {
+				if (!this.isCurrentExportPreview(preview) || preview.readyState < 2 || preview.error) return;
+				this.cancelExportPreviewTimer();
+				preview.hidden = false;
+				dialog.querySelector('.rizplayer-export-open').disabled = false;
+				dialog.querySelector('.rizplayer-export-completion-tip').textContent = '正在预览已保存的视频。';
+			};
+			preview.addEventListener('loadeddata', revealPreview);
+			preview.addEventListener('canplay', revealPreview);
 			preview.addEventListener('error', () => {
-				if (!this._exportCompletion || !this._exportPreviewUrl ||
-					preview.getAttribute('src') !== this._exportPreviewUrl || !preview.error) return;
-				dialog.querySelector('.rizplayer-export-completion-tip').textContent =
-					'浏览器无法播放预览，视频已保存。请在保存位置用本机播放器打开。';
+				if (!this.isCurrentExportPreview(preview) || !preview.error) return;
+				this.showExportPreviewFallback(dialog, preview, '浏览器无法播放这个视频的网页预览。');
 			});
 			dialog.querySelector('.rizplayer-export-brightness').addEventListener('input', () => this.updateExportBrightnessText(dialog));
 
@@ -3210,7 +3217,9 @@
 			dialog.querySelector('.rizplayer-export-progress').style.display = 'none';
 			dialog.querySelector('.rizplayer-export-start').hidden = true;
 			dialog.querySelector('.rizplayer-export-cancel').textContent = '关闭';
-			dialog.querySelector('.rizplayer-export-open').hidden = typeof output.handle?.getFile !== 'function';
+			const openButton = dialog.querySelector('.rizplayer-export-open');
+			openButton.hidden = typeof output.handle?.getFile !== 'function';
+			openButton.disabled = false;
 			dialog.querySelector('.rizplayer-export-completion-name').textContent = output.name;
 			dialog.querySelector('.rizplayer-export-completion-tip').textContent = output.handle
 				? '视频已保存到你选择的位置。'
@@ -3225,8 +3234,8 @@
 			const button = dialog.querySelector('.rizplayer-export-open');
 			const preview = dialog.querySelector('.rizplayer-export-completion-video');
 			const tip = dialog.querySelector('.rizplayer-export-completion-tip');
-			if (button.disabled) return;
-			if (this._exportPreviewUrl && !preview.error) {
+			if (button.hidden || button.disabled) return;
+			if (this._exportPreviewUrl) {
 				preview.focus({ preventScroll: true });
 				return;
 			}
@@ -3236,25 +3245,55 @@
 				const savedFile = await output.handle.getFile();
 				// 关闭或再次导出后，不显示前一次异步打开的结果。
 				if (this._exportCompletion !== output) return;
-				this.releaseExportPreview(preview);
-				this._exportPreviewUrl = URL.createObjectURL(savedFile);
-				preview.src = this._exportPreviewUrl;
-				preview.hidden = false;
-				tip.textContent = '正在预览已保存的视频。';
-				preview.focus({ preventScroll: true });
-				try { preview.play()?.catch(() => {}); } catch (_) {}
+				// 部分系统提供的文件没有媒体类型；只规范预览的 Blob 类型，不更改保存文件。
+				const mp4 = savedFile.type === 'video/mp4' ? savedFile : savedFile.slice(0, savedFile.size, 'video/mp4');
+				const url = this._exportPreviewUrl = URL.createObjectURL(mp4);
+				preview.src = url;
+				this._exportPreviewTimer = setTimeout(() => {
+					if (this.isCurrentExportPreview(preview, url) && preview.hidden) {
+						this.showExportPreviewFallback(dialog, preview, '网页预览未能载入。');
+					}
+				}, 20000);
+				const onPlaybackError = error => {
+					if (error?.name === 'NotSupportedError' && this.isCurrentExportPreview(preview, url)) {
+						this.showExportPreviewFallback(dialog, preview, '浏览器无法播放这个视频的网页预览。');
+					}
+				};
+				try { preview.play()?.catch(onPlaybackError); } catch (error) { onPlaybackError(error); }
 			} catch (_) {
 				if (this._exportCompletion === output) {
-					tip.textContent = '无法读取保存的文件。请在你选择的保存位置打开视频。';
+					this.showExportPreviewFallback(dialog, preview, '浏览器无法读取刚保存的文件。');
 				}
-			} finally {
-				if (this._exportCompletion === output) button.disabled = false;
 			}
 		}
 
+		isCurrentExportPreview(preview, url = this._exportPreviewUrl) {
+			return !!(this._exportCompletion && url && this._exportPreviewUrl === url &&
+				preview.getAttribute('src') === url);
+		}
+
+		showExportPreviewFallback(dialog, preview, message) {
+			const openButton = dialog.querySelector('.rizplayer-export-open');
+			const shouldMoveFocus = document.activeElement === openButton || document.activeElement === preview;
+			openButton.hidden = true;
+			openButton.disabled = false;
+			this.releaseExportPreview(preview);
+			dialog.querySelector('.rizplayer-export-completion-tip').textContent =
+				message + '视频已保存。请打开系统的「文件」应用，到刚才选的保存位置打开上方文件。';
+			if (shouldMoveFocus) dialog.querySelector('.rizplayer-export-cancel').focus({ preventScroll: true });
+		}
+
+		cancelExportPreviewTimer() {
+			if (this._exportPreviewTimer == null) return;
+			clearTimeout(this._exportPreviewTimer);
+			this._exportPreviewTimer = null;
+		}
+
 		releaseExportPreview(preview) {
+			this.cancelExportPreviewTimer();
 			const url = this._exportPreviewUrl;
 			this._exportPreviewUrl = null;
+			preview.hidden = true;
 			if (!url) return;
 			preview.pause();
 			preview.removeAttribute('src');
