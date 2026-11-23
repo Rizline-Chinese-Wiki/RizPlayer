@@ -1628,6 +1628,7 @@
 			this.setRatio(this.ratio);
 			this.bindInlineControlsLayout();
 			this.bindControlsFocusRetention();
+			this.bindPreviewBrightnessSetting();
 			this.bindSongProgress();
 			this.bindCustomRatioSetting();
 			this.bindPreviewFpsSetting();
@@ -2081,7 +2082,8 @@
 			this.canvas.style.setProperty('-webkit-tap-highlight-color', 'transparent');
 
 			const DOUBLE_MS = 300, MAX_CONTACT_MS = 400;
-			const onPicture = event => event.target === this.stage || event.target === this.canvas || event.target === swipe;
+			const onPicture = event => event.target === this.stage || event.target === this.canvas || event.target === swipe ||
+				(this._watchControlsAtEnd && event.target === this.overlay);
 			let contact = null, pending = null, timer = null;
 			const clearSingle = () => {
 				const previous = pending;
@@ -2108,7 +2110,14 @@
 			const stillCurrent = tap => !this.exportMode && !this.isLocked && this.isPlaying === tap.playing &&
 				this.isPaused === tap.paused && this.getFullscreenOwner() === tap.fullscreen;
 			const single = tap => {
-				if (!stillCurrent(tap) || !this.isPlaying || this._progressScrub) return;
+				if (!stillCurrent(tap) || this._progressScrub) return;
+				if (!this.isPlaying) {
+					if (this._watchControlsAtEnd && tap.type === 'touch') {
+						if (this.controlsVisible) this.hideControls();
+						else this.showControls();
+					}
+					return;
+				}
 				if (tap.type === 'mouse' && tap.trusted && (!tap.fullscreen || tap.fullscreen === this.container)) {
 					this.togglePause();
 					return;
@@ -2250,11 +2259,7 @@
 			surface.setAttribute('aria-hidden', 'true');
 			this.stage.appendChild(surface);
 			this._chartSwipeSurface = surface;
-			const scrim = document.createElement('div');
-			scrim.className = 'rizplayer-gesture-dim';
-			scrim.setAttribute('aria-hidden', 'true');
-			this.stage.appendChild(scrim);
-			this._gestureScrim = scrim;
+			this.ensurePreviewBrightnessScrim();
 
 			const hud = document.createElement('div');
 			hud.className = 'rizplayer-gesture-hud';
@@ -2267,6 +2272,16 @@
 			hud.appendChild(meter);
 			this.stage.appendChild(hud);
 			this._gestureHud = { hud, label, meter };
+			return surface;
+		}
+
+		ensurePreviewBrightnessScrim() {
+			if (this._gestureScrim || !this.stage) return this._gestureScrim;
+			const scrim = document.createElement('div');
+			scrim.className = 'rizplayer-gesture-dim';
+			scrim.setAttribute('aria-hidden', 'true');
+			this.stage.appendChild(scrim);
+			this._gestureScrim = scrim;
 
 			const schedule = () => this.scheduleChartSwipeLayout();
 			if (typeof ResizeObserver === 'function') {
@@ -2278,11 +2293,11 @@
 			window.visualViewport?.addEventListener('resize', schedule, { passive: true });
 			window.visualViewport?.addEventListener('scroll', schedule, { passive: true });
 			schedule();
-			return surface;
+			return scrim;
 		}
 
 		scheduleChartSwipeLayout() {
-			if (!this._chartSwipeSurface || this._chartSwipeFrame != null) return;
+			if ((!this._chartSwipeSurface && !this._gestureScrim) || this._chartSwipeFrame != null) return;
 			this._chartSwipeFrame = requestAnimationFrame(() => {
 				this._chartSwipeFrame = null;
 				this.layoutChartSwipeSurface();
@@ -2306,6 +2321,21 @@
 				const center = Math.min(w, h * this.gameCanvas.width / this.gameCanvas.height);
 				x += (w - center) / 2; w = center;
 			}
+			const originX = stage.left + (this.stage.clientLeft || 0), originY = stage.top + (this.stage.clientTop || 0);
+			const position = (el, left, top, width, height) => {
+				for (const [key, v] of Object.entries({ left: left - originX, top: top - originY, width, height })) {
+					const px = Math.round(v * 100) / 100 + 'px';
+					if (el.style[key] !== px) el.style[key] = px;
+				}
+			};
+			const scrim = this._gestureScrim;
+			if (scrim) {
+				const hasBox = w > 0 && h > 0;
+				if (hasBox) position(scrim, x, y, w, h);
+				const display = hasBox && this._gestureBrightness < 1 ? 'block' : 'none';
+				if (scrim.style.display !== display) scrim.style.display = display;
+			}
+			if (!surface) return;
 			const [safeTop, safeRight, safeBottom, safeLeft] = this.readCustomSafeArea();
 			const vertical = this.isOwnedFullscreen() && this.isCoarseInputDevice() &&
 				window.CSS.supports('touch-action', 'pinch-zoom');
@@ -2328,15 +2358,57 @@
 			this._chartSwipeLevelHeight = h;
 			surface.classList.toggle('vertical', withLevels);
 			surface.hidden = !enabled;
-			const originX = stage.left + (this.stage.clientLeft || 0), originY = stage.top + (this.stage.clientTop || 0);
-			const position = (el, left, top, width, height) => {
-				for (const [key, v] of Object.entries({ left: left - originX, top: top - originY, width, height })) {
-					const px = Math.round(v * 100) / 100 + 'px';
-					if (el.style[key] !== px) el.style[key] = px;
-				}
-			};
 			if (enabled) position(surface, left, top, right - left, bottom - top);
-			if (vertical && w > 0 && h > 0) position(this._gestureScrim, x, y, w, h);
+		}
+
+		bindPreviewBrightnessSetting() {
+			const panel = this.container.querySelector('.rizplayer-drawer-panel');
+			if (!panel || !this.stage) return;
+			const doc = this.container.ownerDocument;
+			const row = doc.createElement('div'), label = doc.createElement('span');
+			const input = doc.createElement('input'), result = doc.createElement('span');
+			row.className = 'rizplayer-mixer-row rizplayer-brightness-setting';
+			label.textContent = '亮度';
+			input.type = 'range';
+			input.className = 'rizplayer-brightness-slider';
+			input.min = '30';
+			input.max = '100';
+			input.step = '1';
+			input.setAttribute('aria-label', '谱面亮度');
+			input.title = '只调节谱面预览，不改变系统亮度或导出的画面。';
+			result.className = 'rizplayer-mixer-val';
+			this._previewBrightnessSetting = { input, result };
+			row.append(label, input, result);
+			const previous = panel.querySelector('.rizplayer-rate-slider')?.closest('.rizplayer-mixer-row') ||
+				panel.querySelector('.rizplayer-speed-slider')?.closest('.rizplayer-mixer-row');
+			if (previous) previous.after(row);
+			else panel.appendChild(row);
+			input.addEventListener('input', () => { if (!this.isLocked) this.setPreviewBrightness(input.value); });
+			this.setPreviewBrightness(Math.round(100 * (this._gestureBrightness ?? 1)));
+		}
+
+		setPreviewBrightness(percent) {
+			const numeric = Number(percent);
+			if (!Number.isFinite(numeric)) return Math.round(100 * (this._gestureBrightness ?? 1));
+			const level = Math.round(Math.max(30, Math.min(100, numeric)));
+			this._gestureBrightness = level / 100;
+			const setting = this._previewBrightnessSetting;
+			if (setting) {
+				const text = level + '%';
+				if (setting.input.value !== String(level)) setting.input.value = String(level);
+				if (setting.input.getAttribute('aria-valuetext') !== text) setting.input.setAttribute('aria-valuetext', text);
+				if (setting.result.textContent !== text) setting.result.textContent = text;
+			}
+			const scrim = this._gestureScrim || (level < 100 && this.ensurePreviewBrightnessScrim());
+			if (scrim) {
+				scrim.style.opacity = ((100 - level) / 100).toString();
+				scrim.classList.toggle('dimmed', level < 100);
+				if (level === 100) scrim.style.display = 'none';
+				else if (scrim.style.width && scrim.style.height) scrim.style.display = 'block';
+				// Geometry follows the active chart independently of touch gesture eligibility.
+				this.scheduleChartSwipeLayout();
+			}
+			return level;
 		}
 
 		previewGestureLevel(tap, event) {
@@ -2347,9 +2419,7 @@
 			tap.lastLevel = percent;
 			const value = percent / 100;
 			if (tap.level === 'brightness') {
-				this._gestureBrightness = value;
-				this._gestureScrim.style.opacity = ((100 - percent) / 100).toString();
-				this._gestureScrim.classList.toggle('dimmed', percent < 100);
+				this.setPreviewBrightness(percent);
 			} else {
 				tap.volumeUnsupported = !this.adjustMasterVolume(value - this.masterVolume, true);
 			}
@@ -2860,9 +2930,10 @@
 			}
 		}
 
-		start() {
+		start({ preserveControls = false } = {}) {
 			if (this._progressScrub || this._watchPhase) return;
 			if (this.watchUsesTimeline() && this.pauseTime >= this.audioDuration) return;
+			this._watchControlsAtEnd = false;
 			const ticket = this._watchPlaybackTicket = { chart: this.chart };
 			this.resetPreviewFrameClock();
 
@@ -2919,7 +2990,8 @@
 			// 添加 playing 类，启用控制栏自动收起
 			this.container.classList.add('playing');
 			this.container.classList.remove('paused');
-			this.showControls(); // 初始显示控制栏，之后自动收起
+			if (preserveControls) this.carryWatchControls();
+			else this.showControls();
 			this.updateSongProgress(this.pauseTime);
 			this.updateWatchMarkers();
 
@@ -4082,8 +4154,8 @@
 
 			// 保持遮盖层隐藏，从头播放
 			this.overlay.classList.add('hidden');
-			if (!skipWatchIntro && this.beginWatchPhase('intro')) return;
-			this.start();
+			if (!skipWatchIntro && this.beginWatchPhase('intro', { showControls: true })) return;
+			this.start({ preserveControls: skipWatchIntro });
 		}
 
 		seekTo(time) {
@@ -4152,7 +4224,7 @@
 			}
 		}
 
-		stop(reachedEnd = false) {
+		stop(reachedEnd = false, preserveWatchControls = false) {
 			this.cancelWatchPhase();
 			this._watchPlaybackTicket = null;
 			this._watchIntroStarted = false;
@@ -4166,14 +4238,18 @@
 			this.updatePauseButton();
 			this._exitBuffering();
 
-			// 移除 playing 类，保留暂停状态，让控制栏继续显示。
+			this._watchControlsAtEnd = preserveWatchControls;
 			this.container.classList.remove('playing');
-			this.container.classList.add('paused');
-			this.container.classList.remove('show-controls');
-			if (this._controlsWrapper) this._controlsWrapper.inert = this.isLocked;
-
-			// 清除收起控制栏的定时器
-			this.clearControlsHideTimer();
+			if (preserveWatchControls) {
+				this.carryWatchControls();
+				this.container.classList.toggle('paused', this.controlsVisible);
+			} else {
+				// 手动停止等旧路径继续允许使用底栏。
+				this.container.classList.add('paused');
+				this.container.classList.remove('show-controls');
+				if (this._controlsWrapper) this._controlsWrapper.inert = this.isLocked;
+				this.clearControlsHideTimer();
+			}
 
 			if (this.useHtml5Audio && this.html5Audio) {
 				this.html5Audio.pause();
@@ -4685,6 +4761,7 @@
 
 		beginWatchPhase(type, options = {}) {
 			if (!this.watchOption(type) || !this.chart || !(this.audioDuration > 0)) return false;
+			this._watchControlsAtEnd = false;
 			this.prepareWatchMasks();
 			this.cancelWatchPhase();
 			this._watchFinished = false;
@@ -4728,7 +4805,8 @@
 			this.container.classList.add('playing');
 			this.container.classList.toggle('paused', this.isPaused);
 			this.updatePauseButton();
-			this.showControls();
+			if (options.showControls || this.isPaused) this.showControls();
+			else this.carryWatchControls();
 			this.updateNoteStatesForSeek(time);
 			this.render(time);
 			this.updateWatchMarkers();
@@ -4772,13 +4850,13 @@
 			this.cancelWatchPhase();
 			if (phase.type === 'outro') {
 				this._watchFinished = true;
-				this.stop(true);
+				this.stop(true, true);
 				return;
 			}
 			this.pauseTime = 0;
 			this.initRenderObjects();
 			this._watchIntroStarted = true;
-			if (!paused) this.start();
+			if (!paused) this.start({ preserveControls: true });
 			else this.updateWatchPlaybackProgress(0, true);
 		}
 
@@ -5567,17 +5645,14 @@
 				this.hideSongProgress();
 				return;
 			}
-			// 顶部进度条和底部信息用同一淡入曲线，但进度条只在正片开始后淡入。
-			const revealing = time < WATCH_HUD_REVEAL_DURATION && this.watchEligible();
-			const opacity = revealing ? String(watchInOutSine(time / WATCH_HUD_REVEAL_DURATION)) : '';
+			// 顶部进度条在正片开始后轻微滑落；淡入只用于底部信息。
 			let transform = '';
-			if (revealing && time < .9 && !window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+			if (time < .9 && this.watchEligible() && !window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
 				// 下滑越过目标 1.5px，再收回一次；只移动外轨，不干扰内层填充变换。
 				const offset = time < .55 ? -7 + 8.5 * watchInOutSine(time / .55) :
 					1.5 * (1 - watchInOutSine((time - .55) / .35));
 				transform = 'translateY(' + Math.round(offset * 100) / 100 + 'px)';
 			}
-			if (track.style.opacity !== opacity) track.style.opacity = opacity;
 			if (track.style.transform !== transform) track.style.transform = transform;
 			const fraction = Math.max(0, Math.min(1, time / this.audioDuration));
 			const ticks = Math.round(fraction * 10000);
@@ -6239,16 +6314,26 @@
 		/**
 		 * 显示控制栏并重置自动收起的时限
 		 */
+		carryWatchControls() {
+			// 自动切换沿用底栏的显隐和原有截止时间，不模拟一次用户输入。
+			this.syncPreviewCursor();
+			this.controlsVisible = !this.isLocked && this.container.classList.contains('show-controls');
+			if (this._controlsWrapper) this._controlsWrapper.inert = !this.controlsVisible;
+			if (!this.controlsVisible) this.clearControlsHideTimer();
+		}
+
 		showControls() {
 			this.syncPreviewCursor();
 			if (this.isLocked) return;
 			this.controlsVisible = true;
+			if (this._watchControlsAtEnd) this.container.classList.add('paused');
 			if (this._controlsWrapper) this._controlsWrapper.inert = false;
 			if (!this.container.classList.contains('show-controls')) {
 				this.container.classList.add('show-controls');
 				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
 			}
-			if (this.isPlaying && !this.isPaused && !this._progressScrub && !this._openControlPopup && !this._controlsKeyboardFocus?.()) {
+			if ((this.isPlaying || this._watchControlsAtEnd) && !this.isPaused &&
+				!this._progressScrub && !this._openControlPopup && !this._controlsKeyboardFocus?.()) {
 				// 鼠标移动只延长同一个截止时间，
 				// 不为每次高频事件新建定时器。
 				this._controlsHideAt = performance.now() + 3000;
@@ -6261,7 +6346,8 @@
 		scheduleControlsHide(delay) {
 			this.controlsHideTimeout = setTimeout(() => {
 				this.controlsHideTimeout = null;
-				if (this.isLocked || !this.isPlaying || this.isPaused || this._progressScrub || this._openControlPopup || this._controlsKeyboardFocus?.()) return;
+				if (this.isLocked || (!this.isPlaying && !this._watchControlsAtEnd) ||
+					this.isPaused || this._progressScrub || this._openControlPopup || this._controlsKeyboardFocus?.()) return;
 				const remaining = this._controlsHideAt - performance.now();
 				if (remaining > 0) this.scheduleControlsHide(remaining);
 				else this.hideControls();
@@ -6280,6 +6366,7 @@
 			if (this.isLocked || this._progressScrub || this._openControlPopup || this._controlsKeyboardFocus?.()) return;
 			this.clearControlsHideTimer();
 			this.controlsVisible = false;
+			if (this._watchControlsAtEnd) this.container.classList.remove('paused');
 			if (this._controlsWrapper) this._controlsWrapper.inert = true;
 			if (this.container.classList.contains('show-controls')) {
 				this.container.classList.remove('show-controls');
