@@ -4355,9 +4355,13 @@
 		bindWatchSettings() {
 			const panel = this.container.querySelector('.rizplayer-drawer-panel');
 			if (!panel || !this.isCoarseInputDevice()) return;
-			let preferences;
-			try { preferences = JSON.parse(window.localStorage?.getItem(WATCH_PREF) || '{}'); } catch (_) {}
 			const keys = { skip: '跳过片头片尾', mirror: '水平翻转', hud: '底部信息' };
+			const preferenceKeys = [...Object.keys(keys), 'loop'];
+			const explicitChoices = values => Object.fromEntries(preferenceKeys
+				.filter(key => typeof values?.[key] === 'boolean').map(key => [key, values[key]]));
+			const optionValue = key => key === 'hud' ? preferences.hud !== false : preferences[key] === true;
+			let preferences = {};
+			try { preferences = explicitChoices(JSON.parse(window.localStorage?.getItem(WATCH_PREF) || '{}')); } catch (_) {}
 			this._watchOptions = {};
 			const settings = document.createElement('details');
 			settings.className = 'riz-watch-settings';
@@ -4405,8 +4409,10 @@
 			if (typeof ResizeObserver === 'function') new ResizeObserver(onDrawer).observe(this.container);
 			const write = (input, key) => {
 				this._watchOptions[key] = input.checked;
-				try { window.localStorage?.setItem(WATCH_PREF, JSON.stringify(this._watchOptions)); } catch (_) {}
-				window.dispatchEvent(new CustomEvent(WATCH_PREF, { detail: { ...this._watchOptions } }));
+				// 保存明确选择，修改其他设置时不把默认值一起写入。
+				preferences[key] = input.checked;
+				try { window.localStorage?.setItem(WATCH_PREF, JSON.stringify(preferences)); } catch (_) {}
+				window.dispatchEvent(new CustomEvent(WATCH_PREF, { detail: { ...preferences } }));
 			};
 			const add = (key, text, parent) => {
 				const row = document.createElement('label'), input = document.createElement('input');
@@ -4414,7 +4420,7 @@
 				input.type = 'checkbox';
 				input.setAttribute('role', 'switch');
 				input.dataset.watchOption = key;
-				input.checked = this._watchOptions[key] = preferences?.[key] === true;
+				input.checked = this._watchOptions[key] = optionValue(key);
 				input.addEventListener('change', () => write(input, key));
 				const description = document.createElement('span');
 				description.textContent = text;
@@ -4431,9 +4437,10 @@
 			if (topSlot) top.before(topSlot);
 			this._watchSettings = { settings, submenu, loop, top, topSlot, title, panel, group };
 			const read = values => {
+				preferences = explicitChoices(values);
 				for (const input of [...submenu.querySelectorAll('[data-watch-option]'), loop.firstElementChild]) {
 					const key = input.dataset.watchOption;
-					this._watchOptions[key] = input.checked = values?.[key] === true;
+					this._watchOptions[key] = input.checked = optionValue(key);
 				}
 				this.syncWatchDisplay();
 			};
