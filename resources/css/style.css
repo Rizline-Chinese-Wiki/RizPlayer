@@ -1,3 +1,7 @@
+/**
+ * RizPlayer - BMV-style layout
+ */
+
 /* Font Face */
 @font-face {
 	font-family: "rizline";
@@ -20,7 +24,7 @@
 	border: 1px solid rgba(0, 0, 0, 0.05);
 }
 
-/* ==================== Table Layout ==================== */
+/* ==================== BMV Table Layout ==================== */
 .rizplayer-table {
 	width: 100%;
 	border-collapse: collapse;
@@ -623,7 +627,7 @@ td.rizplayer-diff-bar {
 	visibility: inherit;
 }
 
-/* Anomaly toggle button */
+/* Anomaly toggle button (simple flat button, reuses mixer row styles) */
 .rizplayer-anomaly-btn {
 	display: flex;
 	align-items: center;
@@ -736,7 +740,7 @@ td.rizplayer-diff-bar {
 		border-radius: 8px;
 	}
 
-	/* mobile: stack ratio cell above stage */
+	/* BMV mobile: stack ratio cell above stage */
 	.rizplayer-table tr:last-child {
 		display: flex;
 		flex-direction: column;
@@ -1341,10 +1345,10 @@ canvas.rizplayer-locked-fullscreen-surface {
 	max-width: 100%;
 	margin-inline-start: auto;
 	padding: 6px 10px;
-	border: 1px solid #78618d;
+	border: 1px solid #696969;
 	border-radius: 7px;
-	background-color: #292330;
-	color: #f0dcff;
+	background-color: #262626;
+	color: #ededed;
 	color-scheme: dark;
 	font: inherit;
 	font-weight: 700;
@@ -1352,12 +1356,12 @@ canvas.rizplayer-locked-fullscreen-surface {
 }
 
 .rizplayer-drawer-panel .rizplayer-preview-fps option {
-	background-color: #292330;
-	color: #f7f0fc;
+	background-color: #262626;
+	color: #f5f5f5;
 }
 
 .rizplayer-drawer-panel .rizplayer-preview-fps:focus-visible {
-	outline: 2px solid #d3a5ff;
+	outline: 2px solid #dedede;
 	outline-offset: 2px;
 }
 
@@ -1365,4 +1369,320 @@ canvas.rizplayer-locked-fullscreen-surface {
 	.rizplayer-drawer-panel .rizplayer-preview-fps:focus-visible {
 		outline-color: Highlight;
 	}
+}
+
+/* Secondary display settings. All selectors are local to the player UI. */
+.riz-watch-settings {
+	position: relative;
+	min-width: 0;
+}
+.riz-watch-settings > summary,
+.riz-watch-settings > button {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: .65rem;
+	width: 100%;
+	min-height: 36px;
+	text-align: left;
+	list-style: none;
+	cursor: pointer;
+}
+.riz-watch-settings > summary::-webkit-details-marker { display: none; }
+.riz-watch-settings > summary::after,
+.riz-watch-settings > .riz-watch-effects-trigger::after {
+	content: "";
+	width: .38rem;
+	height: .38rem;
+	flex: 0 0 auto;
+	border-block-start: 1.5px solid currentColor;
+	border-inline-end: 1.5px solid currentColor;
+	transform: rotate(45deg);
+	margin-inline: .2rem;
+	opacity: .72;
+}
+.riz-watch-settings[open] > summary::after,
+.riz-watch-settings > .riz-watch-effects-trigger[aria-expanded="true"]::after { transform: rotate(135deg); }
+.riz-watch-effects-panel {
+	display: grid;
+	gap: .12rem;
+	min-width: min(12rem, 100%);
+	border-inline-start: 1px solid currentColor;
+	padding: .18rem .45rem;
+	margin-inline-start: .4rem;
+}
+.riz-watch-effects-panel[hidden] { display: none; }
+.riz-watch-option {
+	display: flex;
+	align-items: center;
+	gap: .55rem;
+	min-height: 34px;
+	padding: .08rem .28rem;
+	border-radius: .35rem;
+	cursor: pointer;
+}
+.riz-watch-option:focus-within,
+.riz-watch-settings > summary:focus-visible,
+.riz-watch-settings > button:focus-visible {
+	outline: 2px solid currentColor;
+	outline-offset: 1px;
+}
+.riz-watch-option input { flex: 0 0 auto; margin: 0; accent-color: var(--riz-accent-color, auto); }
+@media (pointer: coarse) {
+	.riz-watch-option, .riz-watch-settings > summary, .riz-watch-settings > button { min-height: 44px; }
+}
+.riz-watch-markers {
+	position: absolute;
+	inset-inline: 0;
+	inset-block: 0;
+	pointer-events: none;
+}
+.riz-watch-markers :is(button, .riz-watch-marker) {
+	position: absolute;
+	left: var(--riz-marker-position, 0%);
+	top: 50%;
+	transform: translate(-50%, -50%);
+	width: 12px;
+	height: 20px;
+	border: 0;
+	border-radius: 3px;
+	background: transparent;
+	color: inherit;
+	padding: 0;
+	pointer-events: auto;
+	cursor: pointer;
+}
+.riz-watch-markers :is(button, .riz-watch-marker)::before {
+	content: "";
+	position: absolute;
+	top: 50%;
+	left: 50%;
+	width: 4px;
+	height: 4px;
+	border-radius: 50%;
+	background: currentColor;
+	box-shadow: 0 0 0 1px rgb(0 0 0 / 25%);
+	transform: translate(-50%, -50%);
+}
+.riz-watch-markers :is(button, .riz-watch-marker):focus-visible {
+	outline: 2px solid currentColor;
+	outline-offset: 1px;
+}
+
+.riz-watch-mirrored { scale: -1 1; }
+.riz-watch-markers[hidden], .riz-watch-marker[hidden], .riz-watch-option[hidden], .riz-watch-settings[hidden] { display: none; }
+.rizplayer-progress:has(.riz-watch-markers:not([hidden])) { position: relative; }
+.riz-watch-markers { inset-inline: 14px; }
+.riz-watch-marker:focus-visible::after, .riz-watch-marker:hover::after {
+	content: attr(aria-label); position: absolute; bottom: 100%; white-space: nowrap;
+	left: 50%; transform: translateX(-50%); background: #242424; color: #fff;
+	padding: 3px 5px; font-size: .75rem; border-radius: 3px;
+}
+.riz-watch-marker:first-child::after { left: 0; transform: none; }
+.riz-watch-marker:last-child:not(:first-child)::after { left: auto; right: 0; transform: none; }
+.rizplayer-drawer-panel:has(.riz-watch-settings[open]:not([hidden])) {
+	max-height: min(70vh, 420px); overflow-y: auto; overscroll-behavior: contain;
+}
+.riz-watch-marker { z-index: 1; }
+.riz-watch-hud, .riz-watch-overlay { z-index: 1; }
+.riz-watch-card-text, .riz-watch-hud {
+	font-family: "rizline", "Comfortaa", "Noto Sans SC", "Source Han Sans SC", sans-serif;
+	font-weight: 400;
+}
+.riz-watch-card-text { fill: #494949; }
+.riz-watch-effects-panel { max-height: min(290px, 52vh); overflow-y: auto; }
+.rizplayer-drawer-panel input[type="range"], .rizplayer-drawer-panel input[type="checkbox"] { accent-color: #767676; }
+
+.riz-watch-markers :is(button, .riz-watch-marker) { top: 0; transform: translate(-50%, -100%); width: 28px; height: 22px; }
+.riz-watch-markers :is(button, .riz-watch-marker)::before { top: auto; bottom: 2px; transform: translateX(-50%); }
+
+/* 手机播放器设置：版块独立滚动，旧版桌面面板不变。 */
+.rizplayer-drawer-panel:has(> .riz-watch-settings:not([hidden])) {
+	box-sizing: border-box;
+	inline-size: var(--riz-watch-drawer-width, min(272px, calc(100vw - 16px)));
+	max-block-size: var(--riz-watch-drawer-space, 58vh);
+	min-inline-size: 0;
+	overflow: auto;
+	overscroll-behavior: contain;
+	scrollbar-width: thin;
+	scrollbar-color: #6c7070 transparent;
+	right: var(--riz-watch-drawer-shift, 0px);
+	margin-bottom: 8px;
+	padding: 0 10px 6px;
+	border: 1px solid #454747;
+	border-radius: 11px;
+	background: #222424;
+	color: #f2f3f3;
+	transition-property: opacity, visibility;
+	color-scheme: dark;
+	font: 500 13px/1.35 system-ui, sans-serif;
+}
+.riz-watch-drawer-heading[hidden] { display: none; }
+.riz-watch-drawer-heading, .riz-watch-effects-heading {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	color: #fff;
+	background: #222424;
+	min-height: 41px;
+	padding: 0 3px;
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	font-weight: 700;
+}
+.riz-watch-effects-heading {
+	border-bottom: 1px solid #414545;
+	padding: 2px;
+}
+.riz-watch-effects-heading > button {
+	padding: 0 8px;
+	height: 36px;
+	border: 0;
+	border-radius: 6px;
+	background: #363939;
+	color: #f4f4f4;
+	font: inherit;
+	cursor: pointer;
+}
+.riz-watch-effects-heading > button:hover { background: #424747; }
+.riz-watch-effects-heading > button:focus-visible { outline: 2px solid #eeefef; }
+.rizplayer-drawer-panel:has(> .riz-watch-settings[open]:not([hidden])) > :not(.riz-watch-settings) {
+	display: none !important;
+}
+.rizplayer-drawer-panel > .riz-watch-settings[open] > summary {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	min-height: 0;
+	overflow: hidden;
+	clip-path: inset(50%);
+}
+.rizplayer-drawer-panel .riz-watch-effects-panel {
+	border: 0;
+	margin: 0;
+	padding: 0;
+	gap: 0;
+	min-width: 0;
+	max-height: none;
+	overflow: visible;
+}
+.rizplayer-drawer-panel:has(> .riz-watch-settings:not([hidden])) :is(
+	.rizplayer-fullscreen-mode-setting, .rizplayer-preview-fps-setting,
+	.rizplayer-custom-ratio-setting, .riz-watch-settings > summary
+) {
+	gap: 6px;
+	margin: 0;
+	padding: 0 4px;
+	min-height: 42px;
+	border: 0;
+	border-top: 1px solid #373939;
+	font: inherit;
+	white-space: nowrap;
+	flex-wrap: nowrap;
+}
+.rizplayer-drawer-panel:has(> .riz-watch-settings:not([hidden])) :is(
+	.rizplayer-fullscreen-mode-setting, .rizplayer-preview-fps-setting
+) {
+	display: grid;
+	grid-template-columns: max-content minmax(0, 1fr);
+}
+.rizplayer-drawer-panel:has(> .riz-watch-settings:not([hidden])) [hidden] { display: none; }
+.rizplayer-drawer-panel:has(> .riz-watch-settings:not([hidden])) select {
+	min-width: 0;
+	width: 100%;
+	height: 32px;
+	min-height: 32px;
+	margin: 0;
+	padding: 2px 5px;
+	border: 1px solid #545757;
+	border-radius: 6px;
+	background: #2f3232;
+	color: #f2f3f3;
+	font: inherit;
+}
+.rizplayer-drawer-panel :is(.riz-watch-option, .riz-watch-effects-panel .rizplayer-song-progress-setting) {
+	box-sizing: border-box;
+	display: grid !important;
+	grid-template-columns: minmax(0, 1fr) 36px;
+	align-items: center;
+	gap: 6px !important;
+	min-height: 42px !important;
+	padding: 0 4px;
+	border-radius: 0;
+	border-top: 1px solid #373939;
+	font: inherit;
+	white-space: nowrap;
+}
+.rizplayer-drawer-panel .riz-watch-option[hidden] { display: none !important; }
+.riz-watch-option > span, .riz-watch-effects-panel .rizplayer-song-progress-setting > span {
+	grid-column: 1;
+	grid-row: 1;
+}
+.rizplayer-drawer-panel :is(.riz-watch-option,.riz-watch-effects-panel .rizplayer-song-progress-setting) input[type="checkbox"] {
+	appearance: none;
+	grid-column: 2;
+	grid-row: 1;
+	display: block;
+	box-sizing: border-box;
+	width: 35px;
+	height: 20px;
+	margin: 0;
+	padding: 0;
+	border: 1px solid #656767;
+	border-radius: 99px;
+	background: radial-gradient(circle at 9px center, #d5d7d7 5px, transparent 5.7px), #303232;
+	cursor: pointer;
+}
+.rizplayer-drawer-panel :is(.riz-watch-option,.riz-watch-effects-panel .rizplayer-song-progress-setting) input[type="checkbox"]:checked {
+	border-color: #d0d2d2;
+	background: radial-gradient(circle at calc(100% - 8px) center, #272a2a 5px, transparent 5.7px), #e3e5e5;
+}
+.rizplayer-drawer-panel :is(.riz-watch-option,.riz-watch-effects-panel .rizplayer-song-progress-setting) input[type="checkbox"]:focus-visible {
+	outline: 2px solid #fff;
+	outline-offset: 2px;
+}
+@media (forced-colors: active) {
+	.rizplayer-drawer-panel :is(.riz-watch-option,.riz-watch-effects-panel .rizplayer-song-progress-setting) input[type="checkbox"] { appearance: auto; }
+}
+.riz-watch-markers {
+	inset: auto;
+	left: var(--riz-watch-markers-left, 20px);
+	width: var(--riz-watch-markers-width, calc(100% - 40px));
+	top: var(--riz-watch-markers-top, 50%);
+	height: 0;
+	direction: ltr;
+}
+.riz-watch-markers :is(button, .riz-watch-marker) {
+	top: 0;
+	width: 27px;
+	height: 28px;
+	transform: translate(-50%, -77%);
+	touch-action: none;
+}
+.riz-watch-markers :is(button, .riz-watch-marker)::before {
+	top: 77%;
+	bottom: auto;
+	width: 5px;
+	height: 5px;
+	transform: translate(-50%, -50%);
+}
+
+
+/* Time boundaries are ink on the native range itself; the thumb paints above them.
+   The separately focusable jump buttons remain transparent pointer targets. */
+.rizplayer-progress:has(.riz-watch-markers:not([hidden])) > .rizplayer-progress-slider {
+	background-image:
+		linear-gradient(#eef1f1, #eef1f1),
+		linear-gradient(#eef1f1, #eef1f1);
+	background-size: 1.5px 100%, 1.5px 100%;
+	background-position:
+		calc(var(--riz-watch-rail-intro, -10px) - .75px) center,
+		calc(var(--riz-watch-rail-outro, -10px) - .75px) center;
+	background-repeat: no-repeat;
+}
+.riz-watch-markers :is(button, .riz-watch-marker)::before { content: none; }
+.riz-watch-marker:focus-visible::after, .riz-watch-marker:hover::after { content: none; }
+@media (pointer: fine) and (hover: hover) {
+	.riz-watch-marker:focus-visible::after, .riz-watch-marker:hover::after { content: attr(aria-label); }
 }

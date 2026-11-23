@@ -118,13 +118,14 @@
 
 	// ============================================================
 	// 游戏常量
+	// 参考 dump.cs 和汇编分析。
 	// ============================================================
 	const GAME_LINE_WIDTH = 0.045;
 	const CAMERA_HEIGHT = 10;
 	const GAME_SCENE_WIDTH = 5.625;
 	const GAME_REFERENCE_ASPECT = GAME_SCENE_WIDTH / CAMERA_HEIGHT;
 	const GAME_MAX_ASPECT = 18 / 29;
-	// 第 5 场景的 Tap/Drag 贴图矩形、PPU 和子节点 XY 缩放。
+	// APK 2.8.0 第 5 场景的 Tap/Drag 贴图矩形、PPU 和子节点 XY 缩放。
 	const TAP_BACKGROUND_WORLD_DIAMETER = 0.48;
 	const TAP_CORE_WORLD_DIAMETER = (512 / 100) * 0.05203125;
 	const DRAG_SPRITE_WORLD_DIAMETER = 0.60;
@@ -135,7 +136,7 @@
 	// Hold 条身中间 .192 世界单位，两道独立黑边分别为中段宽度的 1/4。
 	const HOLD_STRIP_WORLD_WIDTH = 0.192;
 	const JUDGE_WORLD_Y = -2.4;
-	// 判定环：在高度 1600px、纵跨 10 世界单位的场景中，1 倍缩放时约宽 100px。
+	// 原版判定环：在高度 1600px、纵跨 10 世界单位的场景中，1 倍缩放时约宽 100px。
 	const JUDGE_RING_WORLD_DIAMETER = 0.625;
 	const MAX_PREVIEW_PIXELS = 1920 * 1080;
 	// 「填充」全屏按实测 CSS 视口比例绘制；
@@ -199,15 +200,15 @@
 		'HoldLine512px','Square','HitFX'
 	];
 
-	// HitFx 动画以 60 FPS 播放 HitFX_00001..HitFX_00040。
+	// 原始 HitFx 动画以 60 FPS 播放 HitFX_00001..HitFX_00040。
 	const HITFX_ATLAS_FRAME_SIZE = 256;
 	const HITFX_ATLAS_COLUMNS = 7;
 	const HITFX_FRAME_FIRST = 1;
 	const HITFX_FRAME_LAST = 40;
 	const HITFX_FPS = 60;
-	const HITFX_DURATION = 0.550000011920929; // Hit/Max/Bad 回收间隔。
+	const HITFX_DURATION = 0.550000011920929; // APK Hit/Max/Bad 回收间隔。
 	const HITFX_FALLBACK_ANIMATION_DURATION = HITFX_FRAME_LAST / HITFX_FPS;
-	// HitFx 帧统一 655px / 576 PPU；两种命中共享 1.55 子节点缩放。
+	// APK HitFx 帧统一 655px / 576 PPU；两种命中共享 1.55 子节点缩放。
 	const HITFX_SPRITE_WORLD_SIZE = 655 / 576;
 	const HITFX_PREFAB_SCALE = 1.55;
 	const BAD_HITFX_PREFAB_SCALE = 2.2;
@@ -834,6 +835,26 @@
 		return lineColor[0].startColor;
 	}
 
+	function getCurrentJudgeRingColor(colors, tick, indexTracker) {
+		if (colors.length > 1) {
+			const t = nativeF32(tick);
+			let lo = 0, hi = colors.length;
+			while (lo < hi) {
+				const i = (lo + hi) >>> 1;
+				if (nativeF32(colors[i].time) < t) lo = i + 1;
+				else hi = i;
+			}
+			if (lo < colors.length && nativeF32(colors[lo].time) === t) {
+				// SetRing 仅在超过下一色键时才切到该键。二分查找也适用于回跳。
+				const i = Math.max(0, lo - 1), key = colors[i];
+				indexTracker.index = i;
+				if (lo === 0 || Math.abs(nativeF32(t - nativeF32(key.time))) <= 1e-6) return key.startColor;
+				return interpolateColor(key.startColor, key.endColor, 1);
+			}
+		}
+		return getCurrentLineColorWithIndex(colors, tick, indexTracker);
+	}
+
 	/**
 	 * 在两种颜色之间插值
 	 */
@@ -892,7 +913,7 @@
 	const CUSTOM_RATIO_MIN = 1 / 4, CUSTOM_RATIO_MAX = 4;
 
 	function getSongProgressRailGeometry(width, height) {
-		// HUD：按实际游戏区域换算 1080×1920 设计单位，并限制宽度。
+		// 原版 HUD：按实际游戏区域换算 1080×1920 设计单位，并限制宽度。
 		const frame = Math.min(width, height * 9 / 14);
 		const unit = Math.min(width / 1080, height / 1920);
 		const railWidth = frame - 118 * unit;
@@ -986,6 +1007,483 @@
 	const FULLSCREEN_MODE_CHANGE = 'rizplayer:fullscreen-mode';
 	const FULLSCREEN_MODE_HISTORY = 'rizplayerWebFullscreen';
 	let fullscreenMode, webFullscreenPlayer = null, webFullscreenBackPending = false, webFullscreenSequence = 0;
+
+	const WATCH_PREF = 'rizplayer-watch-display';
+	const WATCH_INTRO = 2.5, WATCH_OUTRO = 1.7;
+
+	// Paste inside the RizPlayer IIFE. Only explicit loadWatchMetadata() calls cause network reads.
+	const watchMetadataRequests = new Map();
+	const watchAuthorLabel = /^(?:音乐作者|音樂作者)[:：]?$/;
+	const watchDesignerLabel = /^(?:关卡设计|關卡設計)[:：]?$/;
+	const watchIllustratorLabel = /^\s*(?:插画设计|插畫設計)\s*[:：]?\s*/;
+	const watchTitleKey = value => String(value ?? '').normalize('NFKC').replace(/[_\s]+/g, ' ').trim().toLowerCase();
+	const watchText = value => String(value ?? '').replace(/\s+/gu, ' ').trim().slice(0, 240);
+	const watchNodeText = element => watchText(element?.textContent);
+
+	function watchChartCreditKey(label) {
+		const match = /^(?:(mr|cn)[_ -]?)?([a-z]{2,})(?=[ +.\d]|$)/i.exec(watchText(label));
+		return match ? (match[1] ? match[1].toLowerCase() + '_' : '') + match[2].toUpperCase() : '';
+	}
+
+	function watchSafeUrl(value, base) {
+		if (!value || !base) return '';
+		try {
+			const url = new URL(value, base);
+			return url.protocol === 'https:' && !url.username && !url.password &&
+				(url.origin === new URL(base).origin || url.origin === 'https://rizwiki.guguwo.top')
+				? url.href : '';
+		} catch (_) {
+			return '';
+		}
+	}
+
+	function watchCoverFile(anchor, base) {
+		try {
+			const url = new URL(anchor?.getAttribute('href') || '', base);
+			if (url.origin !== new URL(base).origin) return '';
+			const path = decodeURIComponent(url.pathname);
+			const title = url.searchParams.get('title') || path.split('/').at(-1);
+			return /^File:Illustration\.[^/]{1,200}\.(?:png|jpe?g|webp|gif|avif)$/i.test(title) ? title : '';
+		} catch (_) {
+			return '';
+		}
+	}
+
+	function readWatchMetadata(container, options = {}) {
+		const doc = container?.ownerDocument;
+		const root = options.root || container?.closest?.('.mw-parser-output') || doc;
+		const cfg = (options.mw || doc?.defaultView?.mw)?.config;
+		const base = options.base || doc?.location?.href || '';
+		const title = watchText(container?.dataset?.song);
+		const pageTitle = options.pageTitle || cfg?.get('wgTitle');
+		const platform = options.platform === 'pc' ? 'pc' : 'pe';
+		const pageMatch = title && watchTitleKey(title) === watchTitleKey(pageTitle);
+		const result = { title, artist: '', illustrator: '', coverUrl: '', coverFile: '', chartDesigners: {},
+			copyright: watchText(container?.dataset?.watchCopyright) || '©2026 Pigeon Games' };
+		if (!title || !root?.querySelectorAll) return result;
+
+		const owned = (table, selector) => Array.from(table.querySelectorAll(selector))
+			.filter(node => node.closest('table.infobox') === table);
+		const outer = Array.from(root.querySelectorAll('table.infobox'))
+			.filter(table => !table.parentElement?.closest('table.infobox'));
+		const candidates = outer.filter(table => owned(table, '.infobox-label')
+			.some(cell => watchAuthorLabel.test(watchNodeText(cell))));
+		const matching = candidates.filter(table =>
+			owned(table, 'caption, .infobox-title, th[colspan="2"]').some(node =>
+				watchTitleKey(watchNodeText(node)) === watchTitleKey(title)));
+		let table;
+		if (matching.length === 1) table = matching[0];
+		else if (matching.length === 0 && pageMatch && candidates.length === 1) table = candidates[0];
+		if (!table) return result;
+
+		const valueFor = cell => {
+			if (!cell) return '';
+			const target = cell.querySelector('.val-' + platform);
+			return target ? watchNodeText(target) :
+				cell.querySelector('.val-pe, .val-pc') ? '' : watchNodeText(cell);
+		};
+		const author = owned(table, '.infobox-label').find(node => watchAuthorLabel.test(watchNodeText(node)));
+		if (author) result.artist = valueFor(author.parentElement.querySelector('.infobox-data'));
+
+		const caption = owned(table, '.infobox-caption').find(node => watchIllustratorLabel.test(watchNodeText(node)));
+		if (caption) {
+			result.illustrator = valueFor(caption).replace(watchIllustratorLabel, '');
+			const sameCoverRow = caption.closest('tr');
+			const links = Array.from(sameCoverRow?.querySelectorAll('a.mw-file-description[href]') || []);
+			const figures = links.map(anchor => ({
+				anchor, file: watchCoverFile(anchor, base), image: anchor.querySelector('img.mw-file-element'),
+				platform: anchor.closest('.val-pe, .val-pc')
+			})).filter(item => item.file);
+			const selected = figures.find(item => item.platform?.classList.contains('val-' + platform)) ||
+				figures.find(item => !item.platform) ||
+				(figures[0] && figures.every(item => item.file === figures[0].file) ? figures[0] : null);
+			if (selected) {
+				result.coverFile = selected.file;
+				result.coverUrl = watchSafeUrl(selected.image?.currentSrc || selected.image?.getAttribute('src'), base);
+			}
+		}
+
+		let chartSection = false;
+		for (const row of owned(table, 'tr')) {
+			const header = row.querySelector('.infobox-header');
+			if (row.classList.contains('infobox-header') || header) {
+				chartSection = watchDesignerLabel.test(watchNodeText(header || row.querySelector('th')));
+				continue;
+			}
+			if (!chartSection) continue;
+			const label = row.querySelector('.infobox-label');
+			const relevantLabel = label?.querySelector('.diff-' + platform) ||
+				(!label?.querySelector('.diff-pe, .diff-pc') ? label : null);
+			const key = watchChartCreditKey(watchNodeText(relevantLabel));
+			const credit = valueFor(row.querySelector('.infobox-data'));
+			if (key && credit) {
+				if (result.chartDesigners[key] && result.chartDesigners[key] !== credit) result.chartDesigners[key] = '';
+				else if (!(key in result.chartDesigners)) result.chartDesigners[key] = credit;
+			}
+		}
+
+		return result;
+	}
+
+	const watchArtworkByDocument = new WeakMap();
+
+	function watchPreloadArtwork(doc, url) {
+		if (!doc || !url) return null;
+		let cache = watchArtworkByDocument.get(doc);
+		if (!cache) {
+			cache = new Map();
+			watchArtworkByDocument.set(doc, cache);
+		}
+		const prior = cache.get(url);
+		if (prior && (prior.state !== 'error' || Date.now() - prior.failedAt < 12000)) return prior;
+		if (cache.size >= 24) cache.delete(cache.keys().next().value);
+		const image = doc.createElement('img');
+		const entry = { url, image, state: 'pending', failedAt: 0 };
+		cache.set(url, entry);
+		entry.promise = new Promise(resolve => {
+			const settle = ok => {
+				if (entry.state !== 'pending') return;
+				image.onload = image.onerror = null;
+				entry.state = ok ? 'ready' : 'error';
+				if (!ok) entry.failedAt = Date.now();
+				resolve(ok);
+			};
+			image.decoding = 'async';
+			image.fetchPriority = 'high';
+			image.onerror = () => settle(false);
+			image.onload = () => {
+				if (typeof image.decode === 'function') image.decode().then(() => settle(true), () => settle(image.naturalWidth > 0));
+				else settle(true);
+			};
+			image.src = url;
+		});
+		return entry;
+	}
+
+	function watchFetchJson(url, fetcher, key) {
+		const now = Date.now(), cached = watchMetadataRequests.get(key);
+		if (cached && cached.until > now) return cached.promise;
+		if (watchMetadataRequests.size >= 24) watchMetadataRequests.delete(watchMetadataRequests.keys().next().value);
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), 4500);
+		const entry = { until: now + 120000, promise: null };
+		entry.promise = Promise.resolve().then(() => fetcher(url.href, {
+			signal: controller.signal, mode: 'same-origin', credentials: 'same-origin', redirect: 'error'
+		})).then(response => {
+			if (!response.ok) return null;
+			return response.json();
+		}).catch(() => null).then(value => {
+			if (!value || value.error) {
+				entry.until = Date.now() + 12000;
+				return null;
+			}
+			return value;
+		}).finally(() => clearTimeout(timer));
+		watchMetadataRequests.set(key, entry);
+		return entry.promise;
+	}
+
+	async function loadWatchMetadata(container, options = {}) {
+		const local = readWatchMetadata(container, options);
+		const doc = container?.ownerDocument, win = doc?.defaultView;
+		const cfg = (options.mw || win?.mw)?.config;
+		const base = options.base || doc?.location?.href || '';
+		const pageTitle = cfg?.get('wgTitle');
+		const articleId = Number(cfg?.get('wgArticleId'));
+		const fetcher = options.fetch || win?.fetch?.bind(win);
+		if (!fetcher || !doc?.createElement || !base || !local.title ||
+			watchTitleKey(local.title) !== watchTitleKey(pageTitle) ||
+			!Number.isSafeInteger(articleId) || articleId <= 0 || Number(cfg?.get('wgNamespaceNumber')) !== 0) return local;
+		try {
+			const mw = options.mw || win.mw;
+			const api = new URL(mw?.util?.wikiScript?.('api') || '/api.php', base);
+			if (api.origin !== new URL(base).origin || api.protocol !== 'https:') return local;
+
+			let merged = local;
+			if (!local.artist || !local.illustrator || !local.coverFile ||
+				!Object.values(local.chartDesigners).some(Boolean)) {
+				const parsedUrl = new URL(api);
+				parsedUrl.search = new URLSearchParams({
+					action: 'parse', pageid: String(articleId), prop: 'text|revid', format: 'json', formatversion: '2'
+				});
+				const variant = cfg?.get('wgUserVariant');
+				if (typeof variant === 'string' && /^[a-z-]{2,12}$/i.test(variant)) parsedUrl.searchParams.set('variant', variant);
+				const parsed = (await watchFetchJson(parsedUrl, fetcher, parsedUrl.href))?.parse;
+				if (parsed?.pageid === articleId && watchTitleKey(parsed.title) === watchTitleKey(local.title) &&
+					typeof parsed.text === 'string') {
+					const fragment = doc.createElement('template');
+					fragment.innerHTML = parsed.text;
+					const remote = readWatchMetadata(container, {
+						...options, root: fragment.content, base, pageTitle: parsed.title
+					});
+					const sameCover = !local.coverFile || remote.coverFile === local.coverFile;
+					merged = { ...local, artist: local.artist || remote.artist,
+						illustrator: local.illustrator || remote.illustrator,
+						coverFile: local.coverFile || remote.coverFile,
+						coverUrl: local.coverUrl || (sameCover ? remote.coverUrl : ''),
+						chartDesigners: { ...remote.chartDesigners, ...local.chartDesigners } };
+				}
+			}
+			if (merged.coverFile && !merged.coverUrl) {
+				const imageUrl = new URL(api);
+				imageUrl.search = new URLSearchParams({ action: 'query', titles: merged.coverFile,
+					prop: 'imageinfo', iiprop: 'url', iiurlwidth: '600', format: 'json', formatversion: '2' });
+				const page = (await watchFetchJson(imageUrl, fetcher, imageUrl.href))?.query?.pages?.[0];
+				if (watchTitleKey(page?.title) === watchTitleKey(merged.coverFile)) {
+					const info = page?.imageinfo?.[0];
+					merged.coverUrl = watchSafeUrl(info?.thumburl || info?.url, base);
+				}
+			}
+			return merged;
+		} catch (_) {
+			return local;
+		}
+	}
+
+	// Measure in design units so zoom, DPR and rounded CSS pixels cannot change the selected font size.
+	const watchTypeMetrics = new WeakMap();
+	function fitWatchTitle(doc, text, width, minSize, centered = false) {
+		const maxSize = 53;
+		if (!text || !(width > 0)) return maxSize;
+		let ctx = watchTypeMetrics.get(doc);
+		if (!ctx) {
+			ctx = doc.createElement('canvas').getContext('2d');
+			if (!ctx) return maxSize;
+			watchTypeMetrics.set(doc, ctx);
+		}
+		ctx.font = '1000px "rizline", "Comfortaa", "Noto Sans SC", "Source Han Sans SC", sans-serif';
+		ctx.textAlign = 'left';
+		ctx.fontKerning = 'none';
+		const m = ctx.measureText(text);
+		const right = Number.isFinite(m.actualBoundingBoxRight) && m.actualBoundingBoxRight > 0
+			? m.actualBoundingBoxRight : m.width;
+		const left = Number.isFinite(m.actualBoundingBoxLeft) ? m.actualBoundingBoxLeft : 0;
+		const extent = centered ? 2 * Math.max(m.width / 2 + left, right - m.width / 2) : right;
+		if (!(extent > 0)) return maxSize;
+		return Math.max(minSize, Math.min(maxSize, Math.floor(width * 1000 / extent)));
+	}
+
+	// Android 2.8.0 watch display using the original Circle and CircleMask alpha.
+	function makeWatchOverlay(container) {
+		const ns = 'http://www.w3.org/2000/svg';
+		const el = (tag, attrs = {}, parent) => {
+			const n = container.ownerDocument.createElementNS(ns, tag);
+			for (const [key, val] of Object.entries(attrs)) n.setAttribute(key, val);
+			if (parent) parent.appendChild(n);
+			return n;
+		};
+		const svg = el('svg', { 'aria-hidden': 'true', focusable: 'false', class: 'riz-watch-overlay' }, container);
+		Object.assign(svg.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', pointerEvents: 'none', overflow: 'hidden', display: 'none' });
+		const unique = 'riz-watch-mask-' + (++makeWatchOverlay.serial);
+		const defs = el('defs', {}, svg);
+		const positive = el('mask', { id: unique, maskUnits: 'objectBoundingBox', maskContentUnits: 'objectBoundingBox',
+			x: 0, y: 0, width: 1, height: 1, 'mask-type': 'alpha' }, defs);
+		const positiveImage = el('image', { x: 0, y: 0, width: 1, height: 1, preserveAspectRatio: 'none' }, positive);
+		const positiveMask = 'url(#' + unique + ')';
+		const intro = el('g', {}, svg);
+		const sheet = el('rect', { fill: '#fff' }, intro);
+		const badge = el('g', {}, intro);
+		const disc = (diameter, attrs) => el('rect', { x: -diameter/2, y: -diameter/2,
+			width: diameter, height: diameter, mask: positiveMask, ...attrs }, badge);
+		const accent = disc(451.143, {});
+		disc(453, { fill: '#fff', opacity: .85882354 });
+		// Two native edge groups (426/428 units). Each mixes a white layer over the song color.
+		const ring = (diameter, thickness) => {
+			const style = { r: (diameter - thickness) / 2, fill: 'none', 'stroke-width': thickness };
+			const base = el('circle', style, badge);
+			el('circle', { ...style, stroke: '#fff', opacity: .85882354 }, badge);
+			return base;
+		};
+		const innerRing = ring(426, 8);
+		const outerRing = ring(428, 4);
+		disc(412.4096, { fill: '#e7e7eb' });
+		const art = el('image', { x: -206.2048, y: -206.2048, width: 412.4096, height: 412.4096,
+			mask: positiveMask, preserveAspectRatio: 'xMidYMid slice' }, badge);
+		const titleGroup = el('g', { class: 'riz-watch-card-text' }, intro);
+		const credits = el('g', { class: 'riz-watch-card-text riz-watch-card-credits' }, intro);
+		const nextLabel = el('text', { 'text-anchor': 'middle' }, titleGroup);
+		const startTitle = el('text', { 'text-anchor': 'middle' }, titleGroup);
+		startTitle.style.fontKerning = 'none';
+		const startArtist = el('text', { 'text-anchor': 'middle' }, titleGroup);
+		const watchPill = el('g', {}, titleGroup);
+		const pill = el('rect', { rx: 35.5, width: 526, height: 71 }, watchPill);
+		const pillLight = el('rect', { rx: 35.5, width: 526, height: 71, fill: '#fff', opacity: .6 }, watchPill);
+		const autograph = el('image', { href: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAALY0lEQVR4nO2de4wV1R3HP1wXcYGWh/gAFl0M5aVLH4CSdGlTi7tYqlazNA38wR/+0ZCmSf2vNm3SJrRig9W+sv2Hpo9oYkEbqNSyamnqtgFdRNx0eVR5lYeWdwXZjbTbP74ze+fO3tfcOzPn3L3nk9zM3tl7Z353fr8558w5v/M9owYHBxmBfARoAW4BbgdmAdOBycBEYCzQ4H0O4H3gKvABcB44B5wA3gaOAr3e60paPyAtRo2AAJgBtCKHtwJ3AJMSOtdpYD/QjQKiG/hXQudKhVoMgPHI0Su87SeMWgNvokDY5m0vGbUmIrUSAA1AG9ABPICKchs5B2wFNgNdwIdmzSmN7QEwG3gYWAU0GbYlKqeAjcBvgYOGbSmIrQGwDFgLPGTakJh4HugEXjZtSBjbAqAdWAcsMm1IQvQA3wa2mzbEx5YAaAceAz5p2pCU2AM8igWBYDoAbgN+Diw3aYRB/gh8DThiyoCMqRMDPwTeoX6dD/AF4DCw3pQBJkqAe4EngTlpn9hy9gGPkHK1kGYJ0Ag8gYo95/zhzAP+BGwArkvrpGmVAPOAp6mfRl617AZWAweSPlEaJcCXgbdwzo/CQnTNOpI+UdIB8BTwLOrKdUTjWmAT8KMkT5JUFdCIivwHkzh4HfIcqhIG4j5wEgFwI/ACsDjuA9c5u4AvAmfiPGjcAdAEvIIGcRzxsx+Nk5yI64BxBkAT8CrQHNcBHXk5DCwlpiCIqxHonJ8eM9G1nh7HweIIgCnASzjnp8lMNLQ8pdoDVRsAjajBN7daQxyRmYuufWM1B6k2AJ4G7qryGI7KuQv5oGKqCYCncM/5NvAg8kVFVPoUsBL4XaUndSRCB+owikQlATAX9VOPjvpFR6IMAAuImIAatQrwu3id8+1jDPJNpKHkqAGwDvhUxO840mMR8lHZRKkClgMvRrXIYYR2NDGlJFECYB/ueb9W6EOTYktSbhXwOM75tcR8lGZfknJKgJnAoWotchihGU1vL0g5JcBPYzHFYYKflPpAqRKgHWWqOmqXNjRYl5dSAfAGLpmz1tlNkbmWxaqAdpzzRwILgXsK/bNYCfA6I3eWbr3xGgVGbQsFwDKK1BsG6EJtkW6k03PRrDkFmQDcgKRrlqP61xY+D/w5vLNQvv7aZG0pm37gr2Sd/zZS8bKV8wwPzqVUmbQRE2vJEwD5SoDZpDAlqQz6keN/gKqjWmQx0gFYjh1B8DF0Ew2RrwRYk44tRTmJ1DSeoLTzTY9MFhOCeh3N7LkGtaempWJRYdYA3wnuCJcAo5Hu3U0pGpWPrcAOcjNdRqO6dQESgPSxQuLE4xgK3F4kPunzDeBzwP0GbApyCukq/tffES4B2jDvfJDzewLvfeevpTYC4BnUZvGDwP8tpgNgKgrEIbGqcAAkPhu1THrIbYf4zl9pxpyymUt2VtRF4O/e3za0qXxWEwiAYEfQeMxHqE8fetzzmYru/Foggxp/zYF9p9Fwug08EHwTDIBW7FXgbKK2hCJttncSkukBcgNgRfq2OAwx5OtwCeCoD4Z87QdAM+ZVt4OEW/ajqAHh5QAfIpuD/M+EIQX4ON6TlB8A7u6vP1ohGwAtBg1xmKEFXAlQz+SUAPMMGuIww1xQADSR3Bo7DnuZAkzN4Or/eqbFBUB905JBun6O+uTGDE7cqZ5pzqCVNB31ycQMcLNpKxzGuDkDXG/aCocxJmawI1vVYYYJGZSx6qhTMigVzFGfjDe5bFwxwvkAVzG7xF1UMsjmIOH8ACvIkJu/7qgvLmWwK1PFkTIZ4IppI/IwIfT+uPeqFfLZG/5NNnAxA5w1bUUe7kDiVD570BTx2BdNSoABZOuewL5m7My5ON8AvEuZmnIpssTbHva2x4BO7+87sTfn/jgSY+hENvvMJ/ubbOLdBuCCaSvy4AsrbPO2/UgEuRNNGQ8GQLi1nTbB6XXHUdCGBZuXYJdYhM+FBgwuXV6EO73tTrQKWb/3/iAR1bANcx1wN3K+jQtrHGkA/m3aigIsBL6HVLB3Is2AWmIauvO/hb0C26dHDQ4O3otW9LaVvSgAuqiNQPAd3+ZtF2BpJxDQPmpwcLAJiULYzFlUv+5E1cF/Av8zfXGDvZYfRcX+EtROsX2kdZqvEHIOlxlcb5wBbvBbsH3Apw0aUw6Xva3pO74UYftsHW7vg+wjTDf2BsBl9OjnaxbbPknUX7JlDpJjacHOIfduyAZAr0FDivEBcvzP8AzG/HN/ufhye9/FzrS7XsgOsXYX+aBJrpAViaw1DiKxq9OlPmiIbsgGwFFy+65t4Vokbng7GrU0cfdnQq8oTMbONsBevMGqYDdmN/apg48FVnl/P+Nt8zUC32F4XsM4JIJQrZCkX6efJH8fxHhyZ1f5j4VzkOhWLKt8x8xQiRoMgG3A19O3pSjXoOfpVWQvcn/oM12omA0GwDikg7OK6kuN4HP+DuCXeWxoIau7459vjvcqpMdsEn+MZVgJcBY7Oy8KqW4dADaT2zEEcsY3kWPidMAiNNizg/xBMHPYN+zjPIHl/4J12mUk0VorvIfWxHmR3Lt/DvAVVJ3Fffc1IcHKxYF9l4DfoLWVaiFfYUvwTbhRszlFQ6pls/cKysdPQg5KalXzBuA+VLcHJ9X2o2K1EzszrILkLDcfDoAudGfZzg7k/OBI5iRU9Kehd3g/w1VV/XyFnuEft4ZT6NoNEQ6Aq8DG1MypjPeQ8/8S2t+CGn2zUrBhNgqApaH9x4BfAG+mYEMlbCSgFA75n2t/lYoplfE+su/lwL6x3msZAQnUFGgDvork13360eOqjX0qkMe3+QLgn8BziZtSGQNoECOccbuK9Je5GQN8FqltzQj9rxf7GoSbUH9JDoV6tjoL7DdNI0qwDD4StiDnTzFgj/9UEJTZuwk7ZXfy+rRQALyCnev0NKJkiyWo2J+NGn23FPtSwrQih8/wXq2ePWMM2hRmF6HGn0+xdQPbgO1JWeRIlXvIbTcNUWrp2N3Ym9DoKI8ecjuucig1uvVovLY4DFDUh6UCoAt4IT5bHCmzhQJFv0+pKgA0r+1wqQ85rORWcqeoDaOcBIcjwONxWONIlcco4XworwTw6cPOGa6O4fwDzbAuSZQUp0cqs8VhgLJ9FSUAtqO1fB12swF4qdwPR6kCQPlxf8P1DdhKD+qJLHscImoAgFaaeAvzq3Y7chlAE1EjTZ+vRHptP1p/1mEXq6lAO6FS7b1NwI8r/K4jfr5PhUP4lVQBQZ4nufw7R3lsJbQgdBSqDYBGNMxoo/xJPbATjfRdqvQA1QYAKBHjVbxlyBypsQ/lJFYl8xeH/u4ZlI/nxgvS4xC65lVrPMYlwHwCRaMLguQ5hK51LFpJcSpw+0FwIMZjOnLxi/3YhLLilmD3g+C1mI/rUIMvVudDMhr8p4HPYG9qeS2yhZjq/DBJLcIwAHQATyZ0/HpiHfAlsiJZsRLHY2ApVqIJiW7sIBoDqHs30ZI0jWVYNqFBijdSONdIoQdds8Sr0bTW4dmPZOhcPkFpNqAh3VREsdOoAsK0obbB/LRPbDl9KJOnK82TmliJqwupfq03cG5bWY+uSarOBzMlQJBbkbTKfSaNMMjv0V1/1JQBptfiO4qEFtqpr0ZiDxrFewiDzgfzAeDThRaIaGdk9yLuQo5fTIkZO2lhugooxN1o3n2HaUNiYhOan593irZJbA0An1nAGuBhYKphW6JyEmny/Jo8yhy2YHsA+GTQ42MH6ha1UcwSJFn3B9TzuQP7pe1rJgCCjEMdJSu8rWl9471II7CbgAJnrVCLARDmenIXabqN5PSCzqB5d91ICKobDYHXLCMhAPIxFen2tCBFz+neazISlBzvfW6it73gbS+hYvwccuwJJEbZ671OJW55yvwfYstvXUahpyIAAAAASUVORK5CYII=' }, watchPill);
+		const watchLabel = el('text', { 'text-anchor': 'start' }, watchPill);
+		const illustrator = el('text', {}, credits);
+		const designer = el('text', {}, credits);
+		const clamp = x => Math.min(1, Math.max(0, x));
+		const B = (t, a, b) => 3 * (1 - t) * t * ((1 - t) * a + t * b) + t * t * t;
+		function bezier(x, ax, ay, bx, by) {
+			let lo = 0, hi = 1;
+			for (let i = 0; i < 15; i += 1) {
+				const m = (lo + hi) / 2;
+				if (B(m, ax, bx) > x) hi = m;
+				else lo = m;
+			}
+			return x <= 0 ? 0 : x >= 1 ? 1 : B((lo + hi) / 2, ay, by);
+		}
+		function setImage(node, value) {
+			if (value) node.setAttribute('href', value);
+			else node.removeAttribute('href');
+		}
+		let lastCover = '', lastCircle = '', titleMetrics = '', introTitleSize = 53;
+		function paint(phase, t, metadata = {}, geometry = {}) {
+			const startup = phase === 'intro';
+			if (!startup && phase !== 'outro') {
+				svg.style.display = 'none';
+				return;
+			}
+			const { circleUrl = '' } = geometry;
+			if (circleUrl !== lastCircle) {
+				setImage(positiveImage, circleUrl);
+				lastCircle = circleUrl;
+			}
+			const w = geometry.width || container.clientWidth, h = geometry.height || container.clientHeight;
+			if (!(w > 0 && h > 0)) return;
+			const s = geometry.scale || (w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920)));
+			const cx = w / 2, cy = h / 2;
+			const color = metadata.accent || '#00c0ff';
+			t = Math.max(0, Number(t) || 0);
+			svg.style.display = '';
+			svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+			// Watch entry starts on the white chart card and uses the moving-out state;
+			// the song-selector's closing inverse iris is not part of watch playback.
+			const fade = 1 - Math.pow(clamp((t - 1.3) / 1.2), 4);
+			const approach = clamp(t / 1.7);
+			const leave = bezier(clamp(((t - .8) / 1.7 - .0013771) / .9986229),
+				.52957356, .00243309, .95873449, .01946477);
+			const rise = startup ? 1920*s*leave : 0;
+			const y = startup ? cy - rise :
+				cy - 2000*s*(1 - bezier(approach, .105226964, .91727496, .151306748, 1));
+			badge.setAttribute('transform', 'translate(' + cx + ' ' + y + ') scale(' + s + ')');
+			sheet.setAttribute('width', w);
+			sheet.setAttribute('height', h);
+			sheet.setAttribute('opacity', startup ? fade : 2*approach-approach*approach);
+			badge.style.display = circleUrl ? '' : 'none';
+			accent.setAttribute('fill', color);
+			innerRing.setAttribute('stroke', color);
+			outerRing.setAttribute('stroke', color);
+			const cover = metadata.coverUrl || '';
+			if (cover !== lastCover) {
+				setImage(art, cover);
+				lastCover = cover;
+			}
+			credits.style.display = titleGroup.style.display = startup ? '' : 'none';
+			if (startup) {
+				const write = (n, text, x, y, size, alpha = 1) => {
+					n.setAttribute('x', x);
+					n.setAttribute('y', y);
+					n.setAttribute('font-size', size*s);
+					n.setAttribute('opacity', alpha);
+					n.setAttribute('dominant-baseline', 'central');
+					const value = String(text || '');
+					if (n.textContent !== value) n.textContent = value;
+				};
+				titleGroup.setAttribute('transform', 'translate(0 ' + -rise + ')');
+				// The two large center labels sit two design units above the browser's default central baseline.
+				write(nextLabel, '接下来', cx, cy-328.39*s, 42);
+				const doc = container.ownerDocument;
+				const fontKey = (metadata.title || '') + '|' + (doc.fonts?.check('53px "rizline"') ?? true);
+				if (fontKey !== titleMetrics) {
+					titleMetrics = fontKey;
+					introTitleSize = fitWatchTitle(doc, metadata.title, 700, 5, true);
+				}
+				write(startTitle, metadata.title, cx, cy+(316.2998 - 2*introTitleSize/53)*s, introTitleSize);
+				write(startArtist, metadata.artist, cx, cy+378.9990*s, 32);
+				const pillTransform = 'translate(' + (cx-263*s) + ' ' + (cy+455.5*s) + ') scale(' + s + ')';
+				pill.setAttribute('transform', pillTransform);
+				pillLight.setAttribute('transform', pillTransform);
+				pill.setAttribute('fill', color);
+				watchPill.setAttribute('opacity', fade);
+				autograph.setAttribute('x', cx-260*s);
+				autograph.setAttribute('y', cy+458.5*s);
+				autograph.setAttribute('width', 65*s);
+				autograph.setAttribute('height', 65*s);
+				write(watchLabel, '请观赏', cx-181*s, cy+491*s, 26);
+				const author = metadata.designer || metadata.chartDesigner;
+				const creditsBottom = h - (author ? 73 : 116.25)*s;
+				const creditsTop = h - (metadata.illustrator ? 116.25 : 73)*s;
+				const lift = Number.isFinite(geometry.controlsTop)
+					? Math.max(0, creditsBottom + 14*s + 6 - geometry.controlsTop) : 0;
+				// Lift the credits only; clamp against the badge on a short stage.
+				const dy = Math.min(lift, Math.max(0, creditsTop - cy - 544*s));
+				credits.setAttribute('transform', 'translate(0 ' + -dy + ')');
+				write(illustrator, metadata.illustrator ? '插画设计：'+metadata.illustrator : '', 62*s, h-116.25*s, 24, fade);
+				write(designer, author ? '关卡设计：'+author : '', 62*s, h-73*s, 24, fade);
+			}
+		}
+		return { node: svg, paint, destroy: () => svg.remove() };
+	}
+	makeWatchOverlay.serial = 0;
+
+	// Native-style credits HUD. Uses existing site fonts or platform CJK fallback.
+	function makeWatchHud(container) {
+		const add = (name, parent) => {
+			const n = container.ownerDocument.createElement('div');
+			n.className = name;
+			parent.appendChild(n);
+			return n;
+		};
+		const node = add('riz-watch-hud', container);
+		node.setAttribute('aria-hidden', 'true');
+		const left = add('riz-watch-hud-left', node);
+		const artist = add('riz-watch-hud-artist', left);
+		const title = add('riz-watch-hud-title', left);
+		const copyright = add('riz-watch-hud-copyright', node);
+		Object.assign(node.style, { position: 'absolute', display: 'none', inset: '0', overflow: 'hidden', pointerEvents: 'none' });
+		Object.assign(left.style, { position: 'absolute', width: '46%', textAlign: 'left' });
+		for (const n of [artist, title, copyright]) {
+			// Extend the clipping box below the baseline without shifting the text or widening it.
+			Object.assign(n.style, { overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis',
+				paddingBottom: '.25em', marginBottom: '-.25em' });
+		}
+		Object.assign(artist.style, { position: 'absolute', left: 0, width: '100%' });
+		Object.assign(title.style, { position: 'absolute', left: 0, bottom: 0, width: '100%',
+			fontKerning: 'none', textOverflow: 'clip' });
+		Object.assign(copyright.style, { position: 'absolute', width: '33%', color: 'rgba(0,0,0,.2980392)', textAlign: 'right' });
+		let last = null, lastColor = '';
+		function paint(show, elapsed, meta = {}, geometry = {}) {
+			if (!show) { node.style.display = 'none'; return; }
+			const w = geometry.width || container.clientWidth, h = geometry.height || container.clientHeight;
+			if (!(w > 0 && h > 0)) return;
+			const s = geometry.scale || (w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920)));
+			const p = elapsed === undefined ? 1 : Math.min(1, Math.max(0, Number(elapsed) || 0));
+			node.style.display = '';
+			node.style.opacity = String((1 - Math.cos(Math.PI * p)) / 2);
+			const color = meta.hudColor || '#fff';
+			if (color !== lastColor) {
+				left.style.color = color;
+				lastColor = color;
+			}
+			const ready = container.ownerDocument.fonts?.check('53px "rizline"') ?? true;
+			const data = [String(meta.title || ''), String(meta.artist || ''), String(meta.copyright || ''), w, h, s, ready];
+			if (last && data.every((v, i) => v === last[i])) return;
+			last = data;
+			const baseline = Math.max(0, .218 * (.5*h - 480*s));
+			const maxTitleWidth = Math.min(w*.46, 491.3633*s);
+			left.style.left = 66.3183*s + 'px';
+			left.style.bottom = baseline + 'px';
+			left.style.width = maxTitleWidth + 'px';
+			// Unity aligns each line to its own lower anchor. Unit line-height keeps CSS leading
+			// from lifting the ink above the corresponding Unity baseline.
+			artist.style.bottom = 65*s + 'px';
+			artist.style.fontSize = 24*s + 'px';
+			artist.style.lineHeight = '1';
+			artist.style.maxWidth = 341.2300*s + 'px';
+			title.style.fontSize = fitWatchTitle(container.ownerDocument, data[0], maxTitleWidth/s, 3)*s + 'px';
+			title.style.lineHeight = '1';
+			copyright.style.fontSize = 24*s + 'px';
+			copyright.style.lineHeight = '1';
+			copyright.style.right = 60.7493*s + 'px';
+			copyright.style.bottom = baseline + 'px';
+			copyright.style.width = Math.min(w*.33,333.10168*s) + 'px';
+			title.textContent = data[0];
+			artist.textContent = data[1];
+			copyright.textContent = data[2];
+		}
+		return { node, paint, destroy: () => node.remove() };
+	}
 
 	class RizPlayer {
 		constructor(container) {
@@ -1127,6 +1625,7 @@
 			this.bindCustomRatioSetting();
 			this.bindPreviewFpsSetting();
 			this.bindFullscreenModeSetting();
+			this.bindWatchSettings();
 		}
 
 		bindEvents() {
@@ -1287,12 +1786,14 @@
 			const fullscreenViewportChanged = () => {
 				this.scheduleFullscreenLayout(true);
 				this.scheduleCustomInlineLayout();
+				this.scheduleWatchGeometry();
 			};
 			window.addEventListener('resize', fullscreenViewportChanged);
 			window.addEventListener('orientationchange', fullscreenViewportChanged);
 			window.visualViewport?.addEventListener('resize', fullscreenViewportChanged);
 			window.visualViewport?.addEventListener('scroll', () => {
 				if (this._webFullscreen || this.isMobileFillFullscreen()) this.scheduleFullscreenLayout();
+				this.scheduleWatchGeometry();
 			}, { passive: true });
 			window.screen?.orientation?.addEventListener?.('change', fullscreenViewportChanged);
 			window.matchMedia?.('(pointer: fine) and (hover: hover)')?.addEventListener?.('change', () => {
@@ -1353,9 +1854,9 @@
 
 		bindProgressSlider() {
 			const slider = this.progressSlider;
-			const readTime = () => Number(slider.value) / 100 * this.audioDuration;
+			const readTime = () => this.watchTimeFromSlider(slider.value);
 			const restoreRange = () => {
-				slider.value = this.getCurrentTime() / this.audioDuration * 100;
+				slider.value = this.watchFraction(this.getCurrentTime()) * 100;
 			};
 			slider.addEventListener('pointerdown', (event) => {
 				if (this.isLocked || (this._progressScrub && !this._progressScrub.released)) {
@@ -1412,7 +1913,14 @@
 				}
 				if (this._finishedProgressValue === slider.value) return;
 				this._finishedProgressValue = null;
-				this.seekTo(readTime());
+				if (this.watchUsesTimeline()) {
+					const value = slider.value;
+					const scrub = this.beginProgressScrub({ watchRail: true });
+					if (scrub) {
+						this.previewProgressScrub(this.watchTimeFromSlider(value), value, scrub);
+						this.finishProgressScrub(scrub);
+					}
+				} else this.seekTo(readTime());
 			});
 			slider.addEventListener('change', () => {
 				if (this._progressScrub?.range && !this.isLocked && slider.value !== this._progressScrub.value) {
@@ -1431,40 +1939,54 @@
 			if (previous) this.finishProgressScrub(previous, true);
 			if (contact.range) this._cancelProgressPointerTail?.();
 			this._finishedProgressValue = null;
+			const watchRail = !!(contact.range || contact.watchRail) && this.watchUsesTimeline();
+			const visual = watchRail && this._watchPhase ? { type: this._watchPhase.type, elapsed: this._watchPhase.elapsed } : null;
 			const scrub = {
-				pointer: contact.pointer, range: contact.range, chart: this.chart,
-				resume, time: this.getCurrentTime(), value: this.progressSlider?.value
+				pointer: contact.pointer, range: contact.range, watchRail, chart: this.chart, visual,
+				resume, time: this.getCurrentTime(), value: watchRail ?
+					String(this.watchFraction(this.getCurrentTime()) * 100) : this.progressSlider?.value
 			};
 			this._progressScrub = scrub;
 			if (this.isPlaying && !this.isPaused) this.togglePause();
 			else this.showControls?.();
+			this.cancelWatchPhase();
+			this._watchScrubVisual = visual;
 			this.cancelPreviewHitSounds();
 			this.updateNoteStatesForSeek(scrub.time);
+			if (visual) this.paintWatchDisplay();
 			return scrub;
 		}
 
 		previewProgressScrub(time, value, scrub = this._progressScrub) {
 			if (!scrub || this._progressScrub !== scrub || scrub.chart !== this.chart || !Number.isFinite(time)) return;
 			time = Math.max(0, Math.min(time, this.audioDuration));
+			const point = scrub.watchRail && value != null ? this.watchPointFromSlider(value) : null;
+			scrub.visual = this._watchScrubVisual = point?.visual || null;
+			if (point) time = point.time;
+			this._watchFinished = false;
 			if (value == null) {
-				value = time / this.audioDuration * 100;
+				value = this.watchFraction(time) * 100;
 				if (this.progressSlider) this.progressSlider.value = value;
 			}
-			scrub.value = value;
-			if (scrub.time === time) return;
+			scrub.value = String(value);
+			const moved = scrub.time !== time;
 			scrub.time = this.pauseTime = time;
 			this.updateSongProgress(time);
-			this.progressSlider?.style.setProperty('--progress', value + '%');
+			this.progressSlider?.style.setProperty('--progress', (point ? value : this.watchFraction(time) * 100) + '%');
 			if (this.timeDisplay) {
 				this.timeDisplay.textContent = `${this.formatTime(time)} / ${this.formatTime(this.audioDuration)}`;
 			}
-			this.updateNoteStatesForSeek(time);
-			this.render(time);
+			if (moved) {
+				this.updateNoteStatesForSeek(time);
+				this.render(time);
+			}
+			this.paintWatchDisplay();
 		}
 
 		finishProgressScrub(scrub, abandoned = false) {
 			if (!scrub || this._progressScrub !== scrub) return;
 			this._progressScrub = null;
+			this._watchScrubVisual = null;
 			scrub.controller?.abort();
 			if (scrub.timer != null) clearTimeout(scrub.timer);
 			if (scrub.range) {
@@ -1473,7 +1995,14 @@
 			}
 			if (abandoned || scrub.chart !== this.chart) return;
 			this.pauseTime = scrub.time;
-			if (scrub.resume && this.isPlaying && this.isPaused) {
+			if (scrub.visual && this.watchOption(scrub.visual.type)) {
+				this.beginWatchPhase(scrub.visual.type, { elapsed: scrub.visual.elapsed, paused: !scrub.resume, primeAudio: false });
+				return;
+			}
+			this.paintWatchDisplay();
+			if (this._watchOptions && this.watchEligible()) this.updateWatchPlaybackProgress(scrub.time, true);
+			if (scrub.resume && this.isPlaying && this.isPaused &&
+				(!this.watchUsesTimeline() || scrub.time < this.audioDuration)) {
 				this.start();
 			} else if (this.useHtml5Audio && this.html5Audio) {
 				// 已暂停时只提交一次，不在每次滑动时请求音乐。
@@ -1871,6 +2400,7 @@
 				} else {
 					this.bindCustomInlineCanvas(custom);
 				}
+				this.syncWatchDisplay();
 				return;
 			}
 			// 电脑内嵌的「填充」使用 PC 版式，但不改实际选项与导出比例。
@@ -1904,6 +2434,8 @@
 				this.ctx.setTransform(1, 0, 0, 1, 0, 0);
 				this.ctx.translate(this.canvas.width / 2, this.canvas.height / 2 + this.getJudgeLineOffset());
 			}
+
+			this.syncWatchDisplay();
 
 			// 已全屏时也允许切换比例。
 			if (this.container && this.isOwnedFullscreen()) {
@@ -2013,9 +2545,15 @@
 			}
 		}
 
-		startLoadedPreview() {
+		startLoadedPreview(skipIntro = false) {
 			this.overlay.classList.add('hidden');
 			this.container.querySelector('.rizplayer-controls-wrapper').classList.add('visible');
+			this._watchFinished = false;
+			this.syncWatchDisplay();
+			const skip = skipIntro || this._watchSkipIntroOnce;
+			this._watchSkipIntroOnce = false;
+			this._watchIntroStarted = false;
+			if (!skip && this.pauseTime === 0 && this.beginWatchPhase('intro')) return;
 			this.start();
 		}
 
@@ -2197,6 +2735,7 @@
 		}
 
 		playHitSound(type) {
+			if (this._watchPhase && !this.exportMode) return;
 			// 只处理 Tap、Drag 和 Hold；Drag 使用单独的打击音。
 			if (!isPlayableNoteType(type)) return;
 			const bufferIndex = type === 1 ? 1 : 0;
@@ -2315,7 +2854,9 @@
 		}
 
 		start() {
-			if (this._progressScrub) return;
+			if (this._progressScrub || this._watchPhase) return;
+			if (this.watchUsesTimeline() && this.pauseTime >= this.audioDuration) return;
+			const ticket = this._watchPlaybackTicket = { chart: this.chart };
 			this.resetPreviewFrameClock();
 
 			// 确保 masterGainNode 已创建
@@ -2331,11 +2872,15 @@
 				try { this.html5Audio.volume = this.masterVolume; } catch (_) {}
 				this.html5Audio.currentTime = this.pauseTime;
 				this.html5Audio.playbackRate = this.playbackRate;
-				this.html5Audio.play().catch(() => {});
-
 				const element = this.html5Audio;
+				element.play().catch(() => {
+					if (this._watchIntroStarted && this._watchPlaybackTicket === ticket && this.html5Audio === element) {
+						this._watchSkipIntroOnce = true;
+						this.stop();
+					}
+				});
 				element.onended = () => {
-					if (this.html5Audio === element && element.ended && this.isPlaying && !this.isPaused) this.stop(true);
+					if (this.html5Audio === element && element.ended) this.completePreviewAudio(ticket);
 				};
 				this.html5Audio.onwaiting = () => {
 					if (this.html5Audio === element && this.isPlaying && !this.isPaused) this._enterBuffering();
@@ -2369,16 +2914,24 @@
 			this.container.classList.remove('paused');
 			this.showControls(); // 初始显示控制栏，之后自动收起
 			this.updateSongProgress(this.pauseTime);
+			this.updateWatchMarkers();
 
 			this.loop();
 		}
 
 		bindBufferEnd(source) {
-			// 停止、跳转或重播时，旧音源的 ended 可能在新音源启动后才到。
-			// 只让当前音源结束这次播放。
+			const ticket = this._watchPlaybackTicket;
+			// 停止、跳转或重播时，只让当前音源结束这次播放。
 			source.onended = () => {
-				if (this.audioSource === source && this.isPlaying && !this.isPaused) this.stop(true);
+				if (this.audioSource === source) this.completePreviewAudio(ticket);
 			};
+		}
+
+		completePreviewAudio(ticket) {
+			if (!ticket || this._watchPlaybackTicket !== ticket || ticket.chart !== this.chart ||
+				!this.isPlaying || this.isPaused || this._watchPhase || this._progressScrub) return false;
+			this.handleWatchNaturalEnd();
+			return true;
 		}
 
 
@@ -2439,6 +2992,11 @@
 		loop(timestamp) {
 			if (!this.isPlaying || this.isPaused || this._progressScrub) return;
 
+			// 页面恢复后，音频可能已自然结束，但旧的 ended 仍在等待派发。
+			// 渲染前认领同一轮结束，稍后到达的事件不会再重播一次。
+			if (this.watchOption('loop') && this.useHtml5Audio && this.html5Audio?.ended &&
+				this.completePreviewAudio(this._watchPlaybackTicket)) return;
+
 			// 缓冲期间继续轮询，不渲染
 			if (this._isBuffering) {
 				this.resetPreviewFrameClock();
@@ -2486,7 +3044,7 @@
 
 			// 更新进度滑块
 			if (this.progressSlider && this.audioDuration > 0) {
-				const progress = (currentTime / this.audioDuration) * 100;
+				const progress = this.watchFraction(currentTime) * 100;
 				this.progressSlider.value = Math.min(100, progress);
 				this.progressSlider.style.setProperty('--progress', progress + '%');
 			}
@@ -2498,6 +3056,7 @@
 			}
 
 			this.render(currentTime, this.exportMode ? undefined : delta);
+			if (this._watchHud || this.watchOption('hud')) this.paintWatchDisplay();
 
 			this.animationId = requestAnimationFrame(now => this.loop(now));
 		}
@@ -2535,9 +3094,17 @@
 			this.drawBackground(tick);
 
 
-			// 更新 Canvas 实例
+			// 原版判定线窗口使用谱面画布的 floor，不随视口、相机或播放倍速变化。
+			const windowSpeed = this.nativeCurveFrame.speed;
+			const windowValid = Number.isFinite(windowSpeed) && windowSpeed > 0;
+			const windowAhead = windowValid ? nativeF32(8 / windowSpeed) : NaN;
+			const windowBehind = windowValid ? nativeF32(3 / windowSpeed) : NaN;
 			for (const canvasObj of this.canvasInstances) {
 				canvasObj.update(tick, frameTimeSeconds, frameScale, frameCamX);
+				const floor = windowValid ? canvasObj.nativeJudgedLineFloorAt(tick) : NaN;
+				canvasObj.nativeJudgedLineFloor = floor;
+				canvasObj.judgedLineMaxFloor = nativeF32(floor + windowAhead);
+				canvasObj.judgedLineMinFloor = nativeF32(floor - windowBehind);
 			}
 
 			// 判定线的几何只更新一次。曲线与判定环共用同一套位置；
@@ -3344,6 +3911,7 @@
 		}
 
 		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0) {
+			if (this._watchPhase) return;
 			const time = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey));
 		}
@@ -3423,6 +3991,17 @@
 
 		togglePause() {
 			if (!this.isPlaying) return;
+			if (this._watchPhase) {
+				const phase = this._watchPhase;
+				this.isPaused = !this.isPaused;
+				if (phase.raf != null) cancelAnimationFrame(phase.raf);
+				phase.raf = phase.last = null;
+				if (!this.isPaused) phase.frame(performance.now());
+				this.container.classList.toggle('paused', this.isPaused);
+				this.showControls();
+				this.updatePauseButton();
+				return;
+			}
 
 			if (this.isPaused) {
 				// 继续播放
@@ -3457,7 +4036,11 @@
 			return `${mins}:${secs.toString().padStart(2, '0')}`;
 		}
 
-		restart() {
+		restart(skipWatchIntro = false) {
+			this.cancelWatchPhase();
+			if (this.watchEligible() || this.watchOption('loop')) this.cancelPreviewHitSounds();
+			this._watchPlaybackTicket = null;
+			this._watchFinished = false;
 			this.finishProgressScrub(this._progressScrub, true);
 			this._cancelStageContact?.();
 			// 谱面未加载时先加载
@@ -3492,6 +4075,7 @@
 
 			// 保持遮盖层隐藏，从头播放
 			this.overlay.classList.add('hidden');
+			if (!skipWatchIntro && this.beginWatchPhase('intro')) return;
 			this.start();
 		}
 
@@ -3501,6 +4085,23 @@
 
 			// 把时间限制在有效范围内
 			time = Math.max(0, Math.min(time, this.audioDuration));
+			const inWatchPhase = !!this._watchPhase;
+			const resumeWatch = inWatchPhase && this.isPlaying && !this.isPaused;
+			if (inWatchPhase) this.cancelWatchPhase();
+			this._watchFinished = false;
+			if (inWatchPhase || (this.watchUsesTimeline() && time === this.audioDuration)) {
+				if (inWatchPhase) {
+					this.isPaused = true;
+					this.container.classList.add('paused');
+				} else if (!this.isPaused && this.isPlaying) this.togglePause();
+				this.pauseTime = time;
+				if (this.html5Audio) this.html5Audio.currentTime = time;
+				this.updateNoteStatesForSeek(time);
+				this.updateWatchPlaybackProgress(time, true);
+				if (resumeWatch && time < this.audioDuration) this.start();
+				else { this.updatePauseButton(); this.render(time); }
+				return;
+			}
 
 			// 停止当前音频
 			if (this.useHtml5Audio && this.html5Audio) {
@@ -3545,6 +4146,12 @@
 		}
 
 		stop(reachedEnd = false) {
+			this.cancelWatchPhase();
+			this._watchPlaybackTicket = null;
+			this._watchIntroStarted = false;
+			if (!reachedEnd) this._watchFinished = false;
+			this._watchHud?.paint(false);
+			this._watchHudAt = null;
 			this.finishProgressScrub(this._progressScrub, true);
 			this._cancelStageContact?.();
 			this.isPlaying = false;
@@ -3577,7 +4184,9 @@
 			}
 
 			this.pauseTime = 0;
-			this.updateSongProgress(reachedEnd ? this.audioDuration : null);
+			if (reachedEnd && this._watchFinished) this.updateWatchPlaybackProgress(this.audioDuration, true);
+			else this.updateSongProgress(reachedEnd ? this.audioDuration : null);
+			if (!reachedEnd && this._watchMarkersGroup) this._watchMarkersGroup.hidden = true;
 			this.overlay.classList.remove('hidden');
 			this.playBtn.disabled = false;
 			this.playBtn.style.display = '';
@@ -3600,6 +4209,581 @@
 				this.chart = null;
 			}
 		}
+
+
+		watchEligible() {
+			return this.isCoarseInputDevice() && !this.pcMode && !this.exportMode;
+		}
+
+		watchOption(key) {
+			if (!this._watchOptions || this.exportMode) return false;
+			// 循环是播放偏好。手机旋转成 PC 版式时，已启用的循环仍然有效。
+			if (key === 'loop') return !!this._watchOptions.loop;
+			if (!this.watchEligible()) return false;
+			if (key === 'intro' || key === 'outro') return !this._watchOptions.skip;
+			return !!this._watchOptions[key];
+		}
+
+		watchUsesTimeline() {
+			return this.watchOption('intro') || this.watchOption('outro') || this.watchOption('loop');
+		}
+
+		watchTimeline() {
+			const audio = this.audioDuration || 0;
+			if (!(audio > 0)) return { head: 0, tail: 0, audio: 0, total: 0 };
+			const head = this.watchOption('intro') ? WATCH_INTRO : 0;
+			const tail = this.watchOption('outro') ? WATCH_OUTRO : 0;
+			return { head, tail, audio, total: head + audio + tail };
+		}
+
+		watchPointFromSlider(value) {
+			const { head, tail, audio, total } = this.watchTimeline();
+			const t = Math.max(0, Math.min(100, Number(value) || 0)) / 100 * total;
+			if (head > 0 && t < head) return { time: 0, visual: { type: 'intro', elapsed: t } };
+			if (tail > 0 && t >= head + audio) return { time: audio, visual: { type: 'outro', elapsed: Math.min(tail, t - head - audio) } };
+			return { time: Math.max(0, Math.min(audio, t - head)), visual: null };
+		}
+
+		watchTimeFromSlider(value) { return this.watchPointFromSlider(value).time; }
+
+		watchFraction(time) {
+			const { head, tail, audio, total } = this.watchTimeline();
+			if (!total) return 0;
+			const phase = this._watchScrubVisual || this._watchPhase;
+			if (phase?.type === 'intro') return Math.min(head, phase.elapsed) / total;
+			if (phase?.type === 'outro') return (head + audio + Math.min(tail, phase.elapsed)) / total;
+			if (this._watchFinished && time >= audio) return 1;
+			return Math.max(0, Math.min(1, (head + Math.max(0, Math.min(time, audio))) / total));
+		}
+
+		updateWatchPlaybackProgress(time, setClock = false) {
+			this.updateSongProgress(time);
+			if (this.progressSlider && this.audioDuration > 0) {
+				const pct = this.watchFraction(time) * 100;
+				this.progressSlider.value = pct;
+				this.progressSlider.style.setProperty('--progress', pct + '%');
+			}
+			if (setClock && this.timeDisplay && this.audioDuration > 0) {
+				const text = this.formatTime(Math.max(0, Math.min(time, this.audioDuration))) +
+					' / ' + this.formatTime(this.audioDuration);
+				if (this.timeDisplay.textContent !== text) this.timeDisplay.textContent = text;
+			}
+		}
+
+		bindWatchSettings() {
+			const panel = this.container.querySelector('.rizplayer-drawer-panel');
+			if (!panel || !this.isCoarseInputDevice()) return;
+			let preferences;
+			try { preferences = JSON.parse(window.localStorage?.getItem(WATCH_PREF) || '{}'); } catch (_) {}
+			const keys = { skip: '跳过片头片尾', mirror: '水平翻转', hud: '底部信息' };
+			this._watchOptions = {};
+			const settings = document.createElement('details');
+			settings.className = 'riz-watch-settings';
+			settings.hidden = true;
+			const title = document.createElement('div');
+			title.className = 'riz-watch-drawer-heading';
+			title.textContent = '播放设置';
+			title.hidden = true;
+			panel.prepend(title);
+			const trigger = document.createElement('summary');
+			trigger.textContent = '显示效果';
+			const submenu = document.createElement('div');
+			submenu.className = 'riz-watch-effects-panel';
+			const header = document.createElement('div');
+			header.className = 'riz-watch-effects-heading';
+			const back = document.createElement('button');
+			back.type = 'button';
+			back.textContent = '返回';
+			const subTitle = document.createElement('span');
+			subTitle.textContent = '显示效果';
+			header.append(back, subTitle);
+			submenu.append(header);
+			settings.append(trigger, submenu);
+			const close = () => {
+				settings.open = false;
+				panel.scrollTop = 0;
+				trigger.focus({ preventScroll: true });
+			};
+			back.addEventListener('click', close);
+			settings.addEventListener('toggle', () => {
+				panel.scrollTop = 0;
+				if (settings.open && document.activeElement === trigger) back.focus({ preventScroll: true });
+			});
+			const group = panel.parentElement;
+			const onDrawer = () => {
+				if (!group?.classList.contains('open')) settings.open = false;
+				else this.layoutWatchSettings();
+			};
+			if (typeof MutationObserver === 'function' && group)
+				new MutationObserver(onDrawer).observe(group, { attributes: true, attributeFilter: ['class'] });
+			group?.querySelector('.rizplayer-drawer-btn')?.addEventListener('click', () => requestAnimationFrame(onDrawer));
+			window.addEventListener('resize', onDrawer);
+			window.visualViewport?.addEventListener('resize', onDrawer);
+			window.visualViewport?.addEventListener('scroll', onDrawer, { passive: true });
+			if (typeof ResizeObserver === 'function') new ResizeObserver(onDrawer).observe(this.container);
+			const write = (input, key) => {
+				this._watchOptions[key] = input.checked;
+				try { window.localStorage?.setItem(WATCH_PREF, JSON.stringify(this._watchOptions)); } catch (_) {}
+				window.dispatchEvent(new CustomEvent(WATCH_PREF, { detail: { ...this._watchOptions } }));
+			};
+			const add = (key, text, parent) => {
+				const row = document.createElement('label'), input = document.createElement('input');
+				row.className = 'riz-watch-option';
+				input.type = 'checkbox';
+				input.setAttribute('role', 'switch');
+				input.dataset.watchOption = key;
+				input.checked = this._watchOptions[key] = preferences?.[key] === true;
+				input.addEventListener('change', () => write(input, key));
+				const description = document.createElement('span');
+				description.textContent = text;
+				row.append(input, description);
+				parent.appendChild(row);
+				return row;
+			};
+			panel.appendChild(settings);
+			for (const [key, text] of Object.entries(keys)) add(key, text, submenu);
+			const loop = add('loop', '循环播放', panel);
+			loop.hidden = true;
+			const top = this._songProgressSwitch?.closest('label');
+			const topSlot = top ? document.createComment('riz-watch-top-progress') : null;
+			if (topSlot) top.before(topSlot);
+			this._watchSettings = { settings, submenu, loop, top, topSlot, title, panel, group };
+			const read = values => {
+				for (const input of [...submenu.querySelectorAll('[data-watch-option]'), loop.firstElementChild]) {
+					const key = input.dataset.watchOption;
+					this._watchOptions[key] = input.checked = values?.[key] === true;
+				}
+				this.syncWatchDisplay();
+			};
+			window.addEventListener(WATCH_PREF, event => read(event.detail));
+			window.addEventListener('storage', event => {
+				if (event.key !== WATCH_PREF && event.key !== null) return;
+				try { read(JSON.parse(event.newValue || '{}')); } catch (_) {}
+			});
+			const hover = event => event.pointerType === 'mouse' && this.watchEligible();
+			let hoverOpened = false;
+			let ignoreHoverClick = false;
+			trigger.addEventListener('pointerenter', event => {
+				if (hover(event) && !settings.open) {
+					settings.open = true;
+					hoverOpened = true;
+					ignoreHoverClick = true;
+				}
+			});
+			trigger.addEventListener('click', event => {
+				if (event.detail && ignoreHoverClick && settings.open) event.preventDefault();
+				ignoreHoverClick = false;
+				hoverOpened = false;
+			});
+			group?.addEventListener('pointerleave', event => {
+				if (!hover(event)) return;
+				ignoreHoverClick = false;
+				if (hoverOpened && !settings.contains(document.activeElement)) settings.open = false;
+				hoverOpened = false;
+			});
+			settings.addEventListener('keydown', event => {
+				if (event.key === 'Escape' && settings.open) {
+					event.preventDefault();
+					event.stopPropagation();
+					close();
+				}
+			});
+			this.watchBindMarkers();
+			this.syncWatchDisplay();
+			// A paused phase has no paint loop. Observe settled layout independently of audio.
+			if (typeof ResizeObserver === 'function') {
+				const elements = new Set([this.container, this.stage, this.mainCanvas || this.canvas, this._controlsWrapper]);
+				this._watchGeometryObserver = new ResizeObserver(() => this.scheduleWatchGeometry());
+				for (const element of elements) if (element) this._watchGeometryObserver.observe(element);
+			}
+		}
+
+		scheduleWatchGeometry() {
+			if (this._watchGeometryFrame != null ||
+				(!this._watchPhase && !this._watchScrubVisual &&
+					(!this._watchHud || (!this.isPlaying && !this.isPaused)))) return;
+			this._watchGeometryFrame = requestAnimationFrame(() => {
+				this._watchGeometryFrame = null;
+				this.paintWatchDisplay();
+			});
+		}
+
+		layoutWatchSettings() {
+			const ui = this._watchSettings, parent = this.container;
+			if (!ui || !this.watchEligible() || !ui.group?.classList.contains('open')) return;
+			const player = parent.getBoundingClientRect(), edge = ui.group.getBoundingClientRect();
+			const viewport = window.visualViewport;
+			const left = Math.max(player.left, viewport?.offsetLeft || 0);
+			const right = Math.min(player.right, (viewport?.offsetLeft || 0) + (viewport?.width || innerWidth));
+			const top = Math.max(player.top, viewport?.offsetTop || 0);
+			const width = Math.min(272, Math.max(0, right - left - 16));
+			const wantedRight = Math.min(Math.max(edge.right, left + width + 8), right - 8);
+			ui.panel.style.setProperty('--riz-watch-drawer-width', width + 'px');
+			ui.panel.style.setProperty('--riz-watch-drawer-space', Math.max(0, edge.top - top - 15) + 'px');
+			ui.panel.style.setProperty('--riz-watch-drawer-shift', (edge.right - wantedRight) + 'px');
+		}
+
+		watchBindMarkers() {
+			if (!this.progressSlider?.parentElement) return;
+			const group = document.createElement('div');
+			group.className = 'riz-watch-markers';
+			group.hidden = true;
+			this.progressSlider.parentElement.appendChild(group);
+			this._watchMarkers = ['正片开始', '退场开始'].map((label, i) => {
+				const button = document.createElement('button');
+				button.type = 'button';
+				button.hidden = true;
+				button.setAttribute('aria-label', label);
+				button.className = 'riz-watch-marker';
+				group.appendChild(button);
+				const activate = () => {
+					if (this.isLocked || this._progressScrub || !this.chart || !(this.audioDuration > 0)) return;
+					if (!i && this.watchOption('intro')) {
+						if (!this.isPlaying) {
+							this._watchFinished = false;
+							this.initRenderObjects();
+							this.pauseTime = 0;
+							this.startLoadedPreview(true);
+						} else {
+							if (this._watchPhase?.type === 'intro' && this.isPaused) this.isPaused = false;
+							this.seekTo(0);
+							if (this.isPaused) this.togglePause();
+						}
+					} else if (i && this.watchOption('outro')) {
+						this.beginWatchPhase('outro');
+					}
+				};
+				// A click on a marker jumps; a drag starting on the same marker still scrubs.
+				let contact = null;
+				button.addEventListener('pointerdown', event => {
+					if (event.button !== 0 || event.isPrimary === false || this.isLocked || this._progressScrub ||
+						!this.chart || !(this.audioDuration > 0)) return;
+					event.preventDefault();
+					contact = { id: event.pointerId, x: event.clientX, y: event.clientY, drag: false };
+					try { button.setPointerCapture(event.pointerId); } catch (_) {}
+				});
+				const move = (event, pointer) => {
+					if (!pointer.drag && Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) >= 7) {
+						pointer.drag = true;
+						pointer.scrub = this.beginProgressScrub({ pointer: pointer.id, watchRail: true });
+					}
+					if (!pointer.scrub || this._progressScrub !== pointer.scrub) return;
+					const rail = this.progressSlider.getBoundingClientRect(), thumb = 6;
+					const pct = Math.max(0, Math.min(100, (event.clientX - rail.left - thumb) / Math.max(1, rail.width - 2*thumb) * 100));
+					this.progressSlider.value = pct;
+					this.previewProgressScrub(this.watchTimeFromSlider(pct), this.progressSlider.value, pointer.scrub);
+				};
+				button.addEventListener('pointermove', event => {
+					if (contact?.id === event.pointerId) move(event, contact);
+				});
+				const end = (event, cancelled = false) => {
+					if (contact?.id !== event.pointerId) return;
+					const pointer = contact;
+					contact = null;
+					if (!cancelled) move(event, pointer);
+					if (pointer.scrub) this.finishProgressScrub(pointer.scrub);
+					else if (!pointer.drag && !cancelled) activate();
+				};
+				button.addEventListener('pointerup', end);
+				button.addEventListener('pointercancel', event => end(event, true));
+				button.addEventListener('lostpointercapture', event => end(event, true));
+				button.addEventListener('click', event => { if (event.detail === 0) activate(); });
+				return button;
+			});
+			this._watchMarkersGroup = group;
+			const layout = () => this.layoutWatchMarkers();
+			if (typeof ResizeObserver === 'function') {
+				const observer = new ResizeObserver(layout);
+				observer.observe(this.progressSlider);
+				observer.observe(this.progressSlider.parentElement);
+			}
+			window.addEventListener('resize', layout);
+		}
+
+		layoutWatchMarkers() {
+			const group = this._watchMarkersGroup, slider = this.progressSlider;
+			if (!group || group.hidden) return;
+			const rail = slider.getBoundingClientRect(), parent = slider.parentElement.getBoundingClientRect();
+			if (!(rail.width > 0 && rail.height > 0)) return;
+			const thumbRadius = 6; // 12 CSS px in the range's native slider-thumb rules.
+			group.style.setProperty('--riz-watch-markers-left', (rail.left - parent.left + thumbRadius) + 'px');
+			const travel = Math.max(0, rail.width - 2*thumbRadius);
+			group.style.setProperty('--riz-watch-markers-width', travel + 'px');
+			group.style.setProperty('--riz-watch-markers-top', (rail.top - parent.top + rail.height / 2) + 'px');
+			for (const [index, name] of [[0, 'intro'], [1, 'outro']]) {
+				const button = this._watchMarkers[index];
+				const fraction = Number.parseFloat(button.style.getPropertyValue('--riz-marker-position')) / 100;
+				const x = button.hidden || !Number.isFinite(fraction) ? -10 : thumbRadius + travel*fraction;
+				slider.style.setProperty('--riz-watch-rail-' + name, x + 'px');
+			}
+		}
+
+		updateWatchMarkers() {
+			const group = this._watchMarkersGroup;
+			if (!group) return;
+			const { head, tail, audio, total } = this.watchTimeline();
+			const enabled = !!this.chart && audio > 0 && (head > 0 || tail > 0);
+			group.hidden = !enabled;
+			const [intro, outro] = this._watchMarkers;
+			intro.hidden = !enabled || !head;
+			outro.hidden = !enabled || !tail;
+			if (!enabled) return;
+			intro.style.setProperty('--riz-marker-position', head / total * 100 + '%');
+			outro.style.setProperty('--riz-marker-position', (head + audio) / total * 100 + '%');
+			this.layoutWatchMarkers();
+		}
+
+		syncWatchDisplay() {
+			if (!this._watchSettings) return;
+			const { settings, submenu, loop, top, topSlot, title } = this._watchSettings;
+			const allowed = this.watchEligible();
+			settings.hidden = loop.hidden = title.hidden = !allowed;
+			if (!allowed) settings.open = false;
+			if (top && topSlot?.parentNode) {
+				if (allowed && top.parentNode !== submenu) submenu.appendChild(top);
+				else if (!allowed && top.parentNode === submenu) topSlot.after(top);
+			}
+			const mirror = this.watchOption('mirror');
+			const canvas = this.mainCanvas || this.canvas;
+			if (this._watchMirror !== mirror) canvas.classList.toggle('riz-watch-mirrored', mirror);
+			if (this._fillLayout && this.isOwnedFullscreen() && (mirror || this._watchMirror)) {
+				// 内联全屏样式优先于 CSS，因此在这里同步舞台的镜像状态。
+				this.setFullscreenStyles(canvas, { scale: mirror ? '-1 1' : 'none' });
+			}
+			this._watchMirror = mirror;
+			const active = this._watchPhase;
+			if (active && !this.watchOption(active.type)) {
+				this.finishWatchPhase(active);
+				return;
+			}
+			if (allowed && (this.watchOption('outro') || this.watchOption('intro'))) this.prepareWatchMasks();
+			if (allowed && (typeof document.readyState === 'string')) {
+				this.getWatchMetadata(true);
+				this.layoutWatchSettings();
+			}
+			this.updateWatchMarkers();
+			if (this.chart && (this.isPlaying || this._watchFinished)) this.updateWatchPlaybackProgress(this.getCurrentTime());
+			this.paintWatchDisplay();
+		}
+
+		getWatchMetadata(needCover = false) {
+			const scope = this.container;
+			const options = this._watchMetadataRoot ? { root: this._watchMetadataRoot } : undefined;
+			this._watchMetadata ||= readWatchMetadata(scope, options);
+			const queueCover = () => {
+				const url = this._watchMetadata?.coverUrl;
+				if (url && this._watchCoverEntry?.url !== url) {
+					const entry = this._watchCoverEntry = watchPreloadArtwork(scope.ownerDocument, url);
+					entry?.promise.then(() => {
+						if (this._watchCoverEntry === entry && entry.state === 'ready') this.paintWatchDisplay();
+					});
+				}
+			};
+			if (needCover) queueCover();
+			if (!this._watchMetadataPromise && (this.watchOption('hud') || needCover)) {
+				this._watchMetadataPromise = loadWatchMetadata(scope, options).then(meta => {
+					this._watchMetadata = meta;
+					queueCover();
+					this.paintWatchDisplay();
+				}).catch(() => {});
+			}
+			return this._watchMetadata;
+		}
+
+		prepareWatchMasks() {
+			if (this._watchMasksPending) return;
+			this._watchMasksPending = true;
+			const doc = this.container.ownerDocument;
+			const base = '/extensions/RizPlayer/resources/textures/';
+			this._watchMasks = {};
+			for (const [key, name, tag] of [
+				['circleUrl', 'WatchCircle-apk280.png', '7793704f']
+			]) {
+				const img = doc.createElement('img');
+				const url = base + name + '?v=' + tag;
+				img.onload = () => {
+					this._watchMasks[key] = url;
+					this.paintWatchDisplay();
+				};
+				img.src = url;
+			}
+		}
+
+		paintWatchDisplay() {
+			const phase = this._watchScrubVisual || this._watchPhase;
+			const showHud = this.watchOption('hud') && (this.isPlaying || this.isPaused) && (!phase || phase.type === 'outro' || phase.elapsed >= 1.3);
+			if (!phase && !showHud) {
+				this._watchOverlay?.paint('hidden', 0);
+				this._watchHud?.paint(false);
+				this._watchHudAt = null;
+				return;
+			}
+			const stage = this.stage || this.container;
+			const cvs = this.mainCanvas || this.canvas;
+			const box = this.getFullscreenContentBox(cvs);
+			const aspect = cvs.width / cvs.height;
+			const width = Math.min(box.width, box.height * aspect);
+			const height = Math.min(box.height, box.width / aspect);
+			if (!(width > 0 && height > 0)) return;
+			const anchor = this.getFullscreenContentBox(stage);
+			// Positioned children start at the padding edge, not the content edge.
+			const left = box.x + (box.width - width) / 2 - anchor.x + anchor.left + (Number(stage.scrollLeft) || 0);
+			const top = box.y + (box.height - height) / 2 - anchor.y + anchor.top + (Number(stage.scrollTop) || 0);
+			const layout = { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' };
+			const place = node => {
+				for (const [property, value] of Object.entries(layout)) {
+					if (node.style[property] !== value) node.style[property] = value;
+				}
+			};
+			const meta = this.getWatchMetadata(!!phase || this.watchOption('outro') || this.watchOption('intro'));
+			const cover = this._watchCoverEntry;
+			const displayMeta = { ...meta, coverUrl: cover?.state === 'ready' ? cover.url : '',
+				designer: meta?.chartDesigners?.[watchChartCreditKey(this.normalDiffs[this.currentDiffIndex])] };
+			const themeAt = phase?.type === 'intro' ? 0 : (this.currentTick || 0);
+			const theme = this.chart?.themes?.length ? this.getThemeColor(themeAt, 2) : null;
+			const accent = theme ? getRGBAString(theme) : undefined;
+			if (showHud) {
+				if (!this._watchHud) {
+					this._watchHud = makeWatchHud(stage);
+					if (this._watchOverlay?.node?.parentNode === stage) stage.insertBefore(this._watchHud.node, this._watchOverlay.node);
+				}
+				place(this._watchHud.node);
+				this._watchHudAt ??= performance.now();
+				const time = phase?.type === 'intro' ? phase.elapsed - 1.3 :
+					phase?.type === 'outro' ? 1 : (performance.now() - this._watchHudAt) / 1000;
+				this._watchHud.paint(true, time, { ...meta, hudColor: accent }, { width, height });
+			} else {
+				this._watchHud?.paint(false);
+				this._watchHudAt = null;
+			}
+			if (phase) {
+				this._watchOverlay ||= makeWatchOverlay(stage);
+				place(this._watchOverlay.node);
+				const controls = this._controlsWrapper;
+				let controlsTop;
+				if (phase.type === 'intro' && this.isCoarseInputDevice() && !this.isLocked && controls &&
+					(this.isPaused || this.controlsVisible)) {
+					const bounds = controls.getBoundingClientRect();
+					const overlayTop = box.y + (box.height - height) / 2;
+					const overlayLeft = box.x + (box.width - width) / 2;
+					if (bounds.height && bounds.width && bounds.bottom > overlayTop &&
+					    bounds.top < overlayTop + height && bounds.right > overlayLeft &&
+					    bounds.left < overlayLeft + width) controlsTop = bounds.top - overlayTop;
+				}
+				this._watchOverlay.paint(phase.type, phase.elapsed,
+					{ ...displayMeta, accent }, { width, height, ...this._watchMasks, controlsTop });
+			} else this._watchOverlay?.paint('hidden', 0);
+		}
+
+		beginWatchPhase(type, options = {}) {
+			if (!this.watchOption(type) || !this.chart || !(this.audioDuration > 0)) return false;
+			this.prepareWatchMasks();
+			this.cancelWatchPhase();
+			this._watchFinished = false;
+			this.cancelPreviewHitSounds();
+			if (this.animationId) cancelAnimationFrame(this.animationId);
+			this.animationId = null;
+			this._exitBuffering();
+			this._watchPlaybackTicket = null;
+			const source = this.audioSource;
+			this.audioSource = null;
+			if (source) { try { source.stop(); } catch (_) {} }
+			const element = this.html5Audio;
+			if (element) { element.onended = element.onwaiting = element.onplaying = null; element.pause(); }
+			const time = type === 'intro' ? 0 : this.audioDuration;
+			this.pauseTime = time;
+			this.getWatchMetadata(true);
+			const artwork = this._watchCoverEntry;
+			const limit = type === 'intro' ? WATCH_INTRO : WATCH_OUTRO;
+			const phase = this._watchPhase = { type, chart: this.chart,
+				elapsed: Math.max(0, Math.min(limit, options.elapsed || 0)), last: null, raf: null,
+				coverWaitUntil: !options.paused && options.primeAudio !== false && type === 'intro' && artwork?.state === 'pending' ?
+					performance.now() + 240 : 0 };
+			this.hideSongProgress();
+			// 只给 HTMLAudio 预热权限：静音、立即暂停并归零。真正播放仍在动画结束后开始。
+			if (type === 'intro' && element && options.primeAudio !== false) {
+				phase.primed = { element, muted: element.muted };
+				element.muted = true;
+				try {
+					element.currentTime = 0;
+					Promise.resolve(element.play()).then(() => {
+						if (this._watchPhase === phase) {
+							element.pause();
+							element.currentTime = 0;
+						}
+					}, () => {});
+				} catch (_) {}
+			}
+			this.isPlaying = true;
+			this.isPaused = !!options.paused;
+			this.overlay.classList.add('hidden');
+			this.container.classList.add('playing');
+			this.container.classList.toggle('paused', this.isPaused);
+			this.updatePauseButton();
+			this.showControls();
+			this.updateNoteStatesForSeek(time);
+			this.render(time);
+			this.updateWatchMarkers();
+			const frame = now => {
+				phase.raf = null;
+				if (this._watchPhase !== phase) return;
+				if (this.chart !== phase.chart) { this.cancelWatchPhase(); return; }
+				if (phase.coverWaitUntil > now && this._watchCoverEntry?.state === 'pending') {
+					if (!this.isPaused) phase.raf = requestAnimationFrame(frame);
+					return;
+				}
+				phase.coverWaitUntil = 0;
+				if (!this.isPaused && phase.last != null) phase.elapsed = Math.min(limit, phase.elapsed + (now - phase.last) / 1000);
+				phase.last = now;
+				this.updateWatchPlaybackProgress(time, true);
+				this.paintWatchDisplay();
+				if (phase.elapsed >= limit && !this.isPaused) this.finishWatchPhase(phase);
+				else if (!this.isPaused) phase.raf = requestAnimationFrame(frame);
+			};
+			phase.frame = frame;
+			frame(performance.now());
+			return true;
+		}
+
+		cancelWatchPhase() {
+			const phase = this._watchPhase;
+			if (!phase) return null;
+			this._watchPhase = null;
+			if (phase.raf != null) cancelAnimationFrame(phase.raf);
+			if (phase.primed) {
+				phase.primed.element.pause();
+				phase.primed.element.muted = phase.primed.muted;
+			}
+			this._watchOverlay?.paint('hidden', 0);
+			return phase;
+		}
+
+		finishWatchPhase(phase) {
+			if (this._watchPhase !== phase) return;
+			const paused = this.isPaused;
+			this.cancelWatchPhase();
+			if (phase.type === 'outro') {
+				this._watchFinished = true;
+				this.stop(true);
+				return;
+			}
+			this.pauseTime = 0;
+			this.initRenderObjects();
+			this._watchIntroStarted = true;
+			if (!paused) this.start();
+			else this.updateWatchPlaybackProgress(0, true);
+		}
+
+		handleWatchNaturalEnd() {
+			if (this._watchPhase || this._progressScrub) return;
+			this._watchPlaybackTicket = null;
+			if (this.watchOption('loop')) {
+				this.restart(true);
+			} else if (!this.beginWatchPhase('outro')) {
+				this.stop(true);
+			}
+		}
+
 
 		bindFullscreenModeSetting() {
 			const panel = this.container.querySelector('.rizplayer-drawer-panel');
@@ -3797,6 +4981,7 @@
 			this.updateCanvasForFullscreen(owned);
 			this.scheduleChartSwipeLayout();
 			if (owned) this.scheduleFullscreenLayout(true);
+			this.scheduleWatchGeometry();
 			this.scheduleInlineControlsLayout();
 			this.scheduleSongProgressLayout();
 		}
@@ -3867,6 +5052,7 @@
 			if (this.canvas.width !== w) this.canvas.width = w;
 			if (this.canvas.height !== h) this.canvas.height = h;
 			this.scheduleChartSwipeLayout();
+			this.scheduleWatchGeometry();
 			if (this.pcMode && this.gameCanvas) {
 				const gameW = Math.max(1, Math.round(h * GAME_REFERENCE_ASPECT));
 				if (this.gameCanvas.height !== h) this.gameCanvas.height = h;
@@ -4122,7 +5308,7 @@
 
 		layoutCustomSettings() {
 			const menu = this._customSettingsPanel, button = this._customSettingsButton;
-			if (this.ratio !== 'custom' || this.isOwnedFullscreen() ||
+			if (this.ratio !== 'custom' || this.isOwnedFullscreen() || this.watchEligible() ||
 				!button || !this._customSettingsGroup?.classList.contains('open')) {
 				this.clearCustomSettingsLayout();
 				return;
@@ -4286,7 +5472,7 @@
 				control.type = 'checkbox';
 				control.setAttribute('role', 'switch');
 				control.checked = this._songProgressEnabled;
-				control.style.cssText = 'accent-color:#5755a2;flex:0 0 auto';
+				control.style.cssText = 'accent-color:#767676;flex:0 0 auto';
 				label.appendChild(control);
 				const text = document.createElement('span');
 				text.textContent = '顶部进度条';
@@ -4322,10 +5508,11 @@
 		}
 
 		hideSongProgress() {
-			if (this._songProgressTicks == null) return;
+			const track = this._songProgressTrack;
+			if (!track || (this._songProgressTicks == null && track.style.display === 'none')) return;
 			this._songProgressTicks = this._songProgressPct = null;
-			this._songProgressTrack.style.display = 'none';
-			this._songProgressTrack.removeAttribute('aria-valuenow');
+			track.style.display = 'none';
+			track.removeAttribute('aria-valuenow');
 		}
 
 		scheduleSongProgressLayout() {
@@ -4366,7 +5553,9 @@
 			if (!track) return;
 			this._songProgressTime = time;
 			if (!this._songProgressEnabled) return;
-			if (!Number.isFinite(time) || !Number.isFinite(this.audioDuration) || !(this.audioDuration > 0)) {
+			// The top rail is part of the song HUD, not of either transition or its scrub preview.
+			if (this._watchPhase || this._watchScrubVisual || this._watchFinished ||
+				!Number.isFinite(time) || !Number.isFinite(this.audioDuration) || !(this.audioDuration > 0)) {
 				this.hideSongProgress();
 				return;
 			}
@@ -4938,6 +6127,7 @@
 			}
 			nativeFullscreenAspect.set(this.canvas, width / height);
 			this.resizePreview(width, height, pixelRatio);
+			this.syncWatchDisplay();
 			return true;
 		}
 
@@ -4994,6 +6184,7 @@
 			if (this._controlsWrapper) this._controlsWrapper.inert = this.isLocked;
 			this.updateLockedChartInput?.();
 			this.syncPreviewCursor();
+			if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
 
 			const lockBtn = this.container.querySelector('.rizplayer-lock-btn');
 			if (lockBtn) {
@@ -5033,7 +6224,10 @@
 			if (this.isLocked) return;
 			this.controlsVisible = true;
 			if (this._controlsWrapper) this._controlsWrapper.inert = false;
-			if (!this.container.classList.contains('show-controls')) this.container.classList.add('show-controls');
+			if (!this.container.classList.contains('show-controls')) {
+				this.container.classList.add('show-controls');
+				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
+			}
 			if (this.isPlaying && !this.isPaused && !this._progressScrub && !this._openControlPopup && !this._controlsKeyboardFocus?.()) {
 				// 鼠标移动只延长同一个截止时间，
 				// 不为每次高频事件新建定时器。
@@ -5067,7 +6261,10 @@
 			this.clearControlsHideTimer();
 			this.controlsVisible = false;
 			if (this._controlsWrapper) this._controlsWrapper.inert = true;
-			if (this.container.classList.contains('show-controls')) this.container.classList.remove('show-controls');
+			if (this.container.classList.contains('show-controls')) {
+				this.container.classList.remove('show-controls');
+				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
+			}
 		}
 
 		_enterBuffering() {
@@ -5092,6 +6289,8 @@
 			this._bufferCheckTimer = setTimeout(() => {
 				if (!this._isBuffering || !this.isPlaying || this.isPaused) return;
 				if (!this.useHtml5Audio || !this.html5Audio) return;
+				if (this.watchOption('loop') && this.html5Audio.ended &&
+					this.completePreviewAudio(this._watchPlaybackTicket)) return;
 
 				const cur = this.html5Audio.currentTime;
 				const buf = this.html5Audio.buffered;
@@ -5114,6 +6313,8 @@
 
 		getCurrentTime() {
 			if (this._progressScrub) return this._progressScrub.time;
+			if (this._watchPhase) return this._watchPhase.type === 'intro' ? 0 : this.audioDuration;
+			if (this._watchFinished) return this.audioDuration;
 			if (this.useHtml5Audio && this.html5Audio) {
 				return this.html5Audio.currentTime;
 			} else if (this.audioContext && this.isPlaying && !this.isPaused) {
@@ -5162,7 +6363,7 @@
 			const oldRate = this.playbackRate;
 			this.playbackRate = Math.max(0.25, Math.min(2, rate));
 			// 先记录当前播放位置，变更倍速后仍可按正确的时间基准计算。
-			if (this.isPlaying && !this.isPaused && !this.useHtml5Audio && this.audioContext) {
+			if (!this._watchPhase && this.isPlaying && !this.isPaused && !this.useHtml5Audio && this.audioContext) {
 				this.pauseTime = this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * oldRate;
 				this._startCtxTime = this.audioContext.currentTime;
 			}
@@ -5309,6 +6510,35 @@
 			const timeDelta = timeSeconds - currentTime;
 
 			return current.fp + timeDelta * current.value;
+		}
+
+		nativeJudgedLineFloorAt(tick) {
+			if (!this.sK.length) return 0;
+			const f = nativeF32, t = f(tick);
+			let lo = 0, hi = this.sK.length;
+			while (lo < hi) {
+				const i = (lo + hi) >>> 1;
+				if (f(this.sK[i].time) < t) lo = i + 1;
+				else hi = i;
+			}
+			const key = this.sK[Math.max(0, lo - 1)], start = f(key.time);
+			const { bpmShifts, bPM } = this.player.chart;
+			const bpm = f(bPM);
+			let elapsed;
+			if (bpmShifts.length === 0) {
+				elapsed = (t - start) * 60 / bpm;
+			} else {
+				// 原版先用双精度计算两个时刻，再转为单精度时间差。
+				let first = 0;
+				while (first + 1 < bpmShifts.length && f(bpmShifts[first + 1].time) <= start) ++first;
+				let last = first;
+				while (last + 1 < bpmShifts.length && f(bpmShifts[last + 1].time) <= t) ++last;
+				const from = bpmShifts[first], to = bpmShifts[last];
+				const startSeconds = (start - f(from.time)) / f(from.value) / bpm * 60 + f(from.floorPosition);
+				const endSeconds = (t - f(to.time)) / f(to.value) * 60 / bpm + f(to.floorPosition);
+				elapsed = endSeconds - startSeconds;
+			}
+			return f(f(key.fp) + f(f(elapsed) * f(key.value)));
 		}
 
 		nativePlacementFloorAt(tick) {
@@ -5464,6 +6694,15 @@
 		ctx.fill();
 	}
 
+	function judgedLineWindowOverlaps(point, nextPoint, startCanvas, endCanvas) {
+		const start = point?.nativeJudgedFloor, end = nextPoint?.nativeJudgedFloor;
+		const maxStart = startCanvas?.judgedLineMaxFloor, maxEnd = endCanvas?.judgedLineMaxFloor;
+		const minStart = startCanvas?.judgedLineMinFloor, minEnd = endCanvas?.judgedLineMinFloor;
+		if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(maxStart)
+			|| !Number.isFinite(maxEnd) || !Number.isFinite(minStart) || !Number.isFinite(minEnd)) return null;
+		return (start <= maxStart || end <= maxEnd) && (start >= minStart || end >= minEnd);
+	}
+
 	class LineObject {
 		constructor(player, index, info) {
 			this.player = player;
@@ -5494,6 +6733,14 @@
 			// 预计算各端点的 floor 位置
 			this.initPointFloorPositions();
 			this.initLineFloorBound();
+
+			// 有后续常规线段的同 tick 起点不是第二个持续的判定环。
+			// 这里只处理已验证的开头、同画布等 floor、线性形状。
+			const [a, b, c] = this.points;
+			this.mixedRingHead = !!(c && a.time === b.time && c.time - b.time >= 0.4
+				&& a.canvasIndex === b.canvasIndex && a.easeType === 0
+				&& Number.isFinite(a.nativeJudgedFloor) && a.nativeJudgedFloor === b.nativeJudgedFloor
+				&& this.lineColor.length === 0 && this.judgeRingColor.length === 1);
 
 			// 优化：把几何计算与绘制分开
 			// 用对象池减轻 GC 压力
@@ -5560,9 +6807,10 @@
 				const canvasObj = this.player.canvasInstances[point.canvasIndex];
 				if (canvasObj) {
 					const timeSeconds = tickToSeconds(point.time, this.player.chart.bpmShifts, this.player.chart.bPM);
-					point.fp = canvasObj.speedToFP(timeSeconds);
+						point.fp = canvasObj.speedToFP(timeSeconds);
 				}
 			}
+			for (const point of this.points) point.nativeJudgedFloor = nativeF32(point.fp);
 		}
 
 		initLineFloorBound() {
@@ -5602,7 +6850,16 @@
 			// 重置活跃数量，复用对象池
 			this.activeSegmentCount = 0;
 
-			if (frameGeometry?.rejectable && this.lineBoundCanvas !== null) {
+			const canvases = this.player.canvasInstances;
+			const firstPoint = this.points[0], finalPoint = this.points[this.points.length - 1];
+			const ringTick = nativeF32(tick);
+			const firstRingTick = nativeF32(firstPoint?.time);
+			// 0/0 或正无穷的退化点先不改；已验证的负无穷映射到线性表首项。
+			const mixedExactRingHead = this.mixedRingHead && ringTick === firstRingTick
+				&& canvases[firstPoint.canvasIndex]?.nativeJudgedLineFloor < firstPoint.nativeJudgedFloor;
+			const outer = judgedLineWindowOverlaps(firstPoint, finalPoint,
+				canvases[firstPoint?.canvasIndex], canvases[finalPoint?.canvasIndex]);
+			if (outer !== true && frameGeometry?.rejectable && this.lineBoundCanvas !== null) {
 				const base = this.player.canvasInstances[this.lineBoundCanvas]?.fp;
 				if (Number.isFinite(base)) {
 					// 同一画布内的投影在这些正比例下保持单调。沿用每个乘法的顺序
@@ -5620,10 +6877,46 @@
 
 				if (!nextPoint) continue;
 
-				const canvasObj = this.player.canvasInstances[point.canvasIndex];
-				const nextCanvasObj = this.player.canvasInstances[nextPoint.canvasIndex];
-
+				const canvasObj = canvases[point.canvasIndex];
+				const nextCanvasObj = canvases[nextPoint.canvasIndex];
 				if (!canvasObj || !nextCanvasObj) continue;
+
+				let lineVisible = outer;
+				const group = this.judgedLineGroups[i];
+				if (outer === true) {
+					if (group && group.first !== group.last) {
+						// 合并多段只生成一个原版渲染器，包围范围到最后一段的端点。
+						if (group.windowFrame !== frame) {
+							group.windowFrame = frame;
+							group.windowVisible = judgedLineWindowOverlaps(
+								this.points[group.first], this.points[group.last + 1], canvasObj, nextCanvasObj);
+						}
+						lineVisible = group.windowVisible;
+					} else {
+						lineVisible = judgedLineWindowOverlaps(point, nextPoint, canvasObj, nextCanvasObj);
+					}
+				}
+				// 判定环继续使用原有屏幕范围，不借用曲线能见性。
+				const instant = point.time === nextPoint.time;
+				const ringStart = nativeF32(point.time), ringEnd = nativeF32(nextPoint.time);
+				let ringAtTick;
+				if (instant || !(ringStart < ringEnd)) {
+					ringAtTick = tick >= point.time && tick < (instant ? point.time + 0.4 : nextPoint.time);
+				} else if (ringTick === ringStart) {
+					// 首段从起点出现；内部换段的等号归上一段。保留瞬时环相邻处的原有处理。
+					const prior = this.points[i - 1];
+					ringAtTick = !prior || nativeF32(prior.time) === ringStart && tick >= point.time && tick < nextPoint.time;
+				} else if (ringTick === ringEnd) {
+					const following = this.points[i + 2];
+					ringAtTick = !following || nativeF32(following.time) > ringEnd;
+				} else {
+					ringAtTick = ringTick > ringStart && ringTick < ringEnd;
+				}
+				if (this.mixedRingHead) {
+					if (i === 0 && ringTick > firstRingTick) ringAtTick = false;
+					if (mixedExactRingHead && i < 2) ringAtTick = i === 0;
+				}
+				if (lineVisible === false && !ringAtTick) continue;
 
 				// 确认 fp 已计算
 				if (point.fp === undefined) {
@@ -5642,9 +6935,11 @@
 				const x2 = nextPoint.xPosition * scale * fieldWidth + nextCanvasObj.x;
 				const y2 = -(nextPoint.fp - nextCanvasObj.fp) * height * sceneScale * speed * scale;
 
-				// 剔除屏幕外的线段
-				if (Math.max(y1, y2) < topCull) continue;
-				if (Math.min(y1, y2) > height) continue;
+				const oldProjectionVisible = !(Math.max(y1, y2) < topCull || Math.min(y1, y2) > height);
+				const ringVisible = ringAtTick && oldProjectionVisible;
+				// 缺失画布 / floor 数据的旧谱面才退回原有屏幕范围。
+				lineVisible ??= oldProjectionVisible;
+				if (!lineVisible && !ringVisible) continue;
 
 				// 对象池：有可复用的对象就复用，否则创建
 				let seg = this.segmentPool[this.activeSegmentCount];
@@ -5661,9 +6956,11 @@
 				seg.x2 = x2;
 				seg.y2 = y2;
 				seg.scale = scale;
-				
-				const group = this.judgedLineGroups[i];
-				if (group) {
+				seg.lineVisible = lineVisible;
+				seg.ringVisible = ringVisible;
+				seg.mixedExactRingHead = mixedExactRingHead && i === 0;
+
+				if (group && lineVisible) {
 					if (group.frame !== frame) {
 						group.frame = frame;
 						group.begin = this.activeSegmentCount;
@@ -5695,14 +6992,15 @@
 
 			for (let i = begin; i < end; i++) {
 				const seg = this.segmentPool[i];
+				if (drawRingsOnly ? !seg.ringVisible : !seg.lineVisible) continue;
 				const { point, nextPoint, x1, y1, x2, y2, scale } = seg;
 
 				if (drawRingsOnly) {
 					// 仅绘制判定环
 					if (point.time === nextPoint.time) {
 						const duration = 0.4;
-						if (tick >= point.time && tick < point.time + duration) {
-							const progress = (tick - point.time) / duration;
+						if (seg.mixedExactRingHead || tick >= point.time && tick < point.time + duration) {
+							const progress = seg.mixedExactRingHead ? 0 : (tick - point.time) / duration;
 							if (!saved) {
 								ctx.save();
 								ctx.globalAlpha = this.nowAlpha;
@@ -5710,7 +7008,7 @@
 							}
 							this.drawInstantLineRings(ctx, tick, point, x1, x2, progress, scale);
 						}
-					} else if (tick >= point.time && tick < nextPoint.time) {
+					} else {
 						if (!saved) {
 							ctx.save();
 							ctx.globalAlpha = this.nowAlpha;
@@ -5926,7 +7224,7 @@
 			const y = 0; // 判定线始终在 y=0
 
 			// 通过颜色索引获取判定环颜色
-			let ringColor = getCurrentLineColorWithIndex(this.judgeRingColor, tick, this.ringColorIndex);
+			let ringColor = getCurrentJudgeRingColor(this.judgeRingColor, tick, this.ringColorIndex);
 
 			// 没找到颜色时使用回退 (例如数组为空)
 			if (!ringColor) {
