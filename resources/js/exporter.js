@@ -78,29 +78,74 @@
 		return Math.round(BASE_BITRATE * pixelRatio * Math.sqrt(fpsRatio));
 	}
 
-	/**
-	 * 估算本机是否适合走内存并行导出。
-	 * deviceMemory 只作粗略参考，不要求特定浏览器或 GPU 设置；
-	 * 未知设备按保守值评估。
-	 * 长片或高内存开销的场景优先回退到流式导出。
-	 */
-	function canUseParallelMemory(width, height, totalFrames, estimatedBytes) {
-		const frameBytes = width * height * 4;
-		const reportedMemory = Number(navigator.deviceMemory) || 4;
-		const memoryBudget = Math.min(2048, Math.max(384, reportedMemory * 256)) * 1024 * 1024;
-		const rawFrameBudget = Math.min(768 * 1024 * 1024, memoryBudget * 0.35);
-		const minimumFrames = Math.min(totalFrames, 8);
+	const MIB = 1024 * 1024;
+	const EXPORT_STALL_MS = 90000;
+	const STALL_MESSAGE = '导出长时间没有进展，已停止且未保存不完整文件。请保持页面在前台，或换用更短的区间重试。';
 
-		// 并行路径在封装前会保留编码包；估算时为原始帧
-		// 以及页面和渲染开销预留空间。
-		return frameBytes * minimumFrames <= rawFrameBudget &&
-			estimatedBytes <= memoryBudget * 0.65;
+	function planExportWorkload({ width, height, fps, bitrate, duration, sourceDuration, includeAudio, opfs, method, memory }) {
+		const frameBytes = width * height * 4;
+		// 这是每页的保守预算，不是整机空闲内存；无上报时采用保守值。
+		const budget = Math.min(1024, Math.max(192, (Number(memory) || 4) * 128)) * MIB;
+		const count = Math.ceil(duration * fps);
+		const pcm = includeAudio ? (duration + Math.max(duration, Number(sourceDuration) || 0)) * 48000 * 8 : 0;
+		const metadata = 12 * MIB + count * 192;
+		const encoded = duration * (bitrate + (includeAudio ? 128000 : 0)) / 8;
+		// 标准路线封装时会同时持有编码包、MP4 输出缓冲和下载 Blob。
+		const peak = 6 * frameBytes + pcm + metadata + encoded * 3;
+		const stream = method === 'streaming' || peak > budget;
+		return { stream, blocked: stream && !opfs, budget, peak };
 	}
 
 	function getSingleWorkerFrameCap(width, height) {
-		const memory = Number(navigator.deviceMemory) || 4;
-		const bytes = Math.min(384, Math.max(96, memory * 64)) * 1024 * 1024;
-		return Math.max(2, Math.min(16, Math.floor(bytes / (width * height * 4))));
+		return Math.max(2, Math.min(10, Math.floor(64 * MIB / (width * height * 4))));
+	}
+
+	function getEncoderQueueBound(width, height) {
+		return Math.max(1, Math.min(5, Math.floor(48 * MIB / (width * height * 4))));
+	}
+
+	function exportStalled() {
+		return Object.assign(new Error(STALL_MESSAGE), { exportTimedOut: true });
+	}
+
+	function abandonWritable(writer) {
+		try { return Promise.resolve(writer?.abort?.()).catch(() => {}); }
+		catch (_) { return Promise.resolve(); }
+	}
+
+	function createExportWatchdog(fail) {
+		let lastProgress = Date.now();
+		let timer = setTimeout(check, EXPORT_STALL_MS);
+		function check() {
+			const remaining = EXPORT_STALL_MS - (Date.now() - lastProgress);
+			if (remaining > 0) timer = setTimeout(check, remaining);
+			else fail(exportStalled());
+		}
+		return { bump() { lastProgress = Date.now(); }, close() { clearTimeout(timer); } };
+	}
+
+	// 确认位图已入编码器、内部队列也退到低水位再发放额度，不等待可能被延后的编码包。
+	function makeWorkerCredit(send) {
+		let sent = 0, latest = 0, watching = false;
+		return function report(encoder, submitted, limit) {
+			latest = Math.max(latest, submitted);
+			if (encoder.state === 'closed' || latest <= sent) return;
+			if (encoder.encodeQueueSize > limit) {
+				if (!watching) {
+					watching = true;
+					const grant = () => {
+						if (encoder.encodeQueueSize > limit) return;
+						encoder.removeEventListener('dequeue', grant);
+						watching = false;
+						if (latest > sent) { sent = latest; send(sent); }
+					};
+					encoder.addEventListener('dequeue', grant);
+				}
+				return;
+			}
+			sent = submitted;
+			send(sent);
+		};
 	}
 
 	function createExportTaskQueue(run) {
@@ -142,9 +187,11 @@
 			check();
 			return new Promise((resolve, reject) => {
 				let done = false;
+				const timer = setTimeout(() => finish(exportStalled()), EXPORT_STALL_MS);
 				const finish = (error, value) => {
 					if (done) return;
 					done = true;
+					clearTimeout(timer);
 					pending.delete(onFailure);
 					signal.removeEventListener('abort', abort);
 					release?.();
@@ -168,12 +215,13 @@
 				encoderError ||= error;
 				for (const notify of pending) notify(encoderError);
 			},
-			dequeue(encoder) {
+			dequeue(encoder, limit) {
+				if (typeof encoder.addEventListener !== 'function') return run(() => encoder.flush());
 				let ready;
 				return run(() => new Promise(resolve => {
-					ready = resolve;
-					encoder.addEventListener('dequeue', ready, { once: true });
-					if (encoder.encodeQueueSize <= 8) resolve();
+					ready = () => { if (encoder.encodeQueueSize <= limit) resolve(); };
+					encoder.addEventListener('dequeue', ready);
+					ready();
 				}), () => { if (ready) encoder.removeEventListener?.('dequeue', ready); });
 			}
 		};
@@ -415,32 +463,14 @@
 			${incompatibleCfr.toString()}
 			${avcDecoderIdentity.toString()}
 			${createCfrVerifier.toString()}
+			${makeWorkerCredit.toString()}
 			let cfr = null, videoFailure = null;
 			let muxer = null;
 			let encoder = null;
 			let audioEncoder = null;
 			let submittedCount = 0; // 已交给 encode() 的帧数。
-			let totalFrames = 0, reportEvery = 4, lastReport = 0, watching = false;
-			const report = () => {
-				if (submittedCount <= lastReport || !encoder || encoder.state === 'closed') return;
-				// 除了待处理的位图消息，也为编码器内部的 VideoFrame 控制排队量。
-				// 原有 flush 节奏不变。
-				if (encoder.encodeQueueSize > 8 && typeof encoder.addEventListener === 'function') {
-					if (!watching) {
-						watching = true;
-						const resume = () => {
-							if (encoder.encodeQueueSize > 8) return;
-							encoder.removeEventListener('dequeue', resume);
-							watching = false;
-							report();
-						};
-						encoder.addEventListener('dequeue', resume);
-					}
-					return;
-				}
-				lastReport = submittedCount;
-				self.postMessage({ type: 'progress', frameCount: lastReport, totalFrames });
-			};
+			let totalFrames = 0, reportEvery = 4, queueLimit = 4;
+			const report = makeWorkerCredit(frameCount => self.postMessage({ type: 'progress', frameCount, totalFrames }));
 
 			// 从本站及备用 CDN 依次加载 mp4-muxer。
 			const cdnUrls = ${urlsJson};
@@ -469,6 +499,7 @@
 					totalFrames = data.totalFrames;
 					cfr = createCfrVerifier(fps, totalFrames);
 					reportEvery = data.reportEvery || 4;
+					queueLimit = data.queueLimit || 4;
 
 					// 小文件使用普通 MP4，大文件使用分片 MP4。
 					// 仅在用户勾选音频且 AAC 编码可用时添加音轨；
@@ -643,7 +674,7 @@
 						}
 						submittedCount++;
 
-						if (submittedCount % reportEvery === 0) report();
+						if (submittedCount % reportEvery === 0) report(encoder, submittedCount, queueLimit);
 
 						// 部分硬件编码器依赖定期 flush。
 						// 若重排序尾帧一直留在编码器内部，
@@ -694,9 +725,11 @@
 	 */
 	function createSegmentEncoderWorker() {
 		const workerCode = `
+			${makeWorkerCredit.toString()}
 			let encoder = null;
 			let firstEncoderError = null;
-			let submittedCount = 0;
+			let submittedCount = 0, queueLimit = 3;
+			const report = makeWorkerCredit(frameCount => self.postMessage({ type: 'credit', frameCount }));
 			let packetBatch = [], packetTransfers = [], packetTimer = null;
 			const flushPackets = () => {
 				if (packetTimer != null) clearTimeout(packetTimer);
@@ -712,6 +745,7 @@
 
 				if (type === 'init') {
 					const { width, height, bitrate, fps } = data;
+					queueLimit = data.queueLimit || 3;
 
 					encoder = new VideoEncoder({
 						output: (chunk, meta) => {
@@ -746,7 +780,10 @@
 							else if (packetTimer == null) packetTimer = setTimeout(flushPackets, 16);
 						},
 						error: (e) => {
-							if (!firstEncoderError) firstEncoderError = e;
+							if (!firstEncoderError) {
+								firstEncoderError = e;
+								self.postMessage({ type: 'error', error: e.message });
+							}
 						}
 					});
 
@@ -807,6 +844,7 @@
 							frame.close();
 						}
 						submittedCount++;
+						report(encoder, submittedCount, queueLimit);
 						// 保留与单 Worker 相同的定期 flush，
 						// 避免部分硬件编码器积压重排序帧，
 						// 导致最后一次 flush 卡住。
@@ -1728,6 +1766,17 @@
 				?.querySelector('.rizplayer-export-top-progress')?.checked === true &&
 				typeof this.player.createExportSongProgressPainter === 'function';
 			const exportRatio = this.exportRatio;
+			const { start: exportStart, end: exportEnd } = this.getExportTimeRange();
+			const exportDuration = exportEnd - exportStart;
+			const bitrate = this.getEffectiveBitrate(frame.width, frame.height);
+			const plan = planExportWorkload({ ...frame, fps: this.fps, bitrate, duration: exportDuration,
+				sourceDuration: this.player.audioDuration, includeAudio: this.includeAudio,
+				opfs: typeof navigator.storage?.getDirectory === 'function',
+				method: this.exportMethod, memory: navigator.deviceMemory });
+			if (plan.blocked) {
+				alert('这次导出需要流式写盘，当前浏览器不支持。请换用支持流式导出的浏览器，或缩短导出区间、降低分辨率后再试。');
+				return;
+			}
 			// 先在用户点击的上下文中获取保存文件句柄。
 			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
 			let saveFileHandle = null;
@@ -1820,9 +1869,6 @@
 
 			// 读取导出尺寸与时间范围。
 			const { width, height } = frame;
-			const bitrate = this.getEffectiveBitrate(width, height);
-			const { start: exportStart, end: exportEnd } = this.getExportTimeRange();
-			const exportDuration = exportEnd - exportStart;
 			const totalFrames = Math.ceil(exportDuration * this.fps);
 
 			this.updateProgress(2, '正在准备画布...');
@@ -1886,20 +1932,8 @@
 
 				let resultBuffer;
 
-			// 结合工作量和设备内存估算选择路径，不依赖 GPU 设置。
-			// 并行标准导出会同时占用原始帧和编码包的内存；
-			// 超过估算预算且 OPFS 可用时，改用流式写盘降低内存开销。
-			const estimatedBytes = (bitrate / 8) * exportDuration;
-			const canParallelMemory = canUseParallelMemory(
-				width, height, totalFrames, estimatedBytes
-			);
-			const hasOpfs = !!(navigator.storage && navigator.storage.getDirectory);
-			const autoStream = this.exportMethod !== 'streaming' &&
-				!canParallelMemory && hasOpfs;
-			if (autoStream) {
-				this.updateProgress(2, '当前设备将使用低内存流式导出...');
-			} else if (!canParallelMemory && !hasOpfs && this.exportMethod !== 'streaming') {
-				console.warn('[RizPlayer导出] 当前浏览器不支持OPFS，将使用内存模式；请避免同时运行大型任务');
+			if (plan.stream && this.exportMethod !== 'streaming') {
+				this.updateProgress(2, '本次使用低内存流式导出，原画质与帧率保持不变。');
 			}
 
 			// 提前准备 BGM 与打击音的混音数据，
@@ -1910,9 +1944,11 @@
 			if (this.includeAudio) {
 				try {
 					this.updateProgress(3, '正在准备音频...');
-					audioData = await this.prepareAudioForStreaming(exportStart, exportDuration);
+					audioData = await createFallbackWaits(this.abortController.signal).run(() =>
+						this.prepareAudioForStreaming(exportStart, exportDuration));
 				} catch (e) {
-					// 混音失败时继续导出视频，不附音轨。
+					// 普通混音失败沿用无音轨回退；无进展超时不能把选中的音频静默丢弃。
+					if (e.exportTimedOut) throw e;
 				}
 			}
 			if (this.abortController.signal.aborted) throw new Error('Export cancelled');
@@ -1921,7 +1957,7 @@
 			const encodeStartTime = Date.now();
 
 			// 按设置与设备条件选择编码路径。
-			if (this.exportMethod === 'streaming' || autoStream) {
+			if (plan.stream) {
 				// 流式模式通过 OPFS 逐块写盘。
 				const output = await this.encodeStreaming(
 					exportCanvas, exportCtx, width, height, bitrate,
@@ -2124,6 +2160,8 @@
 				const settle = (error, buffer) => {
 					if (settled) return;
 					settled = true;
+					watchdog.close();
+					signal.removeEventListener('abort', cancel);
 					queue.close();
 					worker.terminate();
 					this.currentWorker = null;
@@ -2136,7 +2174,9 @@
 					resolve(buffer);
 				};
 				const cancel = () => settle(new Error('Export cancelled'));
+				const watchdog = createExportWatchdog(settle);
 				this._abortWorkerExport = cancel;
+				signal.addEventListener('abort', cancel, { once: true });
 
 				const pump = async () => {
 					if (settled || active || finishing) return;
@@ -2198,6 +2238,7 @@
 					const { type } = e.data;
 					try {
 						if (type === 'ready') {
+							watchdog.bump();
 							this.updateProgress(5, '正在渲染帧...');
 							if (audioData) {
 								const count = Math.min(audioData.numberOfChannels, 2);
@@ -2210,6 +2251,7 @@
 							queue.schedule();
 						} else if (type === 'progress') {
 							const now = performance.now();
+							if (e.data.frameCount > credited) watchdog.bump();
 							credited = Math.max(credited, e.data.frameCount);
 							if (now - lastUi >= 200 && !finishing) {
 								lastUi = now;
@@ -2241,6 +2283,7 @@
 						type: 'init',
 						data: {
 							width, height, bitrate, fps: this.fps, totalFrames, reportEvery,
+							queueLimit: getEncoderQueueBound(width, height),
 							isLargeExport: width >= 2560 || height >= 1440 || this.fps >= 120,
 							audio: audioData ? { sampleRate: audioData.sampleRate,
 								numberOfChannels: Math.min(audioData.numberOfChannels, 2) } : null
@@ -2259,8 +2302,7 @@
 	 * 以免改变依赖先后顺序的谱面状态。
 	 * Worker 只编码视频，各自回传压缩包；
 	 * 实际编码后端由浏览器选择，并行不保证线性提速。
-	 * 原始帧在途数按 RGBA 体积估算并分配预算；
-	 * 等待超时可以继续提交，不是严格的内存上限。
+	 * 按 RGBA 体积限制在途帧；编码器无余量时不会越过上限。
 	 * 编码包先由主线程汇总，再稳定按时间戳排序，
 	 * 最后分批送入封装器。
 	 */
@@ -2283,18 +2325,17 @@
 			// 2K 级原始帧，例如 1440×2560 的 RGBA 帧约 14.1 MiB。
 			workerCount = Math.min(workerCount, 4);
 		}
+		const rawSlots = Math.floor(144 * MIB / frameBytes);
+		workerCount = Math.min(workerCount, Math.max(1, Math.floor(rawSlots / 4)));
 		if (workerCount < 2 || totalFrames < 240) {
 			// 帧数或可用核心不足，改用单 Worker。
 			return this.encodeWithWorker(exportCanvas, exportCtx, width, height, bitrate, totalFrames, exportStart, audioData);
 		}
 		this._lastEncodeMode = 'worker×' + workerCount;
 
-		// 按约 768 MiB 的原始 RGBA 体积估算在途帧软预算，
-		// 再分配到每个 Worker。
-		// 为待处理帧留出余量，使多个分段可以并行推进，
-		// 但此预算不含编码器内部缓冲和最终封装内存。
-		const totalFrameBudget = Math.max(workerCount * 4, Math.floor((768 * 1024 * 1024) / frameBytes));
-		const perWorkerPending = Math.max(4, Math.floor(totalFrameBudget / workerCount));
+		// 每路把在途位图和编码器内部队列都计入原始帧预算。
+		const perWorkerPending = Math.max(2, Math.min(10, Math.floor(rawSlots / (2 * workerCount))));
+		const queueLimit = Math.max(1, Math.min(4, perWorkerPending - 1));
 		// 段长同时决定并行任务粒度和关键帧间隔。
 		// 主线程严格按时间顺序渲染；
 		// 短段能更快把后续工作交给其他 Worker，
@@ -2347,33 +2388,12 @@
 		}
 
 		const workers = [];
-		const pending = new Array(workerCount).fill(0);
-		const waiters = Array.from({ length: workerCount }, () => []);
+		const submitted = new Array(workerCount).fill(0);
+		const credited = new Array(workerCount).fill(0);
+		const waiters = new Array(workerCount).fill(null);
 		const videoChunks = Array.from({ length: workerCount }, () => []);
-		const signalChunk = (w) => {
-			pending[w] = Math.max(0, pending[w] - 1);
-			const resolve = waiters[w].shift();
-			if (resolve) resolve();
-		};
-		// 用 Worker 回传压缩包作为减小待处理帧数的信号。
-		// 编码器可能暂时保留重排序帧，因此 250 ms 超时会放行，
-		// 防止等待没有输出而停住；队列限制是软阈值。
-		const waitForSlot = (w) => {
-			if (pending[w] < perWorkerPending) return Promise.resolve();
-			return new Promise(resolve => {
-				let done = false, timer = null;
-				const wake = () => {
-					if (done) return;
-					done = true;
-					clearTimeout(timer);
-					const index = waiters[w].indexOf(wake);
-					if (index >= 0) waiters[w].splice(index, 1);
-					resolve();
-				};
-				waiters[w].push(wake);
-				timer = setTimeout(wake, 250);
-			});
-		};
+		const waitForSlot = w => submitted[w] - credited[w] < perWorkerPending
+			? Promise.resolve() : new Promise(resolve => { waiters[w] = resolve; });
 		const killAll = () => {
 			for (const w of workers) w.terminate();
 		};
@@ -2389,16 +2409,18 @@
 				if (settled) return;
 				settled = true;
 				stopPacer();
+				watchdog.close();
 				signal.removeEventListener('abort', cancel);
 				for (const list of videoChunks) list.length = 0;
 				if (muxPackets) muxPackets.length = 0;
 				if (muxAudioPackets) muxAudioPackets.length = 0;
-				for (const list of waiters) while (list.length) list.shift()();
+				for (const resume of waiters) resume?.();
 				killAll();
 				reject(msg instanceof Error ? msg : new Error(msg));
 			};
 
 			const cancel = () => fail('Export cancelled');
+			const watchdog = createExportWatchdog(fail);
 			this._abortWorkerExport = cancel;
 			if (signal.aborted) { cancel(); return; }
 			signal.addEventListener('abort', cancel, { once: true });
@@ -2408,6 +2430,7 @@
 			const allDone = () => {
 				if (settled || merging) return;
 				merging = true;
+				watchdog.close();
 				killAll(); // 视频包已全部到齐，先结束空闲 Worker，再封装。
 
 				(async () => {
@@ -2509,17 +2532,26 @@
 				workers.push(worker);
 
 				worker.onmessage = (e) => {
+					if (settled) return;
 					const { type, data } = e.data;
 					if (type === 'ready') {
+						watchdog.bump();
 						if (++readyCount === workerCount) {
 							sendFrames();
 						}
 					}
+					else if (type === 'credit') {
+						const n = e.data.frameCount;
+						if (!Number.isSafeInteger(n) || n <= credited[w] || n > submitted[w]) return;
+						credited[w] = n;
+						watchdog.bump();
+						const resume = waiters[w];
+						waiters[w] = null;
+						resume?.();
+					}
 					else if (type === 'chunks') {
-						for (const packet of data) {
-							videoChunks[w].push(packet);
-							signalChunk(w);
-						}
+						if (data.length) watchdog.bump();
+						for (const packet of data) videoChunks[w].push(packet);
 						encodedTotal += data.length;
 						if (encodedTotal - lastProgressAt >= 30 || encodedTotal === totalFrames) {
 							lastProgressAt = encodedTotal;
@@ -2545,7 +2577,7 @@
 
 				worker.postMessage({
 					type: 'init',
-					data: { width: width, height: height, bitrate: bitrate, fps: this.fps }
+					data: { width: width, height: height, bitrate: bitrate, fps: this.fps, queueLimit }
 				});
 			}
 
@@ -2574,7 +2606,7 @@
 							? exportCanvas.transferToImageBitmap()
 							: await createImageBitmap(exportCanvas);
 						if (settled || signal.aborted) { bitmap.close?.(); return; }
-						pending[w]++;
+						submitted[w]++;
 						try {
 							workers[w].postMessage({
 								type: 'frame',
@@ -2619,6 +2651,7 @@
 	async encodeOnMainThread(exportCanvas, exportCtx, width, height, bitrate, totalFrames, exportStart, audioData) {
 		const waits = createFallbackWaits(this.abortController.signal);
 		const pacer = createFallbackPacer(waits);
+		const queueLimit = getEncoderQueueBound(width, height);
 		const frameInterval = 1 / this.fps;
 		const renderStartTime = Date.now();
 		let encoder = null, renderMs = 0, progressAt = -Infinity;
@@ -2684,11 +2717,7 @@
 				} finally {
 					frame.close();
 				}
-				// 保留现有队列容量和回退 flush 阈值。
-				if (encoder.encodeQueueSize > 8) {
-					if (typeof encoder.addEventListener === 'function') await waits.dequeue(encoder);
-					else if (encoder.encodeQueueSize > 64) await waits.run(() => encoder.flush());
-				}
+				if (encoder.encodeQueueSize >= queueLimit) await waits.dequeue(encoder, queueLimit - 1);
 				const now = performance.now();
 				if (now - progressAt >= 200) {
 					progressAt = now;
@@ -2726,7 +2755,7 @@
 			const waits = createFallbackWaits(this.abortController.signal);
 			const pacer = createFallbackPacer(waits);
 			let opfsRoot = null, fileName = null, writable = null, writableClosed = false, ownsFile = false;
-			let downloadMarker = null;
+			let downloadMarker = null, streamActive = true;
 			let videoEncoder = null, audioEncoder = null;
 			try {
 			// 检查是否支持 OPFS。
@@ -2748,15 +2777,21 @@
 
 			// 获取 OPFS 目录并创建本次导出的临时文件。
 			this.updateProgress(2, '正在准备存储空间...');
-			opfsRoot = await navigator.storage.getDirectory();
+			opfsRoot = await waits.run(() => navigator.storage.getDirectory());
 			waits.check();
 			// 也清理此前关闭页面、来不及由计时器回收的已交接下载文件。
 			void reapExportDownloadLeases(opfsRoot);
 			const unique = globalThis.crypto?.randomUUID?.() || (Date.now() + '_' + ++exportTempSerial);
 			fileName = 'rizplayer_export_' + unique + '.mp4';
-			const fileHandle = await opfsRoot.getFileHandle(fileName, { create: true });
+			const fileHandle = await waits.run(() => opfsRoot.getFileHandle(fileName, { create: true }).then(handle => {
+				if (!streamActive) void opfsRoot.removeEntry(fileName).catch(() => {});
+				return handle;
+			}));
 			ownsFile = true;
-			writable = await fileHandle.createWritable();
+			writable = await waits.run(() => fileHandle.createWritable().then(writer => {
+				if (!streamActive) void abandonWritable(writer).then(() => opfsRoot.removeEntry(fileName)).catch(() => {});
+				return writer;
+			}));
 			waits.check();
 
 			// startExport 已完成混音，这里只探测 AAC 编码支持。
@@ -2765,19 +2800,28 @@
 			const audioPlanes = useAudioEncoder
 				? Array.from({ length: audioChannels }, (_, ch) => audioData.getChannelData(ch)) : null;
 
-			// 创建 mp4-muxer 的 StreamTarget。
-			let bytesWritten = 0;
+			// 编码回调不能等待磁盘；把写入按位置串行排队，达到低水位前不再渲染。
+			let bytesWritten = 0, queuedWriteBytes = 0;
+			let writeTail = Promise.resolve();
+			const queueLimit = getEncoderQueueBound(width, height);
 			const streamTarget = new Mp4Muxer.StreamTarget({
 				onData: (data, position) => {
-					// 将数据块写到指定位置。
-					try {
-						writable.seek(position)?.catch?.(error => waits.fail(error));
-						writable.write(data)?.catch?.(error => waits.fail(error));
-					} catch (error) { waits.fail(error); }
-					bytesWritten = Math.max(bytesWritten, position + data.byteLength);
+					waits.check();
+					if (queuedWriteBytes + data.byteLength > 24 * MIB) {
+						throw new Error('流式写盘没有及时跟上，已停止，未保存不完整文件。');
+					}
+					queuedWriteBytes += data.byteLength;
+					const bytes = data.slice();
+					writeTail = writeTail.then(async () => {
+						if (!streamActive) return;
+						waits.check();
+						await writable.write({ type: 'write', position, data: bytes });
+						bytesWritten = Math.max(bytesWritten, position + bytes.byteLength);
+					}).finally(() => { queuedWriteBytes -= bytes.byteLength; });
+					writeTail.catch(error => waits.fail(error));
 				},
 				chunked: true,
-				chunkSize: 1024 * 1024 // 每块 1 MiB。
+				chunkSize: MIB
 			});
 
 			// 创建流式封装器。
@@ -2867,6 +2911,8 @@
 			} finally {
 				videoFrame.close();
 			}
+			if (videoEncoder.encodeQueueSize >= queueLimit) await waits.dequeue(videoEncoder, queueLimit - 1);
+			if (queuedWriteBytes >= 4 * MIB) await waits.run(() => writeTail);
 
 				// 编码对应进度的音频帧。
 				if (audioEncoder && audioData) {
@@ -2970,13 +3016,14 @@
 			muxer.finalize();
 
 			// 关闭写入流。
-			await writable.close();
+			await waits.run(() => writeTail);
+			await waits.run(() => writable.close());
 			writableClosed = true;
 			waits.check();
 
 			// 优先写入预选文件；否则使用 Blob 下载。
 			this.updateProgress(98, '正在保存文件...');
-			const file = await fileHandle.getFile();
+			const file = await waits.run(() => fileHandle.getFile());
 			waits.check();
 
 			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
@@ -3007,12 +3054,13 @@
 				pacer.close();
 				closeEncoderQuietly(videoEncoder);
 				closeEncoderQuietly(audioEncoder);
-				if (writable && !writableClosed) {
-					try { await writable.close(); } catch (_) {}
-				}
+				streamActive = false;
+				// 取消或超时后不再排新写入，也不能卡在浏览器的 abort/close Promise 上。
+				const abortedWrite = writable && !writableClosed ? abandonWritable(writable) : Promise.resolve();
 				if (opfsRoot && ownsFile) {
-					if (downloadMarker) await removeExportDownloadLease(opfsRoot, fileName, downloadMarker);
-					else { try { await opfsRoot.removeEntry(fileName); } catch (_) {} }
+					void abortedWrite.then(() => downloadMarker
+						? removeExportDownloadLease(opfsRoot, fileName, downloadMarker)
+						: opfsRoot.removeEntry(fileName)).catch(() => {});
 				}
 			}
 		}
@@ -3174,24 +3222,32 @@
 				if (signal?.aborted) throw new Error('Export cancelled');
 			};
 			checkCancelled();
+			const waits = signal ? createFallbackWaits(signal) : null;
+			const run = fn => waits ? waits.run(fn) : fn();
 			const handle = this.saveFileHandle;
 			if (handle) {
-				let writable;
+				let writable, abandoned = false;
 				try {
-					writable = await handle.createWritable();
+					writable = await run(() => handle.createWritable().then(writer => {
+						if (abandoned) void abandonWritable(writer);
+						return writer;
+					}));
 					checkCancelled();
-					await writable.write(blob);
+					await run(() => writable.write(blob));
 					checkCancelled();
-					await writable.close();
+					await run(() => writable.close());
+					checkCancelled();
 					return { name: handle.name || suggestedName, handle };
 				} catch (error) {
-					try { await writable?.abort?.(); } catch (_) {}
+					abandoned = true;
+					void abandonWritable(writable);
 					checkCancelled();
-					// 无法写入所选位置，继续交给浏览器下载。
+					if (error.exportTimedOut) throw error;
+					// 普通写入失败时才改走浏览器下载，不在超时或取消后再保存一份。
 				}
 			}
 
-			const retainSource = await prepareBrowserDownload?.();
+			const retainSource = await run(() => prepareBrowserDownload?.());
 			checkCancelled();
 			const url = URL.createObjectURL(blob);
 			try {
