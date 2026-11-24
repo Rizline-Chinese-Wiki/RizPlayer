@@ -2399,8 +2399,7 @@
 				const fullscreen = this.getFullscreenOwner();
 				const canDrag = swipe && event.target === swipe && event.pointerType === 'touch' &&
 					this.isPlaying && this.chart && this.audioDuration > 0 && (!fullscreen || fullscreen === this.container);
-				const level = canDrag && fullscreen === this.container && this._chartSwipeVertical &&
-					this.isCoarseInputDevice() && !this._progressScrub;
+				const level = canDrag && fullscreen === this.container && this._chartSwipeVertical && !this._progressScrub;
 				contact = { id: event.pointerId, x: event.clientX, y: event.clientY, start: event.timeStamp,
 					type: event.pointerType, trusted: event.isTrusted, fullscreen, chart: this.chart,
 					dragWidth: canDrag ? this._chartSwipeWidth : 0,
@@ -2500,7 +2499,7 @@
 		bindChartSwipeSurface() {
 			if (!(navigator.maxTouchPoints > 0 || this._isTouchDevice) ||
 				!window.CSS?.supports?.('touch-action', 'pan-y pinch-zoom')) return null;
-			// 单独命中真实谱面矩形，让边沿、留黑、侧栏和控件沿用浏览器原生手势。
+			// 单独命中播放画面；画布以外的留黑、系统边缘和操作控件不参与拖动。
 			const surface = document.createElement('div');
 			surface.className = 'rizplayer-chart-swipe-surface';
 			surface.setAttribute('aria-hidden', 'true');
@@ -2557,16 +2556,12 @@
 			const canvas = this.getFullscreenContentBox(this.canvas);
 			const stage = this.stage.getBoundingClientRect();
 			let w = canvas.width, h = canvas.height, x = canvas.x, y = canvas.y;
-			// object-fit: contain 及横向合成两侧都不是可拖动的谱面。
+			// object-fit: contain 的留黑不属于播放画面。
 			if (this.canvas.width > 0 && this.canvas.height > 0 && w > 0 && h > 0) {
 				const aspect = this.canvas.width / this.canvas.height;
 				const cw = Math.min(w, h * aspect), ch = Math.min(h, w / aspect);
 				x += (w - cw) / 2; y += (h - ch) / 2;
 				w = cw; h = ch;
-			}
-			if (this.pcMode && this.gameCanvas?.height > 0) {
-				const center = Math.min(w, h * this.gameCanvas.width / this.gameCanvas.height);
-				x += (w - center) / 2; w = center;
 			}
 			const originX = stage.left + (this.stage.clientLeft || 0), originY = stage.top + (this.stage.clientTop || 0);
 			const position = (el, left, top, width, height) => {
@@ -2577,15 +2572,18 @@
 			};
 			const scrim = this._gestureScrim;
 			if (scrim) {
-				const hasBox = w > 0 && h > 0;
-				if (hasBox) position(scrim, x, y, w, h);
+				// PC 播放画面两侧也接收触摸手势，但调光仍只作用于中央谱面。
+				const chartWidth = this.pcMode && this.gameCanvas?.height > 0
+					? Math.min(w, h * this.gameCanvas.width / this.gameCanvas.height) : w;
+				const hasBox = chartWidth > 0 && h > 0;
+				if (hasBox) position(scrim, x + (w - chartWidth) / 2, y, chartWidth, h);
 				const display = hasBox && this._gestureBrightness < 1 ? 'block' : 'none';
 				if (scrim.style.display !== display) scrim.style.display = display;
 			}
 			if (!surface) return;
 			const [safeTop, safeRight, safeBottom, safeLeft] = this.readCustomSafeArea();
-			const vertical = this.isOwnedFullscreen() && this.isCoarseInputDevice() &&
-				window.CSS.supports('touch-action', 'pinch-zoom');
+			// 触屏加鼠标仍可用手指调节；pointerdown 会排除鼠标触点。
+			const vertical = this.isOwnedFullscreen() && window.CSS.supports('touch-action', 'pinch-zoom');
 			const edge = view?.offsetLeft || 0, rightEdge = edge + (view?.width || window.innerWidth);
 			const left = Math.max(x, stage.left, edge + Math.max(24, safeLeft));
 			const right = Math.min(x + w, stage.right, rightEdge - Math.max(24, safeRight));
