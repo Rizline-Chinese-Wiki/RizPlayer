@@ -7338,6 +7338,110 @@
 		ctx.fill();
 	}
 
+	function nativeStaticGuidePoints(points, first, last, speed) {
+		const f = nativeF32, xs = [], ys = [];
+		let x = 0, y = 0;
+		for (let i = first; i <= last; i++) {
+			const p = points[i], q = points[i + 1];
+			const px = f(f(p.xPosition) * GAME_SCENE_WIDTH), qx = f(f(q.xPosition) * GAME_SCENE_WIDTH);
+			const py = f(speed * f(p.fp)), qy = f(speed * f(q.fp));
+			if (![px, qx, py, qy].every(Number.isFinite)) return null;
+			const stride = nativeCurveStride(nativeSpanLength(px, py, 0, qx, qy, 0), false);
+			const dx = f(qx - px), dy = f(py - qy); // Canvas: Y 向下
+			const table = easeTable[p.easeType] || easeTable[0];
+			for (let j = 0; j <= EASE_SAMPLES; j += stride) {
+				const t = Math.min(1, Math.max(0, table[j]));
+				xs.push(f(x + f(t * dx)));
+				ys.push(f(y + f(f(j / EASE_SAMPLES) * dy)));
+			}
+			// 后一段的所有点都以实际末顶点为原点，保留续段首点。
+			x = xs[xs.length - 1];
+			y = ys[ys.length - 1];
+		}
+		return { xs, ys };
+	}
+
+	function nativeStaticGuideSections(xs, ys) {
+		const count = xs.length, nx = new Float32Array(count), ny = new Float32Array(count);
+		const lengths = new Float32Array(count), f = nativeF32;
+		const width = GAME_LINE_WIDTH, radius = width / 2;
+		// 保留重复顶点：过短边借用后一条边或上次有效边的方向。
+		let lastDx = -1, lastDy = 0;
+		for (let i = 0; i < count; i++) {
+			const k = Math.max(1, i);
+			let dx = xs[k] - xs[k - 1], dy = ys[k] - ys[k - 1];
+			let ls = dx * dx + dy * dy;
+			const length = lengths[i] = f(Math.sqrt(ls));
+			if (ls < 1e-5 && k + 1 < count) {
+				dx = xs[k + 1] - xs[k];
+				dy = ys[k + 1] - ys[k];
+				ls = dx * dx + dy * dy;
+			}
+			if (ls < 1e-5) {
+				dx = lastDx;
+				dy = lastDy;
+			} else {
+				lastDx = dx;
+				lastDy = dy;
+			}
+			const mag = Math.hypot(dx, dy);
+			nx[i] = -dy / mag;
+			ny[i] = dx / mag;
+			if (i && length < 2 * width) {
+				// 原版按顺序更新相邻两个法线；下一条短边可再次更新前一个法线。
+				const mx = (nx[i - 1] + nx[i]) / 2, my = (ny[i - 1] + ny[i]) / 2;
+				const t = Math.max(0, length / width - 1);
+				for (let j = i - 1; j <= i; j++) {
+					const x = mx + (nx[j] - mx) * t, y = my + (ny[j] - my) * t;
+					const mag = Math.hypot(x, y);
+					if (mag * mag > 1e-30) {
+						nx[j] = x / mag;
+						ny[j] = y / mag;
+					}
+				}
+			}
+		}
+
+		const nxs = new Float32Array(count), nys = new Float32Array(count);
+		nxs[0] = nx[1] * radius;
+		nys[0] = ny[1] * radius;
+		for (let i = 1; i < count - 1; i++) {
+			const ax = nx[i], ay = ny[i], bx = nx[i + 1], by = ny[i + 1];
+			const m0 = Math.max(-1e5, Math.min(1e5, -ax / ay));
+			const m1 = Math.max(-1e5, Math.min(1e5, -bx / by));
+			const div = m0 - m1;
+			let x = ax, y = ay;
+			if (Math.abs(div) >= 1e-5) {
+				const ix = (by - bx * m1 - ay + ax * m0) / div;
+				const iy = m0 * (ix - ax) + ay;
+				const t = Math.min(1, 50 * ((ax - bx) ** 2 + (ay - by) ** 2),
+					50 * ((ax + bx) ** 2 + (ay + by) ** 2));
+				x += (ix - ax) * t;
+				y += (iy - ay) * t;
+			}
+			const max = Math.max(1, 3 * Math.min(1, lengths[i - 1] / (2 * width)));
+			const mag = Math.hypot(x, y);
+			const scale = mag > max ? radius * max / mag : radius;
+			nxs[i] = x * scale;
+			nys[i] = y * scale;
+		}
+		nxs[count - 1] = nx[count - 1] * radius;
+		nys[count - 1] = ny[count - 1] * radius;
+		return { nxs, nys };
+	}
+
+	function appendNativeStaticGuide(path, mesh) {
+		const { xs, ys, nxs, nys } = mesh;
+		const last = xs.length - 1;
+		for (let i = 1; i <= last; i++) {
+			appendJudgedLineQuad(path, xs[i - 1], ys[i - 1], nxs[i - 1], nys[i - 1],
+				xs[i], ys[i], nxs[i], nys[i]);
+		}
+		// 只有整条渲染器的真实首尾加圆帽，续段的接缝不加。
+		appendJudgedLineCap(path, xs[0], ys[0], -nxs[0], -nys[0]);
+		appendJudgedLineCap(path, xs[last], ys[last], nxs[last], nys[last]);
+	}
+
 	function judgedLineWindowOverlaps(point, nextPoint, startCanvas, endCanvas) {
 		const start = point?.nativeJudgedFloor, end = nextPoint?.nativeJudgedFloor;
 		const maxStart = startCanvas?.judgedLineMaxFloor, maxEnd = endCanvas?.judgedLineMaxFloor;
@@ -7415,6 +7519,10 @@
 					group = { line: this, depth: Number.isFinite(depth) ? depth : f(0.6),
 						order: plan.length, frame: -1, begin: 0, end: 0, first: i, last: i };
 					plan.push(group);
+				} else if ((previous.easeType === 13 && previous.xPosition !== start.xPosition)
+					|| (start.easeType === 14 && start.xPosition !== end.xPosition)) {
+					// Zero 把续段的原点留在实际终点；One 的首采样点可能与上一段相隔。
+					group.nativeJoin = true;
 				}
 				group.last = i;
 				this.judgedLineGroups[i] = group;
@@ -7603,6 +7711,10 @@
 				seg.lineVisible = lineVisible;
 				seg.ringVisible = ringVisible;
 				seg.mixedExactRingHead = mixedExactRingHead && i === 0;
+				if (group?.nativeJoin) {
+					seg.joinUnitX = scale * fieldWidth / GAME_SCENE_WIDTH;
+					seg.joinFloorUnit = height * sceneScale * speed * scale;
+				}
 
 				if (group && lineVisible) {
 					if (group.frame !== frame) {
@@ -7615,6 +7727,55 @@
 				}
 				this.activeSegmentCount++;
 			}
+		}
+
+		drawNativeJoinedGuide(ctx, group, seg, color, halfWidth, top, bottom) {
+			const speed = this.player.nativeCurveFrame?.speed;
+			const xUnit = seg.joinUnitX, floorUnit = seg.joinFloorUnit;
+			if (!(speed > 0 && xUnit > 0 && floorUnit > 0) || !Number.isFinite(speed + xUnit + floorUnit)) return false;
+			if (color.a === 0) return true;
+			let geometry = group.nativeGeometry;
+			if (!geometry || geometry.speed !== speed) {
+				const mesh = nativeStaticGuidePoints(this.points, group.first, group.last, speed);
+				if (!mesh) return false;
+				Object.assign(mesh, nativeStaticGuideSections(mesh.xs, mesh.ys));
+				let left = Infinity, right = -Infinity, low = Infinity, high = -Infinity;
+				for (let i = 0; i < mesh.xs.length; i++) {
+					left = Math.min(left, mesh.xs[i]);
+					right = Math.max(right, mesh.xs[i]);
+					low = Math.min(low, mesh.ys[i]);
+					high = Math.max(high, mesh.ys[i]);
+				}
+				const path = typeof Path2D === 'function' ? new Path2D() : null;
+				if (path) appendNativeStaticGuide(path, mesh);
+				group.nativeGeometry = geometry = { speed, mesh, path, left, right, low, high };
+			}
+
+			// 当前可见段不一定是组首段。仍用组首的画布位置和完整顶点序列，
+			// 不让裁剪改变接缝、局部原点或圆角法线。
+			const anchor = this.points[group.first];
+			const x = seg.x1 + (anchor.xPosition - seg.point.xPosition) * (xUnit * GAME_SCENE_WIDTH);
+			const y = seg.y1 - (anchor.fp - seg.point.fp) * floorUnit;
+			const yUnit = floorUnit / speed;
+			if (!Number.isFinite(x + y + yUnit)) return false;
+			const pad = 1.5 * GAME_LINE_WIDTH * Math.max(xUnit, yUnit) + 1;
+			if (x + geometry.right * xUnit + pad < -halfWidth || x + geometry.left * xUnit - pad > halfWidth
+				|| y + geometry.high * yUnit + pad < top || y + geometry.low * yUnit - pad > bottom) return true;
+
+			ctx.save();
+			ctx.globalAlpha = 1;
+			ctx.fillStyle = getRGBAString(color);
+			ctx.translate(x, y);
+			ctx.scale(xUnit, yUnit);
+			if (geometry.path) {
+				ctx.fill(geometry.path);
+			} else {
+				ctx.beginPath();
+				appendNativeStaticGuide(ctx, geometry.mesh);
+				ctx.fill();
+			}
+			ctx.restore();
+			return true;
 		}
 
 		draw(tick, drawRingsOnly = false, begin = 0, end = this.activeSegmentCount) {
@@ -7631,6 +7792,7 @@
 			// 等到第一笔实际绘制时，再调整绘图上下文。
 			let saved = false;
 			let meshOpen = false, lastGroup = null, lastIndex = -1;
+			let nativeDrawnGroup = null;
 			let lastScale, padding, lineOverride, colorResolved = false, visibleColor;
 			const mesh = this.player.judgedLineMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
 
@@ -7661,6 +7823,25 @@
 						this.drawJudgeRing(ctx, tick, seg);
 					}
 				} else {
+					const group = this.judgedLineGroups[seg.index];
+					if (group?.nativeJoin) {
+						if (nativeDrawnGroup === group) continue;
+						if (meshOpen) {
+							this.finishJudgedLineMesh(ctx, mesh, lastIndex === lastGroup.last);
+							meshOpen = false;
+						}
+						if (!colorResolved) {
+							colorResolved = true;
+							lineOverride = getCurrentLineColorWithIndex(this.lineColor, tick, this.lineColorIndex);
+						}
+						const firstColor = this.points[group.first].color;
+						const color = lineOverride ? mixColor(firstColor, lineOverride) : firstColor;
+						if (this.drawNativeJoinedGuide(ctx, group, seg, color, halfWidth, top, bottom)) {
+							nativeDrawnGroup = group;
+							if (color.a !== 0) visibleColor = color;
+							continue;
+						}
+					}
 					if (scale !== lastScale) {
 						lastScale = scale;
 						padding = getLineWidth(cvs, scale) / 2;
@@ -7685,7 +7866,7 @@
 						ctx.globalAlpha = 1;
 						saved = true;
 					}
-					const group = this.judgedLineGroups[seg.index], easeType = point.easeType;
+					const easeType = point.easeType;
 					const merge = !!group && group.first !== group.last && sameJudgedLineColor(mixedColor1, mixedColor2);
 					const dx = x2 - x1;
 					const affine = dx === 0 || (easeTable[easeType] || easeTable[0]) === easeTable[0]
