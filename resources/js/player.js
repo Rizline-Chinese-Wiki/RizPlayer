@@ -1011,7 +1011,11 @@
 	const WATCH_PREF = 'rizplayer-watch-display';
 	const WATCH_INTRO_REVEAL = 2.5, WATCH_INTRO_SLIDE = 2.5, WATCH_OUTRO = 1.7;
 	const WATCH_INTRO = WATCH_INTRO_REVEAL + WATCH_INTRO_SLIDE;
+	const watchOutroAudioGate = duration => Math.fround(Math.fround(duration) - Math.fround(.1));
+	const watchOutroMusicGain = elapsed => elapsed <= 1.5 ? (2.5 - Math.max(0, elapsed)) / 2.5 : 0;
 	const WATCH_HUD_REVEAL_DURATION = 1, WATCH_HUD_REVEAL_LEAD = .2;
+	const WATCH_CIRCLE_URL = '/extensions/RizPlayer/resources/textures/WatchCircle-apk280.png?v=7793704f';
+	const WATCH_AUTOGRAPH_URL = 'data:image/png;base64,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';
 	const watchInOutSine = p => (1 - Math.cos(Math.PI * Math.min(1, Math.max(0, p)))) / 2;
 
 	// Paste inside the RizPlayer IIFE. Only explicit loadWatchMetadata() calls cause network reads.
@@ -1267,6 +1271,32 @@
 		return Math.max(minSize, Math.min(maxSize, Math.floor(width * 1000 / extent)));
 	}
 
+	const watchClamp = x => Math.min(1, Math.max(0, x));
+	const watchBezierPoint = (t, a, b) => 3 * (1 - t) * t * ((1 - t) * a + t * b) + t * t * t;
+	function watchBezier(x, ax, ay, bx, by) {
+		let lo = 0, hi = 1;
+		for (let i = 0; i < 15; i += 1) {
+			const m = (lo + hi) / 2;
+			if (watchBezierPoint(m, ax, bx) > x) hi = m;
+			else lo = m;
+		}
+		return x <= 0 ? 0 : x >= 1 ? 1 : watchBezierPoint((lo + hi) / 2, ay, by);
+	}
+
+	function watchPhaseFrame(startup, elapsed, s, cy) {
+		const seconds = Math.max(0, Number(elapsed) || 0);
+		const revealTime = startup ? seconds : 0;
+		const t = startup ? Math.max(0, seconds - WATCH_INTRO_REVEAL) : seconds;
+		const fade = 1 - Math.pow(watchClamp((t - 1.3) / 1.2), 4);
+		const approach = watchClamp(t / 1.7);
+		const leave = watchBezier(watchClamp(((t - .8) / 1.7 - .0013771) / .9986229),
+			.52957356, .00243309, .95873449, .01946477);
+		const rise = startup ? 1920*s*leave : 0;
+		const y = startup ? cy - rise :
+			cy - 2000*s*(1 - watchBezier(approach, .105226964, .91727496, .151306748, 1));
+		return { revealTime, fade, approach, rise, y };
+	}
+
 	// Android 2.8.0 watch display using the original Circle and CircleMask alpha.
 	function makeWatchOverlay(container) {
 		const ns = 'http://www.w3.org/2000/svg';
@@ -1312,21 +1342,10 @@
 		const watchPill = el('g', {}, titleGroup);
 		const pill = el('rect', { rx: 35.5, width: 526, height: 71 }, watchPill);
 		const pillLight = el('rect', { rx: 35.5, width: 526, height: 71, fill: '#fff', opacity: .6 }, watchPill);
-		const autograph = el('image', { href: 'data:image/png;base64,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' }, watchPill);
+		const autograph = el('image', { href: WATCH_AUTOGRAPH_URL }, watchPill);
 		const watchLabel = el('text', { 'text-anchor': 'start' }, watchPill);
 		const illustrator = el('text', {}, credits);
 		const designer = el('text', {}, credits);
-		const clamp = x => Math.min(1, Math.max(0, x));
-		const B = (t, a, b) => 3 * (1 - t) * t * ((1 - t) * a + t * b) + t * t * t;
-		function bezier(x, ax, ay, bx, by) {
-			let lo = 0, hi = 1;
-			for (let i = 0; i < 15; i += 1) {
-				const m = (lo + hi) / 2;
-				if (B(m, ax, bx) > x) hi = m;
-				else lo = m;
-			}
-			return x <= 0 ? 0 : x >= 1 ? 1 : B((lo + hi) / 2, ay, by);
-		}
 		function setImage(node, value) {
 			if (value) node.setAttribute('href', value);
 			else node.removeAttribute('href');
@@ -1348,20 +1367,10 @@
 			const s = geometry.scale || (w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920)));
 			const cx = w / 2, cy = h / 2;
 			const color = metadata.accent || '#00c0ff';
-			t = Math.max(0, Number(t) || 0);
-			const revealTime = startup ? t : 0;
-			if (startup) t = Math.max(0, t - WATCH_INTRO_REVEAL);
+			const { revealTime, fade, approach, rise, y } = watchPhaseFrame(startup, t, s, cy);
 			svg.style.display = '';
 			svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
-			// Display the two native text states on one clock. This does not reproduce
-			// the selection scene's inverse iris or device-dependent load wait.
-			const fade = 1 - Math.pow(clamp((t - 1.3) / 1.2), 4);
-			const approach = clamp(t / 1.7);
-			const leave = bezier(clamp(((t - .8) / 1.7 - .0013771) / .9986229),
-				.52957356, .00243309, .95873449, .01946477);
-			const rise = startup ? 1920*s*leave : 0;
-			const y = startup ? cy - rise :
-				cy - 2000*s*(1 - bezier(approach, .105226964, .91727496, .151306748, 1));
+			// The two native text states share one clock, without the selection scene's load wait.
 			badge.setAttribute('transform', 'translate(' + cx + ' ' + y + ') scale(' + s + ')');
 			sheet.setAttribute('width', w);
 			sheet.setAttribute('height', h);
@@ -1502,6 +1511,204 @@
 			copyright.textContent = data[2];
 		}
 		return { node, paint, destroy: () => node.remove() };
+	}
+
+	// Canvas 版观赏卡使用与网页 SVG 相同的阶段时钟、遮罩和设计坐标。
+	function loadExportWatchImage(doc, url, signal, crossOrigin = false) {
+		if (!url || signal?.aborted) return Promise.resolve(null);
+		return new Promise(resolve => {
+			const image = doc.createElement('img');
+			const timeout = setTimeout(() => finish(false), 3200);
+			function finish(ok) {
+				clearTimeout(timeout);
+				signal?.removeEventListener('abort', abort);
+				image.onload = image.onerror = null;
+				if (!ok) image.removeAttribute('src');
+				resolve(ok ? image : null);
+			}
+			const abort = () => finish(false);
+			signal?.addEventListener('abort', abort, { once: true });
+			if (crossOrigin) image.crossOrigin = 'anonymous';
+			image.onload = () => finish(image.naturalWidth > 0);
+			image.onerror = () => finish(false);
+			image.src = url;
+		});
+	}
+
+	function waitForExportWatchData(promise, fallback, signal, ms) {
+		if (signal?.aborted) return Promise.resolve(fallback);
+		return new Promise(resolve => {
+			const timer = setTimeout(() => settle(fallback), ms);
+			const abort = () => settle(fallback);
+			const settle = value => {
+				clearTimeout(timer);
+				signal?.removeEventListener('abort', abort);
+				resolve(value);
+			};
+			signal?.addEventListener('abort', abort, { once: true });
+			promise.then(settle, abort);
+		});
+	}
+
+	function createExportWatchCanvas(doc, ctx, w, h, metadata, assets, options) {
+		const s = options.pcMode ? h / 1080 :
+			w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920));
+		const cx = w / 2, cy = h / 2;
+		const badgeSize = Math.max(1, Math.ceil(454 * s));
+		const badge = doc.createElement('canvas');
+		const layer = doc.createElement('canvas');
+		badge.width = badge.height = layer.width = layer.height = badgeSize;
+		const badgeCtx = badge.getContext('2d'), mix = layer.getContext('2d');
+		const source = assets.circle, cover = assets.cover, autograph = assets.autograph;
+		const fonts = '"rizline", "Comfortaa", "Noto Sans SC", "Source Han Sans SC", sans-serif';
+		let lastAccent, hasBadge = false, pillCanvas = null;
+		const titleSize = fitWatchTitle(doc, metadata.title, 700, 5, true);
+		const side = options.pcMode ? Math.max(0, (w - (options.fieldWidth || h * GAME_REFERENCE_ASPECT)) / 2) : 0;
+		const leftInset = (side ? 60 : 66.3183) * s;
+		const rightInset = (side ? 60 : 60.7493) * s;
+		const baseline = side ? 60*s : Math.max(0, .218 * (.5*h - 480*s));
+		const widthLeft = Math.min(side ? Math.max(0, side - leftInset - 18*s) : w*.46, 491.3633*s);
+		const widthRight = Math.min(side ? Math.max(0, side - rightInset - 18*s) : w*.33, 333.10168*s);
+		const hudTitleSize = options.includeHud && widthLeft > 0 ?
+			fitWatchTitle(doc, metadata.title, widthLeft / s, 3) : 0;
+		const fieldDesigner = metadata.designer;
+
+		function withMask(diameter, paint, alpha = 1) {
+			const half = diameter / 2;
+			mix.setTransform(1, 0, 0, 1, 0, 0);
+			mix.clearRect(0, 0, badgeSize, badgeSize);
+			mix.translate(badgeSize / 2, badgeSize / 2);
+			mix.scale(badgeSize / 454, badgeSize / 454);
+			mix.globalCompositeOperation = 'source-over';
+			paint(mix, -half, diameter);
+			mix.globalCompositeOperation = 'destination-in';
+			mix.drawImage(source, -half, -half, diameter, diameter);
+			mix.globalCompositeOperation = 'source-over';
+			badgeCtx.globalAlpha = alpha;
+			badgeCtx.drawImage(layer, -227, -227, 454, 454);
+			badgeCtx.globalAlpha = 1;
+		}
+
+		function redrawBadge(accent) {
+			if (lastAccent === accent) return;
+			lastAccent = accent;
+			if (!source || !badgeCtx || !mix) return;
+			badgeCtx.setTransform(1, 0, 0, 1, 0, 0);
+			badgeCtx.clearRect(0, 0, badgeSize, badgeSize);
+			badgeCtx.translate(badgeSize / 2, badgeSize / 2);
+			badgeCtx.scale(badgeSize / 454, badgeSize / 454);
+			const disc = (diameter, fill, alpha) => withMask(diameter, (target, start, diameter) => {
+				target.fillStyle = fill;
+				target.fillRect(start, start, diameter, diameter);
+			}, alpha);
+			disc(451.143, accent);
+			disc(453, '#fff', .85882354);
+			for (const [diameter, stroke] of [[426, 8], [428, 4]]) {
+				badgeCtx.beginPath();
+				badgeCtx.arc(0, 0, (diameter - stroke) / 2, 0, Math.PI * 2);
+				badgeCtx.lineWidth = stroke;
+				badgeCtx.strokeStyle = accent;
+				badgeCtx.stroke();
+				badgeCtx.strokeStyle = '#fff';
+				badgeCtx.globalAlpha = .85882354;
+				badgeCtx.stroke();
+				badgeCtx.globalAlpha = 1;
+			}
+			disc(412.4096, '#e7e7eb');
+			if (cover) {
+				withMask(412.4096, (target, start, diameter) => {
+					const side = Math.min(cover.naturalWidth, cover.naturalHeight);
+					target.drawImage(cover, (cover.naturalWidth - side) / 2, (cover.naturalHeight - side) / 2,
+						side, side, start, start, diameter, diameter);
+				});
+			}
+			hasBadge = true;
+		}
+
+		function drawPill(textY, color, alpha) {
+			if (!pillCanvas) {
+				pillCanvas = doc.createElement('canvas');
+				pillCanvas.width = Math.max(1, Math.ceil(526*s));
+				pillCanvas.height = Math.max(1, Math.ceil(71*s));
+				const pctx = pillCanvas.getContext('2d');
+				pctx.setTransform(pillCanvas.width / 526, 0, 0, pillCanvas.height / 71, 0, 0);
+				songProgressPill(pctx, 0, 0, 526, 71);
+				pctx.fillStyle = color;
+				pctx.fill();
+				pctx.fillStyle = '#fff';
+				pctx.globalAlpha = .6;
+				pctx.fill();
+				pctx.globalAlpha = 1;
+				if (autograph) pctx.drawImage(autograph, 3, 3, 65, 65);
+				pctx.font = '26px ' + fonts;
+				pctx.textBaseline = 'middle';
+				pctx.fillStyle = '#494949';
+				pctx.fillText('请观赏', 82, 35.5);
+			}
+			ctx.globalAlpha = alpha;
+			ctx.drawImage(pillCanvas, cx-263*s, textY+455.5*s, 526*s, 71*s);
+		}
+
+		const caption = (text, x, y, size, alpha, align = 'center', fill = '#494949', baseline = 'middle') => {
+			if (!text || !(alpha > 0)) return;
+			ctx.font = size*s + 'px ' + fonts;
+			if ('fontKerning' in ctx) ctx.fontKerning = 'none';
+			ctx.globalAlpha = alpha;
+			ctx.textAlign = align;
+			ctx.textBaseline = baseline;
+			ctx.fillStyle = fill;
+			ctx.fillText(text, x, y);
+		};
+
+		const hud = (meta, accent, alpha) => {
+			if (!(alpha > 0) || !hudTitleSize) return;
+			ctx.save();
+			ctx.beginPath();
+			ctx.rect(leftInset, 0, widthLeft, h);
+			ctx.clip();
+			caption(meta.title, leftInset, h-baseline, hudTitleSize, alpha, 'left', accent, 'bottom');
+			caption(meta.artist, leftInset, h-baseline-65*s, 24, alpha, 'left', accent, 'bottom');
+			ctx.restore();
+			ctx.save();
+			ctx.beginPath();
+			ctx.rect(w-rightInset-widthRight, 0, widthRight, h);
+			ctx.clip();
+			caption(meta.copyright, w-rightInset, h-baseline, 24, alpha, 'right', 'rgba(0,0,0,.2980392)', 'bottom');
+			ctx.restore();
+		};
+
+		return function paint(phase, elapsed) {
+			const startup = phase === 'intro';
+			if (!startup && phase !== 'outro') return;
+			const { revealTime, fade, approach, rise, y } = watchPhaseFrame(startup, elapsed, s, cy);
+			const color = options.getAccent(startup ? 0 : undefined) || '#00c0ff';
+			ctx.save();
+			try {
+				ctx.setTransform(1, 0, 0, 1, 0, 0);
+				ctx.globalCompositeOperation = 'source-over';
+				hud(metadata, color, startup ?
+					watchInOutSine((revealTime - (WATCH_INTRO - WATCH_HUD_REVEAL_LEAD)) / WATCH_HUD_REVEAL_DURATION) : 1);
+				ctx.globalAlpha = startup ? fade : 2*approach-approach*approach;
+				ctx.fillStyle = '#fff';
+				ctx.fillRect(0, 0, w, h);
+				ctx.globalAlpha = 1;
+				if (y + 227*s > 0 && y - 227*s < h) {
+					redrawBadge(color);
+					if (hasBadge) ctx.drawImage(badge, cx-227*s, y-227*s, 454*s, 454*s);
+				}
+				if (!startup) return;
+				const textY = cy - rise;
+				const labelAlpha = watchInOutSine((revealTime - .6) / 1.2);
+				const detailAlpha = watchInOutSine((revealTime - 1) / 1.2);
+				caption('接下来', cx, textY-328.39*s, 42, labelAlpha);
+				caption(metadata.title, cx, textY+(316.2998 - 2*titleSize/53)*s, titleSize, detailAlpha);
+				caption(metadata.artist, cx, textY+378.9990*s, 32, detailAlpha);
+				const pillAlpha = detailAlpha * fade;
+				if (pillAlpha > 0) drawPill(textY, color, pillAlpha);
+				caption(metadata.illustrator && '插画设计：' + metadata.illustrator, 62*s, h-116.25*s, 24, pillAlpha, 'left');
+				caption(fieldDesigner && '关卡设计：' + fieldDesigner, 62*s, h-73*s, 24, pillAlpha, 'left');
+			} finally { ctx.restore(); }
+		};
 	}
 
 	class RizPlayer {
@@ -2950,6 +3157,7 @@
 			if (this.watchUsesTimeline() && this.pauseTime >= this.audioDuration) return;
 			this._watchControlsAtEnd = false;
 			const ticket = this._watchPlaybackTicket = { chart: this.chart };
+			this._watchLateEnd = null;
 			this.resetPreviewFrameClock();
 
 			// 确保 masterGainNode 已创建
@@ -2988,7 +3196,7 @@
 				this.audioSource = this.audioContext.createBufferSource();
 				this.audioSource.buffer = this.audioBuffer;
 				this.audioSource.playbackRate.value = this.playbackRate;
-				this.audioSource.connect(this.masterGainNode);
+				this.audioSource.connect(this.previewMusicOutput());
 				this.audioSource.start(0, this.pauseTime);
 
 				this.bindBufferEnd(this.audioSource);
@@ -3024,8 +3232,41 @@
 		completePreviewAudio(ticket) {
 			if (!ticket || this._watchPlaybackTicket !== ticket || ticket.chart !== this.chart ||
 				!this.isPlaying || this.isPaused || this._watchPhase || this._progressScrub) return false;
-			this.handleWatchNaturalEnd();
+			if (this.watchOption('outro')) {
+				const time = Math.max(0, this.audioDuration);
+				if (this.tryNativeWatchOutro(time)) return true;
+				const { notesEnd } = this.getExportWatchOutroTiming(time);
+				if (notesEnd > time) {
+					this._watchLateEnd ||= { ticket, notesEnd, started: performance.now() };
+					this._exitBuffering();
+					return false;
+				}
+				// 无法从谱面可靠重建未出现的判定时，仍允许正常结束。
+			}
+			this.handleWatchNaturalEnd(this.audioDuration);
 			return true;
+		}
+
+		previewMusicOutput() {
+			if (this.masterGainNode && typeof this.audioContext?.createGain === 'function') {
+				if (!this._watchMusicGain) {
+					this._watchMusicGain = this.audioContext.createGain();
+					this._watchMusicGain.connect(this.masterGainNode);
+				}
+				this._watchMusicGain.gain.value = 1;
+				return this._watchMusicGain;
+			}
+			return this.masterGainNode || this.audioContext.destination;
+		}
+
+		tryNativeWatchOutro(time) {
+			if (!this.watchOption('outro') || !this._watchPlaybackTicket ||
+				!(time > watchOutroAudioGate(this.audioDuration)) || this._watchPhase || this._progressScrub) return false;
+			this.advancePreviewJudgements(time);
+			if (this.noteInstances?.some(note =>
+				(!note.isPlayHit && !note.isHit) || (note.info.type === 2 &&
+					Number.isFinite(note.otherInfo[0]) && !note.isTailHit))) return false;
+			return this.beginWatchPhase('outro', { naturalEnd: true, sceneTime: time });
 		}
 
 
@@ -3084,11 +3325,11 @@
 		}
 
 		loop(timestamp) {
-			if (!this.isPlaying || this.isPaused || this._progressScrub) return;
+			if (!this.isPlaying || this.isPaused || this._progressScrub || this._watchPhase) return;
 
 			// 页面恢复后，音频可能已自然结束，但旧的 ended 仍在等待派发。
 			// 渲染前认领同一轮结束，稍后到达的事件不会再重播一次。
-			if (this.watchOption('loop') && this.useHtml5Audio && this.html5Audio?.ended &&
+			if (!this._watchLateEnd && this.watchOption('loop') && this.useHtml5Audio && this.html5Audio?.ended &&
 				this.completePreviewAudio(this._watchPlaybackTicket)) return;
 
 			// 缓冲期间继续轮询，不渲染
@@ -3126,6 +3367,16 @@
 				currentTime = this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * this.playbackRate;
 			}
 
+			const late = this._watchLateEnd;
+			if (late?.ticket === this._watchPlaybackTicket) {
+				currentTime = this.audioDuration + Math.max(0, (performance.now() - late.started) / 1000);
+			}
+			if (this.tryNativeWatchOutro(currentTime)) return;
+			if (late?.ticket === this._watchPlaybackTicket && currentTime > late.notesEnd + .25) {
+				// 破损谱面里永远不会出现的音符不能把结束流程卡死。
+				this.handleWatchNaturalEnd(currentTime);
+				return;
+			}
 			const delta = this._previewLastAudioTime != null ? currentTime - this._previewLastAudioTime : 0;
 			this._previewLastAudioTime = currentTime;
 			if (!this.shouldPaintPreviewFrame(timestamp)) {
@@ -3155,11 +3406,11 @@
 			this.animationId = requestAnimationFrame(now => this.loop(now));
 		}
 
-		renderExportChart(time) {
-			this.render(time, undefined, true);
+		renderExportChart(time, suppressJudgement = false) {
+			this.render(time, undefined, true, suppressJudgement);
 		}
 
-		render(time, previewFrameDelta, deferExportWatermark = false) {
+		render(time, previewFrameDelta, deferExportWatermark = false, suppressJudgement = false) {
 			// PC 模式下切到离屏谱面画布渲染
 			let mainCanvas, mainCtx;
 			if (this.pcMode && this.gameCanvas) {
@@ -3224,7 +3475,7 @@
 
 			// Only TopSideBack participates in the two world-depth cuts.
 			this.drawNativeNoteLayer(tick, frameScale, lineFrame.sceneScale,
-				previewFrameDelta !== undefined && !this.exportMode, time, lineFrame);
+				previewFrameDelta !== undefined && !this.exportMode, time, lineFrame, suppressJudgement);
 
 			// 第 5 场景中，上遮罩和前下遮罩先于判定环绘制。
 			// 边缘贴图按各自的前景顺序绘制。
@@ -3251,7 +3502,7 @@
 			if (!this.exportMode && this._songProgressTicks != null) this.updateSongProgressTheme(tick);
 		}
 
-		drawNativeNoteLayer(tick, zoom, scene, livePreview, timeSeconds, lineFrame) {
+		drawNativeNoteLayer(tick, zoom, scene, livePreview, timeSeconds, lineFrame, suppressJudgement = false) {
 			const commands = this._nativeNoteCommands ||= [];
 			const pool = this._nativeNoteCommandPool ||= [];
 			commands.length = 0;
@@ -3282,7 +3533,7 @@
 			for (const note of this.noteInstances) {
 				const headScale = note.info.type === 2 ? note.getHoldHeadScale(tick, timeSeconds) : 1;
 				note.rememberNativeHoldDepth(tick, scene, previous, headScale);
-				note.prepare(tick, zoom, headScale);
+				note.prepare(tick, zoom, headScale, suppressJudgement);
 				if (!note.frameVisible) continue;
 				const owner = note.nativeNoteOwner;
 				const local = owner.moving ? (note.nativeHoldLocalDepth ?? nativeMovingNoteLocalDepth(note.info.type, scene, zoom))
@@ -4094,6 +4345,7 @@
 				this.isPaused = !this.isPaused;
 				if (phase.raf != null) cancelAnimationFrame(phase.raf);
 				phase.raf = phase.last = null;
+				if (phase.nativeOutro) this.updateWatchOutroAudioPause(phase, this.isPaused);
 				if (!this.isPaused) phase.frame(performance.now());
 				this.container.classList.toggle('paused', this.isPaused);
 				this.showControls();
@@ -4221,7 +4473,7 @@
 					this.audioSource = this.audioContext.createBufferSource();
 					this.audioSource.buffer = this.audioBuffer;
 					this.audioSource.playbackRate.value = this.playbackRate;
-					this.audioSource.connect(this.masterGainNode || this.audioContext.destination);
+					this.audioSource.connect(this.previewMusicOutput());
 					this.audioSource.start(0, time);
 
 					this.bindBufferEnd(this.audioSource);
@@ -4246,6 +4498,7 @@
 		stop(reachedEnd = false, preserveWatchControls = false) {
 			this.cancelWatchPhase();
 			this._watchPlaybackTicket = null;
+			this._watchLateEnd = null;
 			this._watchIntroStarted = false;
 			if (!reachedEnd) this._watchFinished = false;
 			this._watchHud?.paint(false);
@@ -4735,19 +4988,13 @@
 			if (this._watchMasksPending) return;
 			this._watchMasksPending = true;
 			const doc = this.container.ownerDocument;
-			const base = '/extensions/RizPlayer/resources/textures/';
 			this._watchMasks = {};
-			for (const [key, name, tag] of [
-				['circleUrl', 'WatchCircle-apk280.png', '7793704f']
-			]) {
-				const img = doc.createElement('img');
-				const url = base + name + '?v=' + tag;
-				img.onload = () => {
-					this._watchMasks[key] = url;
-					this.paintWatchDisplay();
-				};
-				img.src = url;
-			}
+			const img = doc.createElement('img');
+			img.onload = () => {
+				this._watchMasks.circleUrl = WATCH_CIRCLE_URL;
+				this.paintWatchDisplay();
+			};
+			img.src = WATCH_CIRCLE_URL;
 		}
 
 		paintWatchDisplay() {
@@ -4853,16 +5100,24 @@
 			this.prepareWatchMasks();
 			this.cancelWatchPhase();
 			this._watchFinished = false;
-			this.cancelPreviewHitSounds();
+			const nativeOutro = type === 'outro' && options.naturalEnd === true && Number.isFinite(options.sceneTime);
+			const keepTailAudio = nativeOutro && options.sceneTime < this.audioDuration;
+			if (!nativeOutro) this.cancelPreviewHitSounds();
 			if (this.animationId) cancelAnimationFrame(this.animationId);
 			this.animationId = null;
 			this._exitBuffering();
 			this._watchPlaybackTicket = null;
+			this._watchLateEnd = null;
 			const source = this.audioSource;
-			this.audioSource = null;
-			if (source) { try { source.stop(); } catch (_) {} }
+			if (!keepTailAudio) {
+				this.audioSource = null;
+				if (source) { try { source.stop(); } catch (_) {} }
+			} else if (source) source.onended = null;
 			const element = this.html5Audio;
-			if (element) { element.onended = element.onwaiting = element.onplaying = null; element.pause(); }
+			if (element) {
+				element.onended = element.onwaiting = element.onplaying = null;
+				if (!keepTailAudio) element.pause();
+			}
 			const time = type === 'intro' ? 0 : this.audioDuration;
 			this.pauseTime = time;
 			this.getWatchMetadata(true);
@@ -4870,6 +5125,7 @@
 			const limit = type === 'intro' ? WATCH_INTRO : WATCH_OUTRO;
 			const phase = this._watchPhase = { type, chart: this.chart,
 				naturalEnd: type === 'outro' && options.naturalEnd === true,
+				nativeOutro, sceneTime: nativeOutro ? options.sceneTime : time,
 				elapsed: Math.max(0, Math.min(limit, options.elapsed || 0)), last: null, raf: null,
 				coverWaitUntil: !options.paused && options.primeAudio !== false && type === 'intro' && artwork?.state === 'pending' ?
 					performance.now() + 240 : 0 };
@@ -4896,8 +5152,10 @@
 			this.updatePauseButton();
 			if (options.showControls || this.isPaused) this.showControls();
 			else this.carryWatchControls();
-			this.updateNoteStatesForSeek(time);
-			this.render(time);
+			if (!nativeOutro) {
+				this.updateNoteStatesForSeek(time);
+				this.render(time);
+			}
 			this.updateWatchMarkers();
 			const frame = now => {
 				phase.raf = null;
@@ -4908,8 +5166,22 @@
 					return;
 				}
 				phase.coverWaitUntil = 0;
-				if (!this.isPaused && phase.last != null) phase.elapsed = Math.min(limit, phase.elapsed + (now - phase.last) / 1000);
+				if (!this.isPaused && phase.last != null) {
+					const dt = Math.max(0, (now - phase.last) / 1000);
+					const step = Math.min(dt, Math.max(0, limit - phase.elapsed));
+					phase.elapsed += step;
+					if (phase.nativeOutro) {
+						// 曲尾后继续推进场景时间：镜头、线和已经发出的打击特效不停。
+						const rate = this.playbackRate || 1;
+						const sourceStep = Math.min(step, Math.max(0, this.audioDuration - phase.sceneTime) / rate);
+						phase.sceneTime += sourceStep * rate + step - sourceStep;
+					}
+				}
 				phase.last = now;
+				if (phase.nativeOutro) {
+					this.applyWatchOutroAudioGain(phase.elapsed);
+					this.render(phase.sceneTime, undefined, false, true);
+				}
 				this.updateWatchPlaybackProgress(time, true);
 				this.paintWatchDisplay();
 				if (phase.elapsed >= limit && !this.isPaused) this.finishWatchPhase(phase);
@@ -4920,11 +5192,49 @@
 			return true;
 		}
 
+		applyWatchOutroAudioGain(elapsed) {
+			const fraction = watchOutroMusicGain(elapsed);
+			if (this._watchMusicGain) this._watchMusicGain.gain.value = fraction;
+			if (this.useHtml5Audio && this.html5Audio) {
+				try { this.html5Audio.volume = this.masterVolume * fraction; } catch (_) {}
+			}
+		}
+
+		updateWatchOutroAudioPause(phase, paused) {
+			const element = this.useHtml5Audio && this.html5Audio;
+			if (paused) {
+				if (element) element.pause();
+				else if (this.audioSource) {
+					try { this.audioSource.stop(); } catch (_) {}
+					this.audioSource = null;
+				}
+				return;
+			}
+			if (!(phase.sceneTime < this.audioDuration)) return;
+			if (element) {
+				if (!element.ended) element.play().catch(() => {});
+			} else if (this.audioContext && this.audioBuffer && !this.audioSource) {
+				const source = this.audioSource = this.audioContext.createBufferSource();
+				source.buffer = this.audioBuffer;
+				source.playbackRate.value = this.playbackRate;
+				source.connect(this.previewMusicOutput());
+				this.applyWatchOutroAudioGain(phase.elapsed);
+				source.start(0, phase.sceneTime);
+			}
+		}
+
 		cancelWatchPhase() {
 			const phase = this._watchPhase;
 			if (!phase) return null;
 			this._watchPhase = null;
 			if (phase.raf != null) cancelAnimationFrame(phase.raf);
+			if (phase.nativeOutro) {
+				this.updateWatchOutroAudioPause(phase, true);
+				if (this._watchMusicGain) this._watchMusicGain.gain.value = 1;
+				if (this.useHtml5Audio && this.html5Audio) {
+					try { this.html5Audio.volume = this.masterVolume; } catch (_) {}
+				}
+			}
 			if (phase.primed) {
 				phase.primed.element.pause();
 				phase.primed.element.muted = phase.primed.muted;
@@ -4964,10 +5274,10 @@
 			else this.updateWatchPlaybackProgress(0, true);
 		}
 
-		handleWatchNaturalEnd() {
+		handleWatchNaturalEnd(sceneTime = this.audioDuration) {
 			if (this._watchPhase || this._progressScrub) return;
 			this._watchPlaybackTicket = null;
-			if (this.beginWatchPhase('outro', { naturalEnd: true })) return;
+			if (this.beginWatchPhase('outro', { naturalEnd: true, sceneTime })) return;
 			if (this.watchOption('loop')) this.restart(true);
 			else this.stop(true);
 		}
@@ -5801,6 +6111,58 @@
 			this._songProgressTrack.style.backgroundColor = colors.track;
 		}
 
+		getExportWatchOutroTiming(duration) {
+			const chart = this.chart;
+			let lastTick = -Infinity;
+			for (const line of chart?.lines || []) {
+				for (const note of line?.notes || []) {
+					if (!isPlayableNoteType(note?.type) || !Number.isFinite(note.time)) continue;
+					const tail = note.type === 2 ? note.otherInformations?.[0] : null;
+					lastTick = Math.max(lastTick, note.time, Number.isFinite(tail) ? tail : -Infinity);
+				}
+			}
+			return { audioGate: watchOutroAudioGate(duration), notesEnd: Number.isFinite(lastTick) ?
+				tickToSeconds(lastTick, chart.bpmShifts, chart.bPM) : 0 };
+		}
+
+		getExportWatchDurations() {
+			return { intro: WATCH_INTRO, outro: WATCH_OUTRO };
+		}
+
+		async createExportWatchPainter(ctx, width, height, options = {}) {
+			const scope = this.container;
+			const doc = scope.ownerDocument || document;
+			const chart = this.chart;
+			const key = watchChartCreditKey(this.normalDiffs?.[this.currentDiffIndex]);
+			const signal = options.signal;
+			const local = readWatchMetadata(scope, { root: this._watchMetadataRoot });
+			const select = value => value.title === local.title;
+			const cached = this._watchMetadata && select(this._watchMetadata) ? this._watchMetadata : local;
+			const hasMetadata = cached.coverUrl && (cached.artist || options.artist === '') &&
+				cached.illustrator && (!key || cached.chartDesigners?.[key]);
+			const metadata = hasMetadata ? Promise.resolve(cached) :
+				waitForExportWatchData(loadWatchMetadata(scope, { root: this._watchMetadataRoot }), cached, signal, 4500);
+			const assets = [loadExportWatchImage(doc, WATCH_CIRCLE_URL, signal),
+				loadExportWatchImage(doc, WATCH_AUTOGRAPH_URL, signal),
+				metadata.then(meta => loadExportWatchImage(doc, meta.coverUrl, signal, true))];
+			const [meta, [circle, autograph, cover]] = await Promise.all([metadata, Promise.all(assets)]);
+			if (signal?.aborted) throw new Error('Export cancelled');
+			const display = {
+				...meta, title: meta.title || this.songName,
+				artist: typeof options.artist === 'string' ? options.artist : meta.artist,
+				designer: meta.chartDesigners?.[key]
+			};
+			const getTheme = tick => this.chart === chart && chart?.themes?.length ?
+				this.getThemeColor(Number.isFinite(tick) ? tick : this.currentTick || 0, 2) : null;
+			return createExportWatchCanvas(doc, ctx, width, height, display, { circle, cover, autograph }, {
+				...options,
+				getAccent: tick => {
+					const theme = getTheme(tick);
+					return theme ? getRGBAString(theme) : undefined;
+				}
+			});
+		}
+
 		createExportSongProgressPainter(ctx, width, height) {
 			const { x, y, width: w, height: h, rim } = getSongProgressRailGeometry(width, height);
 			const insideX = x + rim, insideY = y + rim, insideW = w - 2 * rim, insideH = h - 2 * rim;
@@ -6571,8 +6933,9 @@
 			if (this.useHtml5Audio && this.html5Audio) {
 				// 部分系统不允许原生媒体元素改音量，不把这种情况显示成已调节。
 				try {
-					this.html5Audio.volume = value;
-					if (requireMediaVolume && Math.abs(this.html5Audio.volume - value) > 0.005) return false;
+					const output = this._watchPhase?.nativeOutro ? value * watchOutroMusicGain(this._watchPhase.elapsed) : value;
+					this.html5Audio.volume = output;
+					if (requireMediaVolume && Math.abs(this.html5Audio.volume - output) > 0.005) return false;
 				} catch (_) { if (requireMediaVolume) return false; }
 			}
 			this.masterVolume = value;
@@ -7616,7 +7979,7 @@
 			return Number.isFinite(x) ? x : fallbackX;
 		}
 
-		prepare(tick, scale, headScale = this.getHoldHeadScale(tick)) {
+		prepare(tick, scale, headScale = this.getHoldHeadScale(tick), suppressJudgement = false) {
 			this.frameVisible = false;
 
 			// 原版 CanvasMove 直到首个移动事件才出现。
@@ -7678,7 +8041,8 @@
 			}
 
 			// 延长的是头部可见时间，不在补帧、延迟回调或冷启时补放旧的 Hold 打击特效。
-			const canEmitHit = this.info.type !== 2 || !(tick >= this.otherInfo[0] + .5);
+			const canEmitHit = !suppressJudgement &&
+				(this.info.type !== 2 || !(tick >= this.otherInfo[0] + .5));
 			// 处理命中状态
 			if (canEmitHit && !this.isHit && !this.isPlayHit && tick >= this.info.time) {
 				this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, this.isBad, this.info.time, this.emissionIndex * 2);
@@ -7698,7 +8062,7 @@
 			}
 
 			if (tick >= this.info.time) {
-				this.isHit = true;
+				if (!suppressJudgement) this.isHit = true;
 				// 先生成本次打击特效和音效，再从同一帧移除 Tap/Drag。
 				if (!isHold) return;
 				y = 0;

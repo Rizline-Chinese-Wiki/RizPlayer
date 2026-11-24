@@ -961,11 +961,11 @@
  * 避免为大量打击音符逐个创建 Web Audio 节点，
  * 减少长谱面的音效准备开销。
 	 */
-	function addBufferSamples(target, targetRate, srcBuffer, startTimeSec, gain) {
+	function addBufferSamples(target, targetRate, srcBuffer, startTimeSec, gain, sampleOffset = 0, endSample = target.length) {
 		const srcRate = srcBuffer.sampleRate;
 		const ratio = srcRate / targetRate; // 每个目标采样对应的源采样步长。
-		const start = Math.floor(startTimeSec * targetRate);
-		if (start >= target.length) return;
+		const start = Math.floor(startTimeSec * targetRate) + sampleOffset;
+		if (start >= endSample) return;
 
 		const len = srcBuffer.length;
 		const srcCh = [];
@@ -974,7 +974,7 @@
 		}
 		const tl = target.getChannelData(0);
 		const tr = target.numberOfChannels > 1 ? target.getChannelData(1) : null;
-		const total = Math.min(target.length - start, Math.floor(len / ratio));
+		const total = Math.min(target.length - start, endSample - start, Math.floor(len / ratio));
 
 		for (let i = 0; i < total; i++) {
 			const spos = i * ratio;
@@ -1048,6 +1048,7 @@
 		// 导出设置独立于预览设置，打开时读取当前播放器状态作为默认值。
 		this.resolution = '1080p';
 		this.artistName = '';
+		this.includeWatchTransitions = true;
 		this.applyPreviewDefaults();
 		this.encodePreference = 'speed'; // 速度档为 0.75 倍码率；画质档保留全码率。两档均不以 realtime 丢帧。
 		this.exportMethod = 'standard'; // standard 为标准导出，streaming 为流式导出。
@@ -1311,6 +1312,11 @@
 			lookup('.rizplayer-export-audio-label').textContent = this.includeAudio ? '包含音频' : '音频不可用';
 			lookup('.rizplayer-sfx-row').style.display = this.includeAudio ? 'flex' : 'none';
 			lookup('.rizplayer-export-top-progress').checked = this.includeTopProgress;
+			const transitions = lookup('.rizplayer-export-watch-transitions');
+			if (transitions) {
+				transitions.disabled = !this.supportsExportWatchTransitions();
+				transitions.checked = this.includeWatchTransitions && !transitions.disabled;
+			}
 		}
 
 		syncExportCustomVisibility(dialog) {
@@ -1470,6 +1476,12 @@
 									<span>录入顶部进度条</span>
 								</label>
 							</div>
+							<div class="rizplayer-export-row">
+								<label class="rizplayer-export-checkbox" title="仅在区间包含原曲开头或结尾时，录入对应动画">
+									<input type="checkbox" class="rizplayer-export-watch-transitions" checked>
+									<span>录入片头片尾</span>
+								</label>
+							</div>
 							<div class="rizplayer-export-visual">
 								<div class="rizplayer-export-row">
 									<label class="rizplayer-export-checkbox">
@@ -1535,6 +1547,10 @@
 				}
 			});
 			dialog.querySelector('.rizplayer-export-start').addEventListener('click', () => this.startExport());
+			dialog.querySelector('.rizplayer-export-watch-transitions').addEventListener('change', (event) => {
+				this.includeWatchTransitions = event.target.checked;
+				this.updateExportInfo(dialog);
+			});
 			dialog.querySelector('.rizplayer-export-open').addEventListener('click', () => this.openExportedVideo());
 			const preview = dialog.querySelector('.rizplayer-export-completion-video');
 			const revealPreview = () => {
@@ -1685,6 +1701,43 @@
 			return { start, end: Math.max(start + 1, end) };
 		}
 
+		supportsExportWatchTransitions() {
+			return typeof this.player.getExportWatchDurations === 'function' &&
+				typeof this.player.createExportWatchPainter === 'function' &&
+				typeof this.player.renderExportChart === 'function';
+		}
+
+		getExportWatchTimeline(start, end, dialog = this._exportDialog) {
+			const fps = this.fps, bodyDuration = end - start;
+			const supports = this.supportsExportWatchTransitions();
+			const enabled = supports && (dialog?.querySelector('.rizplayer-export-watch-transitions')?.checked ?? this.includeWatchTransitions);
+			const sourceEnd = this.player.audioDuration;
+			const d = enabled ? this.player.getExportWatchDurations() : null;
+			const count = t => Number.isFinite(t) && t > 0 ? Math.ceil(t * fps - 1e-9) : 0;
+			// 任意裁剪只在实际包含曲首/曲尾时保留对应的动效，不给中段另造开头结尾。
+			const headFrames = start <= 1e-7 ? count(d?.intro) : 0;
+			const tailFrames = Number.isFinite(sourceEnd) && end >= sourceEnd - 1e-7 ? count(d?.outro) : 0;
+			let bodyFrames = Math.ceil(bodyDuration * fps), nativeOutro = false;
+			// 原版由音频时间与剩余判定共同触发，退场可覆盖 BGM 的最后一段。
+			const trigger = tailFrames ? this.player.getExportWatchOutroTiming?.(sourceEnd) : null;
+			if (Number.isFinite(trigger?.audioGate) && Number.isFinite(trigger?.notesEnd)) {
+				const { audioGate, notesEnd } = trigger;
+				let frame = Math.max(0, Math.floor((Math.max(audioGate, notesEnd) - start) * fps));
+				const ready = i => start + i / fps > audioGate && start + i / fps >= notesEnd;
+				// 乘除法换回秒时，候选可能落在网格边界两侧。
+				if (frame > 0 && ready(frame - 1)) frame--;
+				for (let i = 0; i < 2 && !ready(frame); i++) frame++;
+				if (Number.isSafeInteger(frame) && ready(frame)) {
+					bodyFrames = frame;
+					nativeOutro = true;
+				}
+			}
+			const totalFrames = headFrames + bodyFrames + tailFrames;
+			const active = headFrames > 0 || tailFrames > 0;
+			return { start, end, fps, active, bodyDuration, headFrames, bodyFrames, tailFrames, totalFrames, nativeOutro,
+				duration: active ? totalFrames / fps : bodyDuration };
+		}
+
 		/**
 		 * 更新导出尺寸、码率和时长提示。
 		 */
@@ -1704,7 +1757,8 @@
 			dialog.querySelector('.export-bitrate').textContent = frame
 				? `${(this.getEffectiveBitrate(frame.width, frame.height) / 1000000).toFixed(1)} Mbps` : '—';
 			const { start, end } = this.getExportTimeRange();
-			dialog.querySelector('.export-duration').textContent = this.formatTime(end - start);
+			dialog.querySelector('.export-duration').textContent =
+				this.formatTime(this.getExportWatchTimeline(start, end, dialog).duration);
 	}
 
 	/**
@@ -1767,7 +1821,8 @@
 				typeof this.player.createExportSongProgressPainter === 'function';
 			const exportRatio = this.exportRatio;
 			const { start: exportStart, end: exportEnd } = this.getExportTimeRange();
-			const exportDuration = exportEnd - exportStart;
+			const watchTimeline = this.getExportWatchTimeline(exportStart, exportEnd, dialog);
+			const exportDuration = watchTimeline.duration;
 			const bitrate = this.getEffectiveBitrate(frame.width, frame.height);
 			const plan = planExportWorkload({ ...frame, fps: this.fps, bitrate, duration: exportDuration,
 				sourceDuration: this.player.audioDuration, includeAudio: this.includeAudio,
@@ -1869,7 +1924,7 @@
 
 			// 读取导出尺寸与时间范围。
 			const { width, height } = frame;
-			const totalFrames = Math.ceil(exportDuration * this.fps);
+			const totalFrames = watchTimeline.totalFrames;
 
 			this.updateProgress(2, '正在准备画布...');
 
@@ -1930,6 +1985,20 @@
 				for (const key of renderScratch) player[key] = undefined;
 				this.seedExportNoteStates(exportStart);
 
+				this._exportWatchTimeline = watchTimeline.active ? watchTimeline : null;
+				if (watchTimeline.active) {
+					this.updateProgress(2, '正在准备片头片尾...');
+					const signal = this.abortController.signal;
+					this._exportWatchPainter = await createFallbackWaits(signal).run(() =>
+						this.player.createExportWatchPainter(exportCtx, width, height, {
+							artist: artistName, pcMode: this.player.pcMode,
+							fieldWidth: this.player.pcMode ? this.player.gameCanvas.width : width,
+							includeHud: visualOptions.songInfo, signal
+						})
+					);
+					if (typeof this._exportWatchPainter !== 'function') throw new Error('未能准备片头片尾。');
+				}
+
 				let resultBuffer;
 
 			if (plan.stream && this.exportMethod !== 'streaming') {
@@ -1945,7 +2014,7 @@
 				try {
 					this.updateProgress(3, '正在准备音频...');
 					audioData = await createFallbackWaits(this.abortController.signal).run(() =>
-						this.prepareAudioForStreaming(exportStart, exportDuration));
+						this.prepareAudioForStreaming(exportStart, watchTimeline.bodyDuration, this._exportWatchTimeline));
 				} catch (e) {
 					// 普通混音失败沿用无音轨回退；无进展超时不能把选中的音频静默丢弃。
 					if (e.exportTimedOut) throw e;
@@ -2047,6 +2116,8 @@
 				this._abortWorkerExport = null;
 				this._exportProgressPainter = null;
 				this._exportVisualOptions = null;
+				this._exportWatchTimeline = null;
+				this._exportWatchPainter = null;
 				try {
 					if (player.chart === previewChart && player.pauseTime === previewPauseTime &&
 						player.isPlaying === previewPlaying && player.isPaused === previewPaused) {
@@ -2089,19 +2160,51 @@
 		renderExportFrame(songTime, videoTime, frameNum, totalFrames) {
 			this.player.currentExportTime = videoTime; // 用于记录打击音相对时间。
 			const visual = this._exportVisualOptions;
+			const watch = this._exportWatchTimeline;
+			let phase, elapsed, progressFrame = frameNum, progressCount = totalFrames;
+			if (watch) {
+				const bodyFrame = frameNum - watch.headFrames;
+				progressFrame = bodyFrame;
+				progressCount = watch.bodyFrames;
+				if (bodyFrame < 0) {
+					phase = 'intro';
+					elapsed = frameNum / watch.fps;
+					songTime = watch.start;
+					if (frameNum === 0) this.player.updateNoteStatesForSeek?.(songTime);
+				} else if (bodyFrame >= watch.bodyFrames) {
+					phase = 'outro';
+					elapsed = (bodyFrame - watch.bodyFrames) / watch.fps;
+					if (watch.nativeOutro) {
+						songTime = watch.start + bodyFrame / watch.fps;
+					} else {
+						songTime = watch.end;
+						if (bodyFrame === watch.bodyFrames) this.player.updateNoteStatesForSeek?.(songTime);
+					}
+				} else {
+					songTime = watch.start + bodyFrame / watch.fps;
+					if (bodyFrame === 0 && watch.headFrames) {
+						// 冻结片头的谱面状态不能影响正片第一帧的判定和特效。
+						this.player.initRenderObjects();
+						this.player.hitSoundEvents = [];
+						this.seedExportNoteStates(watch.start);
+					}
+				}
+			}
 			if (visual && typeof this.player.renderExportChart === 'function') {
-				this.player.renderExportChart(songTime);
-				this.drawExportVisualOptions(visual);
+				this.player.renderExportChart(songTime, watch?.nativeOutro && phase === 'outro' && elapsed > 0);
+				this.drawExportVisualOptions(visual, !phase);
 			} else {
 				this.player.render(songTime);
 			}
-			if (this._exportProgressPainter) {
-				// 进度相对本次裁剪区间，最后一帧显示完成。
-				this._exportProgressPainter(totalFrames <= 1 ? 1 : frameNum / (totalFrames - 1));
+			if (phase) {
+				this._exportWatchPainter(phase, elapsed);
+			} else if (this._exportProgressPainter) {
+				// 不录入片头片尾进度条；正片仍按裁剪区间填满。
+				this._exportProgressPainter(progressCount <= 1 ? 1 : progressFrame / (progressCount - 1));
 			}
 		}
 
-		drawExportVisualOptions({ mirror, songInfo, brightness }) {
+		drawExportVisualOptions({ mirror, songInfo, brightness }, drawSongInfo = true) {
 			const player = this.player;
 			const { canvas, ctx } = player;
 			const pc = player.pcMode && player.gameCanvas?.height > 0;
@@ -2129,7 +2232,7 @@
 				}
 			}
 			// 曲目信息和顶部进度都在谱面效果之后绘制，不镜像也不变暗。
-			if (songInfo) {
+			if (songInfo && drawSongInfo) {
 				if (pc) player._drawPCWatermark(player.currentTick, fieldLeft, fieldWidth);
 				else player.drawWatermark();
 			}
@@ -3068,7 +3171,7 @@
 		/**
 		 * 准备导出混音缓冲（BGM 与打击音）。
 		 */
-		async prepareAudioForStreaming(exportStart, exportDuration) {
+		async prepareAudioForStreaming(exportStart, exportDuration, watch = null) {
 			let audioUrl = this.player.audioUrl;
 			if (!audioUrl && this.player.getUrls) {
 				const diffStr = this.player.normalDiffs?.[this.player.currentDiffIndex] || this.player.difficulties?.[this.player.currentDiffIndex] || 'IN';
@@ -3102,7 +3205,14 @@
 
 			const sampleRate = bgmBuffer.sampleRate;
 			const startSample = Math.floor(exportStart * sampleRate);
-			const totalSamples = Math.max(1, Math.floor(exportDuration * sampleRate));
+			const bodySamples = Math.max(1, Math.floor(exportDuration * sampleRate));
+			const padding = watch ? Math.round(watch.headFrames / watch.fps * sampleRate) : 0;
+			const bodyEnd = padding + bodySamples;
+			const totalSamples = watch ? Math.max(bodyEnd, Math.floor(watch.totalFrames * sampleRate / watch.fps)) : bodySamples;
+			const outroTime = watch?.nativeOutro ? watch.bodyFrames / watch.fps : Infinity;
+			const outroSample = outroTime * sampleRate;
+			const soundEnd = watch?.nativeOutro ? totalSamples : bodyEnd;
+			const mixHit = at => at >= 0 && (watch?.nativeOutro ? at <= outroTime : at < exportDuration);
 
 			// 逐采样混音，不创建 OfflineAudioContext。
 			// 减少长谱面为每个打击音调度 BufferSource
@@ -3113,8 +3223,13 @@
 			for (let c = 0; c < 2; c++) {
 				const src = bgmBuffer.getChannelData(Math.min(c, bgmBuffer.numberOfChannels - 1));
 				const dst = mixedBuffer.getChannelData(c);
-				const n = Math.min(totalSamples, Math.max(0, src.length - startSample));
-				dst.set(src.subarray(startSample, startSample + n));
+				const n = Math.min(bodySamples, Math.max(0, src.length - startSample));
+				dst.set(src.subarray(startSample, startSample + n), padding);
+				// 保留曲尾样本；只随退场降低音乐增益，不淡化已经触发的打击音。
+				for (let i = Math.ceil(outroSample); i < n; i++) {
+					const elapsed = (i - outroSample) / sampleRate;
+					dst[padding + i] *= elapsed > 1.5 ? 0 : (2.5 - elapsed) / 2.5;
+				}
 			}
 
 			// 根据谱面预计算打击音，不依赖播放阶段记录的 hitSoundEvents。
@@ -3139,7 +3254,7 @@
 									const timeInSeconds = tickToSeconds(note.time, bpmShifts, baseBPM);
 
 									const at = timeInSeconds - exportStart;
-									if (at < 0 || at >= exportDuration) continue;
+									if (!mixHit(at)) continue;
 									// Drag 用独立的音效，Tap 和 Hold 共用普通打击音。
 									const bufferIndex = type === 1 ? 1 : 0;
 									hitEvents.push({
@@ -3159,9 +3274,9 @@
 						if (!buffer) continue;
 
 						const hitTime = event.time - exportStart;
-						if (hitTime < 0 || hitTime >= exportDuration) continue;
+						if (!mixHit(hitTime)) continue;
 
-						addBufferSamples(mixedBuffer, sampleRate, buffer, hitTime, this.sfxVolume);
+						addBufferSamples(mixedBuffer, sampleRate, buffer, hitTime, this.sfxVolume, padding, soundEnd);
 					}
 				} catch (e) {
 					if (signal?.aborted) throw new Error('Export cancelled');
