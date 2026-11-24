@@ -167,6 +167,11 @@
 		return Math.max(0.5, GAME_LINE_WIDTH * getSceneUnit(canvas) * scale);
 	}
 
+	function getGuideLineWidth(canvas) {
+		// 引导线先变换中心顶点，再用正交相机的屏幕比例展开宽度，不乘谱面镜头变焦。
+		return GAME_LINE_WIDTH * canvas.height / CAMERA_HEIGHT;
+	}
+
 	// ============================================================
 	// 缓动表 (预计算查表优化)
 	// 为性能匹配游戏的 GetEase / EaseInfor 结构
@@ -197,7 +202,7 @@
 	const TEX_NAMES = [
 		'NoteBackground','Circle','CircleSplit','project_tl_drag',
 		'Ring_40px','side','cross','Soft','Border100','Border110','BorderAP',
-		'HoldLine512px','Square','HitFX'
+		'HoldLine512px','Square'
 	];
 
 	// 原始 HitFx 动画以 60 FPS 播放 HitFX_00001..HitFX_00040。
@@ -376,6 +381,153 @@
 		return layers;
 	}
 
+
+	// 高清图一次加载；URL 含内容指纹，可由浏览器长期缓存。
+	const HITFX_HQ_FILE = 'HitFX-hq512.371a6bbcabec3d04.png';
+	const HITFX_QUALITY_PREF = 'rizplayer-hitfx-quality';
+	const normalizeHitFxQuality = value => value === 'standard' ? 'standard' : 'high';
+	function readHitFxQuality() {
+		try { return normalizeHitFxQuality(window.localStorage?.getItem(HITFX_QUALITY_PREF)); }
+		catch (_) { return 'high'; }
+	}
+	const HITFX_HQ_WIDTH = 3056, HITFX_HQ_HEIGHT = 2992, HITFX_HQ_TILE = 512;
+	// 图集矩形及相对未裁切帧的 X/Y。只裁全透明外部，不移动动画锚点。
+	const HITFX_HQ_RECTS = [null,[2849,2053,188,188,162,162],[2733,2551,266,266,123,123],[2417,2551,314,314,99,99],[2065,2551,350,350,81,81],[1687,2551,376,376,68,68],[1289,2551,396,396,58,58],[873,2551,414,414,49,49],[443,2551,428,428,42,42],[1,2551,440,440,36,36],[2397,2053,450,450,31,31],[1937,2053,458,458,27,27],[1469,2053,466,466,23,23],[993,2053,474,474,19,19],[2571,515,478,478,17,17],[2571,1,484,484,14,14],[2567,1029,488,488,12,12],[499,2053,492,492,10,10],[1,2053,496,496,8,8],[2535,1543,498,498,7,7],[2031,1543,502,502,5,5],[1019,1543,504,504,4,4],[1525,1543,504,504,4,4],[511,1543,506,506,3,3],[1,1543,508,508,2,2],[1543,1029,510,510,1,1],[2055,1029,510,510,1,1],[1,1,512,512,0,0],[515,1,512,512,0,0],[1029,1,512,512,0,0],[1543,1,512,512,0,0],[2057,1,512,512,0,0],[1,515,512,512,0,0],[515,515,512,512,0,0],[1029,515,512,512,0,0],[1543,515,512,512,0,0],[2057,515,512,512,0,0],[1,1029,512,512,0,0],[515,1029,512,512,0,0],[1029,1029,512,512,0,0],null];
+	const HITFX_LOAD_LIMIT_MS = 20000, HITFX_SOURCE_CACHE_LIMIT = 2;
+	const HITFX_TINT_PIXEL_BUDGET = 2 * 1024 * 1024; // RGBA 8 MiB，含缓存的预着色表面。
+	const hitFxSources = new Map(), hitFxTints = new Map();
+	let hitFxTintPixels = 0, hitFxSourceId = 0;
+
+	function loadHitFxImage(url, expectedW, expectedH) {
+		return new Promise(resolve => {
+			const image = new Image();
+			const finish = value => {
+				image.onload = image.onerror = null;
+				clearTimeout(timer);
+				resolve(value);
+			};
+			const timer = setTimeout(() => { finish(null); image.removeAttribute('src'); }, HITFX_LOAD_LIMIT_MS);
+			image.crossOrigin = 'anonymous';
+			image.onload = () => {
+				try {
+					if (image.naturalWidth !== expectedW || image.naturalHeight !== expectedH) return finish(null);
+					const probe = document.createElement('canvas');
+					probe.width = probe.height = 1;
+					const ctx = probe.getContext('2d');
+					ctx.drawImage(image, 0, 0, 1, 1);
+					ctx.getImageData(0, 0, 1, 1);
+					finish(image);
+				} catch (_) { finish(null); }
+			};
+			image.onerror = () => finish(null);
+			image.src = url;
+		});
+	}
+
+	async function prepareHitFxTiles(image) {
+		if (typeof createImageBitmap !== 'function') return null;
+		const tiles = new Array(HITFX_FRAME_LAST + 1);
+		try {
+			// 串行切分，避免每个动画帧同时分配。主循环不会从大图集中反复切图。
+			for (let i = HITFX_FRAME_FIRST; i <= HITFX_FRAME_LAST; i++) {
+				const rect = HITFX_HQ_RECTS[i];
+				if (rect) tiles[i] = await createImageBitmap(image, ...rect.slice(0, 4));
+			}
+			return tiles;
+		} catch (_) {
+			for (const tile of tiles) tile?.close?.();
+			return null;
+		}
+	}
+
+	function getHitFxSource(path, quality) {
+		let base;
+		try { base = new URL(path.replace(/\/+$/, '') + '/textures/', document.baseURI).href; }
+		catch (_) { return null; }
+		return getHitFxSourceAt(base, normalizeHitFxQuality(quality));
+	}
+
+	function getHitFxSourceAt(base, quality) {
+		const key = quality + ':' + base;
+		let entry = hitFxSources.get(key);
+		if (entry) {
+			hitFxSources.delete(key);
+			hitFxSources.set(key, entry);
+			return entry;
+		}
+		entry = { current: null };
+		entry.ready = (async () => {
+			if (quality === 'standard') {
+				const low = await loadHitFxImage(base + 'HitFX.png', HITFX_ATLAS_COLUMNS * HITFX_ATLAS_FRAME_SIZE, 6 * HITFX_ATLAS_FRAME_SIZE);
+				return (entry.current = low ? { id: ++hitFxSourceId, image: low, high: false } : null);
+			}
+			const high = await loadHitFxImage(base + HITFX_HQ_FILE, HITFX_HQ_WIDTH, HITFX_HQ_HEIGHT);
+			if (high) {
+				const tiles = await prepareHitFxTiles(high);
+				return (entry.current = { id: ++hitFxSourceId, image: tiles ? null : high, tiles, high: true });
+			}
+			// 高清失败时共享标准资源：切换或同时存在多个播放器不会重复请求。
+			return (entry.current = await getHitFxSourceAt(base, 'standard').ready);
+		})().catch(() => null).finally(() => {
+			entry.settled = true;
+			if (!entry.current && hitFxSources.get(key) === entry) hitFxSources.delete(key);
+			trimHitFxSources();
+		});
+		hitFxSources.set(key, entry);
+		trimHitFxSources();
+		return entry;
+	}
+
+	function trimHitFxSources() {
+		for (const [url, entry] of hitFxSources) {
+			if (hitFxSources.size <= HITFX_SOURCE_CACHE_LIMIT) break;
+			if (entry.settled) hitFxSources.delete(url);
+		}
+	}
+
+	function tintHitFxHigh(source, frame, spriteSize, color) {
+		const rect = HITFX_HQ_RECTS[frame];
+		if (!rect) return null; // 原动画的透明帧确实不绘制。
+		// 高分辨率源始终相同。中间画布按目标像素选择 16px 档，不超过源尺寸。
+		const size = Math.min(HITFX_HQ_TILE, Math.max(16, Math.ceil(spriteSize / 16) * 16));
+		const rgb = `rgb(${color.r || 0},${color.g || 0},${color.b || 0})`;
+		const key = `${source.id}/${frame}/${size}/${rgb}`;
+		const hit = hitFxTints.get(key);
+		if (hit) {
+			hitFxTints.delete(key);
+			hitFxTints.set(key, hit);
+			return hit;
+		}
+		const pixels = size * size;
+		let canvas;
+		while (hitFxTintPixels + pixels > HITFX_TINT_PIXEL_BUDGET) {
+			const [firstKey, first] = hitFxTints.entries().next().value;
+			hitFxTints.delete(firstKey);
+			hitFxTintPixels -= first.width * first.height;
+			if (!canvas && first.width === size) canvas = first;
+			else first.width = first.height = 1;
+		}
+		if (!canvas) {
+			canvas = document.createElement('canvas');
+			canvas.width = canvas.height = size;
+		}
+		const ctx = canvas.getContext('2d');
+		ctx.clearRect(0, 0, size, size);
+		const [x, y, w, h, dx, dy] = rect;
+		const scale = size / HITFX_HQ_TILE;
+		ctx.globalCompositeOperation = 'source-over';
+		const tile = source.tiles?.[frame];
+		if (tile) ctx.drawImage(tile, dx * scale, dy * scale, w * scale, h * scale);
+		else ctx.drawImage(source.image, x, y, w, h, dx * scale, dy * scale, w * scale, h * scale);
+		ctx.globalCompositeOperation = 'source-atop';
+		ctx.fillStyle = rgb;
+		ctx.fillRect(0, 0, size, size);
+		ctx.globalCompositeOperation = 'source-over';
+		hitFxTints.set(key, canvas);
+		hitFxTintPixels += pixels;
+		return canvas;
+	}
+
 	function tintAtlasFrame(img, frameIndex, color) {
 		const frameSize = HITFX_ATLAS_FRAME_SIZE;
 		const safeFrame = Math.max(HITFX_FRAME_FIRST, Math.min(HITFX_FRAME_LAST, frameIndex));
@@ -538,6 +690,303 @@
 		const z1 = f(f(f(f(point.time) * f(-1e-5)) + f(0.6)) * state.cameraScale);
 		const z2 = f(f(f(f(point.time) * f(-1e-4)) + f(0.6)) * state.cameraScale);
 		return nativeCurveStride(nativeSpanLength(x1, y1, z1, x2, y2, z2), true);
+	}
+
+	function guideArcEndpoints(point, next, state, start, end) {
+		const f = nativeF32;
+		if (!state || !Number.isFinite(point.fp) || !Number.isFinite(next.fp)) return null;
+		let x0 = f(f(point.xPosition) * GAME_SCENE_WIDTH), x1 = f(f(next.xPosition) * GAME_SCENE_WIDTH);
+		let y0 = f(state.speed * f(point.fp)), y1 = f(state.speed * f(next.fp));
+		const dynamic = point.canvasIndex !== next.canvasIndex;
+		if (dynamic) {
+			if (!start || !end) return null;
+			x0 = f(f(f(f(x0 + start.nativeCurveX) * state.cameraScale) + state.cameraX) * state.xyScale);
+			x1 = f(f(f(f(x1 + end.nativeCurveX) * state.cameraScale) + state.cameraX) * state.xyScale);
+			y0 = f(state.yShift + f(f(f(f(y0 - f(state.speed * f(start.fp))) * state.cameraScale) - f(2.4)) * state.xyScale));
+			y1 = f(state.yShift + f(f(f(f(y1 - f(state.speed * f(end.fp))) * state.cameraScale) - f(2.4)) * state.xyScale));
+		}
+		if (!Number.isFinite(x0 + x1 + y0 + y1)) return null;
+		// 两端的 Transform.Z 决定动态段采样档位；提交给引擎的逐顶点 Z 均为 0。
+		const zoom = f(state.xyScale * state.cameraScale);
+		if (!(zoom > 0) || !Number.isFinite(zoom)) return null;
+		return { dx: f(x1 - x0), dy: f(y1 - y0), dynamic, unit: zoom, zoom,
+			scene: dynamic ? state.xyScale : 1, camera: dynamic ? state.cameraScale : 1 };
+	}
+
+	function buildGuideArcMesh(mesh, table, stride, x0, y0, x1, y1, radius, spans) {
+		const f = nativeF32, wx = x1 - x0, wy = y1 - y0;
+		mesh.hasPoint = mesh.hasEdge = false;
+		mesh.num = 0;
+		const lengths = mesh.lengths ||= [], edges = mesh.edges ||= [];
+		let total = 0, prevX, prevY;
+		for (let j = 0; ; j = Math.min(j + stride, EASE_SAMPLES)) {
+			const index = j / EASE_SAMPLES, v = f(index), u = table[j];
+			// 静态点计算夹紧 ease；动态点直接使用缓动表。
+			const nativeU = spans.dynamic ? u : Math.max(0, Math.min(1, u));
+			const x = f(f(f(f(nativeU * spans.dx) / spans.scene) / spans.camera) * spans.zoom);
+			const y = f(f(f(f(v * spans.dy) / spans.scene) / spans.camera) * spans.zoom);
+			if (j) total = f(total + nativeSpanLength(prevX, prevY, 0, x, y, 0));
+			prevX = x; prevY = y;
+			const px = x0 + wx * u, py = y0 + wy * index;
+			const oldCount = mesh.num;
+			appendJudgedLinePoint(mesh, px, py, radius);
+			if (mesh.num !== oldCount || j === 0) lengths[mesh.num] = total;
+			if (j === EASE_SAMPLES) break;
+		}
+		if (!mesh.hasEdge || !(total > 0) || !Number.isFinite(total)) return false;
+		saveJudgedLineCrossSection(mesh, mesh.x, mesh.y, mesh.nx * radius, mesh.ny * radius);
+		const inv = f(1 / total), last = mesh.num - 1;
+		for (let j = 0; j < mesh.num; j++) edges[j] = Math.min(1, f(lengths[j] * inv));
+		edges[last] = 1;
+		return true;
+	}
+
+	// 三角形共享边按同一归属规则处理；局部折返真正交叠时仍按三角形顺序合成。
+	// 大笔画在同一绘制位置提交不重叠的像素块，不因尺寸重算弧长。
+	const GUIDE_ARC_SINGLE_PIXELS = 450000, GUIDE_ARC_MAX_CACHE_PIXELS = 2 * 1024 * 1024;
+	const GUIDE_ARC_TILE_EDGE = 192, GUIDE_ARC_TILE_CACHE_PIXELS = 512 * 1024;
+	const guideArcCache = new Map(), guideArcTileCache = new Map();
+	let guideArcScratch, guideArcCachePixels = 0, guideArcTilePixels = 0;
+
+	function guideArcCacheKey(input, ease, stride, x, y, radius, color0, color1) {
+		const relative = v => Math.round(v * 1e6);
+		return [ease, stride, relative(x), relative(y), relative(input.dx), relative(input.dy),
+			relative(input.zoom), relative(radius),
+			color0.r, color0.g, color0.b, color0.a, color1.r, color1.g, color1.b, color1.a].join('/');
+	}
+
+	function lookupGuideArc(key) {
+		const layer = guideArcCache.get(key);
+		if (layer) {
+			guideArcCache.delete(key);
+			guideArcCache.set(key, layer);
+		}
+		return layer;
+	}
+
+	function paintGuideArc(ctx, canvas, mesh, color0, color1, cacheKey = null, ox = 0, oy = 0) {
+		if (typeof ctx.getTransform !== 'function' || typeof ctx.drawImage !== 'function') return false;
+		const tr = ctx.getTransform();
+		if (!tr || Math.abs(tr.a) !== 1 || Math.abs(tr.d) !== 1 || tr.b !== 0 || tr.c !== 0 ||
+			!Number.isFinite(tr.e + tr.f)) return false;
+		// 静态曲线缓存按局部形状着色，不随舞台滚动或镜头平移重建。
+		// 复用时由画布采样亚像素位置；当前图层的裁剪条件照常生效。
+		const cached=cacheKey && lookupGuideArc(cacheKey);
+		if (cached) {
+			ctx.drawImage(cached.layer, cached.left + ox, cached.top + oy);
+			return true;
+		}
+		const screenLeft=tr.a===1?0:-canvas.width, screenRight=tr.a===1?canvas.width:0;
+		const screenTop=tr.d===1?0:-canvas.height, screenBottom=tr.d===1?canvas.height:0;
+		const {xs, ys, nxs, nys, edges, num} = mesh;
+		const last = num - 1, pad = mesh.radius + 1;
+		let l = Infinity, r = -Infinity, t = Infinity, b = -Infinity;
+		for (let i = 0; i < num; i++) {
+			l = Math.min(l, xs[i] - Math.abs(nxs[i])); r = Math.max(r, xs[i] + Math.abs(nxs[i]));
+			t = Math.min(t, ys[i] - Math.abs(nys[i])); b = Math.max(b, ys[i] + Math.abs(nys[i]));
+		}
+		if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(b)) return false;
+		const tileBase = cacheKey;
+		const needsTile = (w, h) => w*h > GUIDE_ARC_SINGLE_PIXELS || w > 2048 || h > 2048;
+		// 超大局部图只放弃整张缓存；裁剪显示区以后继续用完整弧长着色。
+		let tiled = Boolean(cacheKey && needsTile(Math.ceil(r+pad)-Math.floor(l-pad),Math.ceil(b+pad)-Math.floor(t-pad)));
+		if (tiled) cacheKey = null;
+		const tx=cacheKey?0:tr.e*tr.a+ox, ty=cacheKey?0:tr.f*tr.d+oy;
+		l = Math.max(cacheKey?-Infinity:screenLeft, Math.floor(l + tx - pad));
+		t = Math.max(cacheKey?-Infinity:screenTop, Math.floor(t + ty - pad));
+		r = Math.min(cacheKey?Infinity:screenRight, Math.ceil(r + tx + pad));
+		b = Math.min(cacheKey?Infinity:screenBottom, Math.ceil(b + ty + pad));
+		const w = r - l, h = b - t;
+		if (!(w > 0 && h > 0)) return true;
+		tiled ||= needsTile(w,h);
+		const layer = cacheKey ? document.createElement('canvas') : null;
+		const rgb = [color0.r, color0.g, color0.b, color0.a];
+		const delta = [color1.r-rgb[0], color1.g-rgb[1], color1.b-rgb[2], color1.a-rgb[3]];
+		const colors = mesh.vertexColors ||= [];
+		for (let i = 0; i < num; i++) {
+			const p = edges[i], j = i * 4;
+			for (let k = 0; k < 4; k++) colors[j+k] = Math.round(rgb[k] + delta[k] * p);
+		}
+
+		const list = mesh.arcTriangles ||= [];
+		list.length = 0;
+		function triangle(...v) { list.push(v); }
+		for (let i = 1; i < num; i++) {
+			const j=i-1, ax=xs[j], ay=ys[j], bx=xs[i], by=ys[i], an=nxs[j], aq=nys[j], bn=nxs[i], bq=nys[i];
+			triangle(ax+an,ay+aq,j,bx+bn,by+bq,i,bx-bn,by-bq,i);
+			triangle(ax+an,ay+aq,j,bx-bn,by-bq,i,ax-an,ay-aq,j);
+		}
+		function cap(i, sign) {
+			const x=xs[i], y=ys[i], nx=sign*nxs[i], ny=sign*nys[i], tx=ny, ty=-nx, d=Math.SQRT1_2;
+			const ax=x+nx, ay=y+ny, bx=x+(nx+tx)*d, by=y+(ny+ty)*d;
+			const cx=x+tx, cy=y+ty, fx=x+(tx-nx)*d, fy=y+(ty-ny)*d;
+			triangle(ax,ay,i,bx,by,i,cx,cy,i);
+			triangle(ax,ay,i,cx,cy,i,fx,fy,i);
+			triangle(ax,ay,i,fx,fy,i,x-nx,y-ny,i);
+		}
+		cap(0,-1); cap(last,1);
+		if (tiled) {
+			// 按目标像素网格分块。相邻块之间不重叠也不插值；只有触及块的三角形参与。
+			const step=GUIDE_ARC_TILE_EDGE;
+			for(let py=t;py<b;py+=step) {
+				const th=Math.min(step,b-py), bins=new Map();
+				for(const tri of list) {
+					const extent=guideArcTileExtent(tri,ty,py,py+th);
+					if (!extent) continue;
+					const start=Math.max(0,Math.floor((extent[0]+tx-l-1)/step));
+					const end=Math.min(Math.ceil(w/step)-1,Math.floor((extent[1]+tx-l+1)/step));
+					for(let k=start;k<=end;k++){
+						let slot=bins.get(k); if(!slot) bins.set(k,slot=[]);
+						slot.push(tri);
+					}
+				}
+				for(const [k,tris] of bins) {
+					const px=l+k*step, tw=Math.min(step,r-px);
+					// 同形状、同像素相位才复用。连续平移的子像素变化不会误用旧色块。
+					const key=tileBase && `${tileBase}|${tx-px}/${ty-py}/${tw}/${th}`;
+					let tile;
+					if(key && guideArcTileCache.has(key)) {
+						tile=guideArcTileCache.get(key);
+						guideArcTileCache.delete(key); guideArcTileCache.set(key,tile);
+					} else {
+						const stored=key ? document.createElement('canvas') : null;
+						tile=rasterGuideArc(tris,colors,tx-px,ty-py,tw,th,stored,true);
+						if(tile===false)return false;
+						// 共享临时画布不存入缓存；空白块只占一个元数据项。
+						if(key)rememberGuideArcTile(key,tile);
+					}
+					if(tile)ctx.drawImage(tile,0,0,tw,th,px-tx+ox,py-ty+oy,tw,th);
+				}
+			}
+			return true;
+		}
+		const raster=rasterGuideArc(list,colors,tx-l,ty-t,w,h,layer,false);
+		if (raster===false) return false;
+		if (!raster) return true;
+		const pixels=w*h;
+		if (cacheKey) {
+			while (guideArcCachePixels + pixels > GUIDE_ARC_MAX_CACHE_PIXELS || guideArcCache.size >= 256) {
+				const oldest=guideArcCache.keys().next().value, old=guideArcCache.get(oldest);
+				guideArcCache.delete(oldest);
+				guideArcCachePixels -= old.layer.width * old.layer.height;
+				// 前一帧可能还有未执行的 drawImage，交给画布管理其源引用，不主动改尺寸。
+			}
+			guideArcCache.set(cacheKey,{layer,left:l,top:t});
+			guideArcCachePixels += pixels;
+		}
+		ctx.drawImage(raster,0,0,w,h,l-tx+ox,t-ty+oy,w,h);
+		return true;
+	}
+
+	function rememberGuideArcTile(key, tile) {
+		const pixels=tile?tile.width*tile.height:0;
+		while(guideArcTilePixels+pixels>GUIDE_ARC_TILE_CACHE_PIXELS || guideArcTileCache.size>=128) {
+			const oldest=guideArcTileCache.keys().next().value, previous=guideArcTileCache.get(oldest);
+			guideArcTileCache.delete(oldest);
+			if(previous)guideArcTilePixels-=previous.width*previous.height;
+		}
+		guideArcTileCache.set(key,tile); guideArcTilePixels+=pixels;
+	}
+
+	function guideArcTileExtent(tri, offset, top, bottom) {
+		// 先在横带内计算真实 X 范围，避免长斜边把无关块全部列入。
+		const y0=tri[1]+offset, y1=tri[4]+offset, y2=tri[7]+offset;
+		if (Math.max(y0,y1,y2)<top || Math.min(y0,y1,y2)>bottom) return null;
+		let left=Infinity,right=-Infinity;
+		function point(x){left=Math.min(left,x);right=Math.max(right,x);}
+		function edge(x0,y0,x1,y1){
+			if(y0>=top && y0<=bottom)point(x0);
+			if(y0===y1)return;
+			const a=Math.min(y0,y1),b=Math.max(y0,y1),delta=(x1-x0)/(y1-y0);
+			if(a<top && top<b) point(x0+(top-y0)*delta);
+			if(a<bottom && bottom<b) point(x0+(bottom-y0)*delta);
+		}
+		edge(tri[0],y0,tri[3],y1);edge(tri[3],y1,tri[6],y2);edge(tri[6],y2,tri[0],y0);
+		return right>=left ? [left,right] : null;
+	}
+
+	function rasterGuideArc(list,colors,dx,dy,w,h,destination,tile) {
+		const pixels = w*h, sw=w*2, sh=h*2;
+		const stage = guideArcScratch ||= { canvas: document.createElement('canvas'),
+			tile: document.createElement('canvas'), samples: new Uint32Array(0),
+			first: new Int32Array(0), last: new Int32Array(0) };
+		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(pixels * 4);
+		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
+		const layer=destination || (tile ? stage.tile : stage.canvas);
+		if (layer.width < w || layer.height < h || layer.width * layer.height > (tile ? GUIDE_ARC_TILE_EDGE**2 : GUIDE_ARC_SINGLE_PIXELS) || destination) {
+			layer.width=w; layer.height=h;
+		}
+		const lctx=layer.getContext('2d');
+		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
+		const out=lctx.createImageData(w,h), data=out.data;
+		const samples=stage.samples, first=stage.first, final=stage.last;
+		first.fill(w,0,h); final.fill(-1,0,h);
+		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci) {
+			ax += dx; ay += dy; bx += dx; by += dy; cx += dx; cy += dy;
+			let area = (bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
+			if (Math.abs(area) < 1e-8) return;
+			if (area < 0) {
+				const x = bx, y = by, i = bi; bx = cx; by = cy; bi = ci; cx = x; cy = y; ci = i;
+				area = -area;
+			}
+			const bdx = bx-ax, bdy = by-ay, cdx = cx-ax, cdy = cy-ay;
+			const u = by-cy, v = cy-ay, q = ay-by;
+			const bc = cx-bx, ca = ax-cx, ab = bx-ax;
+			const minY = Math.max(0, Math.ceil((Math.min(ay,by,cy) - .25) * 2));
+			const maxY = Math.min(sh-1, Math.floor((Math.max(ay,by,cy) - .25) * 2));
+			const edgeA = u > 0 || (u === 0 && bc > 0);
+			const edgeB = v > 0 || (v === 0 && ca > 0);
+			const edgeC = q > 0 || (q === 0 && ab > 0);
+			const ra=ai*4, rb=bi*4, rc=ci*4, inv=1/area;
+			const abLo=Math.min(ay,by), abHi=Math.max(ay,by), abSlope=bdx/bdy;
+			const acLo=Math.min(ay,cy), acHi=Math.max(ay,cy), acSlope=cdx/cdy;
+			const bcLo=Math.min(by,cy), bcHi=Math.max(by,cy), bcSlope=bc/u;
+			for (let sy = minY; sy <= maxY; sy++) {
+				const py = sy * .5 + .25, ay0 = py-ay;
+				let lo=Infinity, hi=-Infinity, s;
+				if (py >= abLo && py <= abHi && bdy) { s=ax+ay0*abSlope; lo=Math.min(lo,s); hi=Math.max(hi,s); }
+				if (py >= acLo && py <= acHi && cdy) { s=ax+ay0*acSlope; lo=Math.min(lo,s); hi=Math.max(hi,s); }
+				if (py >= bcLo && py <= bcHi && u) { s=bx-(py-by)*bcSlope; lo=Math.min(lo,s); hi=Math.max(hi,s); }
+				const minX = Math.max(0, Math.ceil((lo-.250000001)*2)), maxX = Math.min(sw-1,Math.floor((hi-.249999999)*2));
+				for (let sx = minX; sx <= maxX; sx++) {
+					const px = sx*.5+.25;
+					const a0 = u*(px-bx) + bc*(py-by), b0 = v*(px-cx) + ca*(py-cy), c0 = q*(px-ax) + ab*ay0;
+					if (a0 < -1e-8 || b0 < -1e-8 || c0 < -1e-8 ||
+						(Math.abs(a0)<=1e-8 && !edgeA) || (Math.abs(b0)<=1e-8 && !edgeB) || (Math.abs(c0)<=1e-8 && !edgeC)) continue;
+					const wa=a0*inv, wb=b0*inv, wc=c0*inv;
+					const a = Math.min(255, Math.max(0, Math.round(colors[ra+3]*wa+colors[rb+3]*wb+colors[rc+3]*wc)));
+					if (!a) continue;
+					const loc=sy*sw+sx, old=samples[loc], retain=(255-a)/255, opacity=a/255;
+					const oa=a+Math.round((old>>>24)*retain);
+					const rr=Math.round((colors[ra]*wa+colors[rb]*wb+colors[rc]*wc)*opacity+(old&255)*retain);
+					const gg=Math.round((colors[ra+1]*wa+colors[rb+1]*wb+colors[rc+1]*wc)*opacity+((old>>>8)&255)*retain);
+					const bb=Math.round((colors[ra+2]*wa+colors[rb+2]*wb+colors[rc+2]*wc)*opacity+((old>>>16)&255)*retain);
+					samples[loc]=(oa<<24)|(bb<<16)|(gg<<8)|rr;
+					const row=sy>>1, col=sx>>1;
+					if (col<first[row]) first[row]=col;
+					if (col>final[row]) final[row]=col;
+				}
+			}
+		}
+		for (const v of list) triangle(...v);
+		// 引导线通常只占包围盒里的很窄一带，扫描和清理实际命中的像素。
+		let nonempty=false;
+		for(let y=0; y<h; y++) {
+			for(let x=first[y],p=(y*w+x)*4; x<=final[y]; x++,p+=4) {
+				const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
+				samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
+				const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
+				if (!a) continue;
+				nonempty=true;
+				const f=255/a;
+				data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
+				data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
+				data[p+2]=(((c0>>>16)&255)+((c1>>>16)&255)+((c2>>>16)&255)+((c3>>>16)&255))*f;
+				data[p+3]=a/4;
+			}
+		}
+		if (nonempty) lctx.putImageData(out,0,0);
+		return nonempty ? layer : null;
 	}
 
 	function getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2) {
@@ -833,6 +1282,27 @@
 
 		indexTracker.index = 0;
 		return lineColor[0].startColor;
+	}
+
+	function getCurrentGuideColorWithIndex(colors, tick, indexTracker) {
+		if (!Array.isArray(colors) || !colors.length) return null;
+		const f = nativeF32;
+		const t = f(tick);
+		if (!Number.isFinite(t)) return getCurrentLineColorWithIndex(colors, tick, indexTracker);
+		let i = Math.min(indexTracker.index || 0, colors.length - 1);
+		// 严格超过下一色键的单精度时间后才切换。
+		// 回跳恰落在色键上也要回退，确保拖动或分段导出与顺播一致。
+		if (i > 0 && !(f(colors[i].time) < t)) i = 0;
+		while (i + 1 < colors.length && f(colors[i + 1].time) < t) i++;
+		indexTracker.index = i;
+		const a = colors[i], b = colors[i + 1];
+		if (!b) return a.startColor;
+		const start = f(a.time), duration = f(f(b.time) - start);
+		if (!Number.isFinite(start) || !Number.isFinite(duration))
+			return getCurrentLineColorWithIndex(colors, tick, indexTracker);
+		if (Math.abs(duration) <= 1e-6) return a.startColor;
+		const progress = Math.max(0, Math.min(1, f(f(t - start) / duration)));
+		return interpolateColor(a.startColor, a.endColor, progress);
 	}
 
 	function getCurrentJudgeRingColor(colors, tick, indexTracker) {
@@ -1562,6 +2032,32 @@
 		});
 	}
 
+	const watchCircleSources = new WeakMap();
+	function getWatchCircleSource(doc) {
+		let source = watchCircleSources.get(doc);
+		if (!source) {
+			source = { image: null, ready: null };
+			source.ready = new Promise(resolve => {
+				const image = doc.createElement('img');
+				const finish = ok => {
+					image.onload = image.onerror = null;
+					source.image = ok && image.naturalWidth > 0 ? image : null;
+					resolve(source.image);
+				};
+				image.crossOrigin = 'anonymous';
+				image.onload = () => finish(true);
+				image.onerror = () => finish(false);
+				image.src = WATCH_CIRCLE_URL;
+			}).catch(() => null);
+			watchCircleSources.set(doc, source);
+		}
+		return source;
+	}
+
+	function usablePerfectCircle(image) {
+		return image?.naturalWidth === 512 && image?.naturalHeight === 512 ? image : null;
+	}
+
 	function waitForExportWatchData(promise, fallback, signal, ms) {
 		if (signal?.aborted) return Promise.resolve(fallback);
 		return new Promise(resolve => {
@@ -1760,6 +2256,7 @@
 			this.chartUrl = container.dataset.chart || '';
 			this.audioUrl = container.dataset.audio || '';
 			this.assetsPath = container.dataset.assets || '';
+			this.hitFxQuality = readHitFxQuality();
 
 			try {
 				this.difficulties = JSON.parse(container.dataset.diffs || '["IN"]');
@@ -1880,6 +2377,7 @@
 			this.bindPreviewFpsSetting();
 			this.bindFullscreenModeSetting();
 			this.bindWatchSettings();
+			this.bindPreplaySettings();
 		}
 
 		bindEvents() {
@@ -2776,6 +3274,9 @@
 		async load() {
 			if (this.loadingController) return;
 
+			// 从预播放进入加载时关闭同一个菜单，不留下隐形焦点。
+			if (this._openControlPopup?.name === 'drawer')
+				this.setControlPopup(null, { immediate: true });
 			this.playBtn.disabled = true;
 			this.playBtn.style.display = 'none';
 			if (this.loadingDiv) this.loadingDiv.style.display = 'flex';
@@ -4290,14 +4791,88 @@
 			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey));
 		}
 
+		setHitFxQuality(value) {
+			const previous = normalizeHitFxQuality(this.hitFxQuality);
+			if (value !== 'high' && value !== 'standard') return previous;
+			this.hitFxQuality = value;
+			try { window.localStorage?.setItem(HITFX_QUALITY_PREF, value); } catch (_) {}
+			// 初次播放前只记录选择，不提前下载用户没有选中的图集。
+			if (value !== previous && (this.texturesLoaded || this._hitFxSource)) this.selectHitFxSource(value);
+			return value;
+		}
+
+		selectHitFxSource(quality) {
+			this._hitFxSourceQuality = quality;
+			this._hitFxSource = this.assetsPath ? getHitFxSource(this.assetsPath, quality) : null;
+			return this._hitFxSource;
+		}
+
 		loadTextures() {
 			const basePath = this.assetsPath + '/textures';
+			this.selectHitFxSource(normalizeHitFxQuality(this.hitFxQuality));
 			for (const name of TEX_NAMES) {
 				const img = new Image();
 				this.textures[name] = img;
 				this._loadTexture(img, basePath + '/' + name + '.png');
 			}
 			this.texturesLoaded = true;
+			// 观赏动效关闭时也提前异步加载，第一场挑战不必等到命中才开始请求。
+			if (!this.exportMode && this.chart?.challengeTimes?.length) this.preparePerfectCirclePreview();
+		}
+
+		preparePerfectCirclePreview() {
+			return this._perfectCircleSource ||= getWatchCircleSource(this.container?.ownerDocument || document);
+		}
+
+		exportCanDrawPerfectSpray(timeline) {
+			const chart = this.chart;
+			if (!timeline || !chart?.challengeTimes?.length || !this.noteInstances?.length) return false;
+			const { start, fps, bodyFrames, tailFrames, nativeOutro } = timeline;
+			const lastJudgeFrame = nativeOutro ? bodyFrames : bodyFrames - 1;
+			const lastPaintFrame = bodyFrames + (nativeOutro ? tailFrames : 0) - 1;
+			if (lastJudgeFrame < 0 || lastPaintFrame < 0) return false;
+			const lastPossibleHit = start + Math.min(lastJudgeFrame / fps, lastPaintFrame / fps - 1 / PERFECT_SPRAY_RATE);
+			const inRange = tick => {
+				if (!Number.isFinite(tick)) return false;
+				const time = tickToSeconds(tick, chart.bpmShifts, chart.bPM || 120);
+				return time >= start && time <= lastPossibleHit + 1e-9;
+			};
+			return this.noteInstances.some(note => (inRange(note.info.time) ||
+				(note.info.type === 2 && inRange(note.otherInfo?.[0]))) &&
+				chart.challengeTimes.some(c => c.start < note.info.time && note.info.time <= c.end));
+		}
+
+		async prepareExportHitFx(signal, quality = this.hitFxQuality, timeline = null) {
+			// 导出在打开保存窗口前选定画质，从第一帧到末帧固定来源。
+			quality = normalizeHitFxQuality(quality);
+			if (signal?.aborted) throw new Error('Export cancelled');
+			const previewQuality = normalizeHitFxQuality(this.hitFxQuality);
+			const source = !this.assetsPath ? this._hitFxSource
+				: quality !== previewQuality ? getHitFxSource(this.assetsPath, quality)
+				: this._hitFxSourceQuality === quality && this._hitFxSource
+					? this._hitFxSource : this.selectHitFxSource(quality);
+			let onAbort;
+			try {
+				const cancelled = signal && new Promise(resolve => {
+					onAbort = () => resolve(null);
+					if (signal.aborted) onAbort();
+					else signal.addEventListener('abort', onAbort, { once: true });
+				});
+				const circle = this.exportCanDrawPerfectSpray(timeline)
+					? waitForExportWatchData(getWatchCircleSource(this.container?.ownerDocument || document).ready, null, signal, 3200) : null;
+				const loading = Promise.all([source?.ready ?? null, circle]);
+				const chosen = cancelled ? await Promise.race([loading, cancelled]) : await loading;
+				if (signal?.aborted) throw new Error('Export cancelled');
+				this._exportHitFxSource = chosen[0];
+				this._exportPerfectCircle = usablePerfectCircle(chosen[1]);
+			} finally {
+				if (onAbort) signal.removeEventListener('abort', onAbort);
+			}
+		}
+
+		clearExportHitFx() {
+			this._exportHitFxSource = undefined;
+			this._exportPerfectCircle = undefined;
 		}
 
 		/**
@@ -5014,12 +5589,11 @@
 			this._watchMasksPending = true;
 			const doc = this.container.ownerDocument;
 			this._watchMasks = {};
-			const img = doc.createElement('img');
-			img.onload = () => {
+			getWatchCircleSource(doc).ready.then(img => {
+				if (!img) return;
 				this._watchMasks.circleUrl = WATCH_CIRCLE_URL;
 				this.paintWatchDisplay();
-			};
-			img.src = WATCH_CIRCLE_URL;
+			});
 		}
 
 		paintWatchDisplay() {
@@ -5774,6 +6348,57 @@
 			panel.appendChild(label);
 		}
 
+		bindPreplaySettings() {
+			const drawer = this._controlPopups?.find(popup => popup.name === 'drawer');
+			if (!drawer || !this.playBtn) return;
+			const { group, button, panel } = drawer;
+			const doc = this.container.ownerDocument;
+			const ns = 'http://www.w3.org/2000/svg';
+			const gear = doc.createElementNS(ns, 'svg');
+			gear.classList.add('rizplayer-preplay-settings-icon');
+			gear.setAttribute('viewBox', '0 0 24 24');
+			gear.setAttribute('aria-hidden', 'true');
+			gear.setAttribute('focusable', 'false');
+			const path = doc.createElementNS(ns, 'path');
+			path.setAttribute('fill', 'currentColor');
+			path.setAttribute('d', 'M9.9 3h4.2l.4 2.2 1.6.9 2.1-.8 2.1 3.6-1.7 1.5v1.9l1.7 1.5-2.1 3.6-2.1-.8-1.6.9-.4 2.2H9.9l-.4-2.2-1.6-.9-2.1.8-2.1-3.6 1.7-1.5v-1.9L3.7 8.9l2.1-3.6 2.1.8 1.6-.9L9.9 3zm2.1 5.8a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2z');
+			gear.appendChild(path);
+			button.appendChild(gear);
+			button.setAttribute('aria-label', '播放设置');
+			this.container.classList.add('rizplayer-preplay-settings');
+			// 只在普通内嵌菜单内部接管 Esc；不阻止全屏/浏览器的退出。
+			group.addEventListener('keydown', event => {
+				if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing ||
+					this.isOwnedFullscreen() || this._openControlPopup !== drawer) return;
+				event.preventDefault();
+				this.setControlPopup(null, { focus: button, immediate: true });
+				button.focus({ preventScroll: true });
+			});
+			const label = doc.createElement('label'), text = doc.createElement('span');
+			const select = doc.createElement('select');
+			label.className = 'rizplayer-hitfx-quality-setting';
+			text.textContent = '打击贴图';
+			select.className = 'rizplayer-hitfx-quality';
+			select.title = '高清或标准打击特效贴图；不改变谱面与画布尺寸。';
+			for (const [value, display] of [['high', '高清'], ['standard', '标准']]) {
+				const option = doc.createElement('option');
+				option.value = value;
+				option.textContent = display;
+				select.appendChild(option);
+			}
+			const sync = () => { select.value = this.hitFxQuality === 'standard' ? 'standard' : 'high'; };
+			sync();
+			select.addEventListener('change', () => {
+				if (!this.isLocked) this.setHitFxQuality?.(select.value);
+				sync();
+			});
+			button.addEventListener('click', sync);
+			label.append(text, select);
+			const heading = panel.querySelector('.riz-watch-drawer-heading');
+			if (heading) heading.after(label);
+			else panel.prepend(label);
+		}
+
 		notePreviewPointer(event) {
 			const onStage = event.pointerType === 'mouse' && this.stage?.contains(event.target) &&
 				!event.target.closest?.('button, input, select, textarea, a, label, summary');
@@ -6187,7 +6812,8 @@
 				cached.illustrator && (!key || cached.chartDesigners?.[key]);
 			const metadata = hasMetadata ? Promise.resolve(cached) :
 				waitForExportWatchData(loadWatchMetadata(scope, { root: this._watchMetadataRoot }), cached, signal, 4500);
-			const assets = [loadExportWatchImage(doc, WATCH_CIRCLE_URL, signal),
+			const circleRequest = signal?.aborted ? null : waitForExportWatchData(getWatchCircleSource(doc).ready, null, signal, 3200);
+			const assets = [circleRequest,
 				loadExportWatchImage(doc, WATCH_AUTOGRAPH_URL, signal),
 				metadata.then(meta => loadExportWatchImage(doc, meta.coverUrl, signal, true))];
 			const [meta, [circle, autograph, cover]] = await Promise.all([metadata, Promise.all(assets)]);
@@ -7322,9 +7948,41 @@
 		if (standalone) ctx.closePath();
 	}
 
-	function fillStraightJudgedLine(ctx, x1, y1, x2, y2, radius) {
+	const GUIDE_ALPHA_TOP = [11, 25, 42, 61, 82, 103, 126, 149, 171, 191, 211, 228, 243, 254, 255];
+	const GUIDE_ALPHA_BOTTOM = [11, 25, 42, 61, 82, 104, 127, 149, 171, 192, 211, 228, 243, 254, 255];
+
+	const guideTransversePalettes = new WeakMap();
+
+	function guideTransversePaint(ctx, color) {
+		let palette = guideTransversePalettes.get(ctx);
+		if (!palette) guideTransversePalettes.set(ctx, palette = new Map());
+		const key = ((color.r << 24) | (color.g << 16) | (color.b << 8) | color.a) >>> 0;
+		if (palette.has(key)) return palette.get(key);
+		const gradient = ctx.createLinearGradient(0, -1, 0, 1);
+		const prefix = `rgba(${color.r},${color.g},${color.b},`;
+		for (let i = 0; i < GUIDE_ALPHA_TOP.length; i++) {
+			const at = (i + .5) / 127;
+			gradient.addColorStop(at, prefix + color.a * GUIDE_ALPHA_TOP[i] / 65025 + ')');
+			gradient.addColorStop(1 - at, prefix + color.a * GUIDE_ALPHA_BOTTOM[i] / 65025 + ')');
+		}
+		if (palette.size >= 128) palette.delete(palette.keys().next().value);
+		palette.set(key, gradient);
+		return gradient;
+	}
+
+	function fillStraightJudgedLine(ctx, x1, y1, x2, y2, radius, transverseColor = null) {
 		const dx = x2 - x1, dy = y2 - y1, length = Math.sqrt(dx * dx + dy * dy);
 		if (!(length > 0) || !Number.isFinite(length)) return;
+		if (transverseColor && radius > 0) {
+			// 把同一条横向渐变映射到直线坐标，颜色不变时避免重复构建色键。
+			const ux = dx * radius / length, uy = dy * radius / length;
+			ctx.save();
+			ctx.transform(ux, uy, -uy, ux, x1, y1);
+			ctx.fillStyle = guideTransversePaint(ctx, transverseColor);
+			fillStraightJudgedLine(ctx, 0, 0, length / radius, 0, 1);
+			ctx.restore();
+			return;
+		}
 		const nx = -dy * radius / length, ny = dx * radius / length;
 		ctx.beginPath();
 		ctx.moveTo(x1 + nx, y1 + ny);
@@ -7428,16 +8086,16 @@
 		return { nxs, nys };
 	}
 
-	function appendNativeStaticGuide(path, mesh) {
+	function appendNativeStaticGuide(path, mesh, profile = 1) {
 		const { xs, ys, nxs, nys } = mesh;
 		const last = xs.length - 1;
 		for (let i = 1; i <= last; i++) {
-			appendJudgedLineQuad(path, xs[i - 1], ys[i - 1], nxs[i - 1], nys[i - 1],
-				xs[i], ys[i], nxs[i], nys[i]);
+			appendJudgedLineQuad(path, xs[i - 1], ys[i - 1], nxs[i - 1] * profile, nys[i - 1] * profile,
+				xs[i], ys[i], nxs[i] * profile, nys[i] * profile);
 		}
 		// 只有整条渲染器的真实首尾加圆帽，续段的接缝不加。
-		appendJudgedLineCap(path, xs[0], ys[0], -nxs[0], -nys[0]);
-		appendJudgedLineCap(path, xs[last], ys[last], nxs[last], nys[last]);
+		appendJudgedLineCap(path, xs[0], ys[0], -nxs[0] * profile, -nys[0] * profile);
+		appendJudgedLineCap(path, xs[last], ys[last], nxs[last] * profile, nys[last] * profile);
 	}
 
 	function judgedLineWindowOverlaps(point, nextPoint, startCanvas, endCanvas) {
@@ -7756,7 +8414,12 @@
 			const y = seg.y1 - (anchor.fp - seg.point.fp) * floorUnit;
 			const yUnit = floorUnit / speed;
 			if (!Number.isFinite(x + y + yUnit)) return false;
-			const pad = 1.5 * GAME_LINE_WIDTH * Math.max(xUnit, yUnit) + 1;
+			const fullWidth = getGuideLineWidth(this.player.canvas);
+			const widthScale = fullWidth / (GAME_LINE_WIDTH * xUnit);
+			// 保留离线测过的合并窄屏轮廓；不是曲面 UV 的逐像素等同实现。
+			const adaptation = geometry.path && color.a === 255 && geometry.mesh.xs.length <= 1800
+				? Math.max(0, Math.min(1, (GAME_REFERENCE_ASPECT - getSceneAspect(this.player.canvas)) / .04)) : 0;
+			const pad = 1.5 * fullWidth * Math.max(1, yUnit / xUnit) + 1;
 			if (x + geometry.right * xUnit + pad < -halfWidth || x + geometry.left * xUnit - pad > halfWidth
 				|| y + geometry.high * yUnit + pad < top || y + geometry.low * yUnit - pad > bottom) return true;
 
@@ -7765,11 +8428,37 @@
 			ctx.fillStyle = getRGBAString(color);
 			ctx.translate(x, y);
 			ctx.scale(xUnit, yUnit);
-			if (geometry.path) {
-				ctx.fill(geometry.path);
+			if (adaptation) {
+				// All three contours use the same centerline and uninterrupted original joins.
+				// The aspect affects width only, never playfield placement, tick, notes or rings.
+				const radius = widthScale;
+				if (geometry.portraitEdge?.radius !== radius) {
+					const outer = new Path2D(), middle = new Path2D(), core = new Path2D();
+					appendNativeStaticGuide(outer, geometry.mesh, radius);
+					appendNativeStaticGuide(middle, geometry.mesh, radius * .91685);
+					appendNativeStaticGuide(core, geometry.mesh, radius * .85556);
+					geometry.portraitEdge = { radius, outer, middle, core };
+				}
+				const { outer, middle, core } = geometry.portraitEdge;
+				ctx.globalAlpha = 1 - (213 / 255) * adaptation;
+				ctx.fill(outer);
+				ctx.globalAlpha = 90 / 213;
+				ctx.fill(middle);
+				ctx.globalAlpha = 1;
+				ctx.fill(core);
+			} else if (geometry.path) {
+				if (widthScale === 1) ctx.fill(geometry.path);
+				else {
+					if (geometry.widthAdjusted?.radius !== widthScale) {
+						const path = new Path2D();
+						appendNativeStaticGuide(path, geometry.mesh, widthScale);
+						geometry.widthAdjusted = { radius: widthScale, path };
+					}
+					ctx.fill(geometry.widthAdjusted.path);
+				}
 			} else {
 				ctx.beginPath();
-				appendNativeStaticGuide(ctx, geometry.mesh);
+				appendNativeStaticGuide(ctx, geometry.mesh, widthScale);
 				ctx.fill();
 			}
 			ctx.restore();
@@ -7791,7 +8480,8 @@
 			let saved = false;
 			let meshOpen = false, lastGroup = null, lastIndex = -1;
 			let nativeDrawnGroup = null;
-			let lastScale, padding, lineOverride, colorResolved = false, visibleColor;
+			const padding = drawRingsOnly ? 0 : getGuideLineWidth(cvs) / 2;
+			let lineOverride, colorResolved = false, visibleColor;
 			const mesh = this.player.judgedLineMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
 
 			for (let i = begin; i < end; i++) {
@@ -7830,7 +8520,7 @@
 						}
 						if (!colorResolved) {
 							colorResolved = true;
-							lineOverride = getCurrentLineColorWithIndex(this.lineColor, tick, this.lineColorIndex);
+							lineOverride = getCurrentGuideColorWithIndex(this.lineColor, tick, this.lineColorIndex);
 						}
 						const firstColor = this.points[group.first].color;
 						const color = lineOverride ? mixColor(firstColor, lineOverride) : firstColor;
@@ -7840,17 +8530,13 @@
 							continue;
 						}
 					}
-					if (scale !== lastScale) {
-						lastScale = scale;
-						padding = getLineWidth(cvs, scale) / 2;
-					}
 					if (Math.max(x1, x2) + padding < -halfWidth || Math.min(x1, x2) - padding > halfWidth
 						|| Math.max(y1, y2) + padding < top || Math.min(y1, y2) - padding > bottom) continue;
 
 					// 同一 tick 和绘制区间，两个端点使用同一轨道颜色。
 					if (!colorResolved) {
 						colorResolved = true;
-						lineOverride = getCurrentLineColorWithIndex(this.lineColor, tick, this.lineColorIndex);
+						lineOverride = getCurrentGuideColorWithIndex(this.lineColor, tick, this.lineColorIndex);
 					}
 					const c1 = point.color || DEFAULT_JUDGED_LINE_COLOR;
 					const c2 = nextPoint.color || DEFAULT_JUDGED_LINE_COLOR;
@@ -7914,7 +8600,7 @@
 					|| color1.a === 0 || color1.a !== color2.a || color1.r !== color2.r
 					|| color1.g !== color2.g || color1.b !== color2.b) return;
 
-				const radius = activeRadius ?? getLineWidth(this.player.canvas, scale) / 2;
+				const radius = activeRadius ?? getGuideLineWidth(this.player.canvas) / 2;
 				const diagonal = radius * Math.SQRT1_2;
 				if (activeRadius === undefined) {
 					ctx.save();
@@ -7937,8 +8623,29 @@
 			}
 
 			let style;
-			if (color1.r === color2.r && color1.g === color2.g
-				&& color1.b === color2.b && color1.a === color2.a) {
+			const uniform = color1.r === color2.r && color1.g === color2.g &&
+				color1.b === color2.b && color1.a === color2.a;
+			const dx = x2 - x1, easeType = point.easeType;
+			const table = easeTable[easeType] || easeTable[0];
+			const width = activeRadius ?? getGuideLineWidth(this.player.canvas) / 2;
+			if (!uniform && dx !== 0 && table !== easeTable[0] && easeType !== 13 && easeType !== 14 && nextPoint) {
+				const cv = this.player.canvasInstances;
+				const input = guideArcEndpoints(point, nextPoint, this.player.nativeCurveFrame,
+					cv?.[point.canvasIndex], cv?.[nextPoint.canvasIndex]);
+				if (input) {
+					const arc = this.player.guideArcMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
+					const key = !input.dynamic && guideArcCacheKey(input, easeType, stride, dx, y2-y1, width, color1, color2);
+					const ox=key?x1:0, oy=key?y1:0;
+					if ((key && guideArcCache.has(key)) ||
+						buildGuideArcMesh(arc, table, stride, x1-ox, y1-oy, x2-ox, y2-oy, width, input)) {
+						if (activeRadius === undefined) { ctx.save(); ctx.globalAlpha = fadeAlpha; }
+						const painted = paintGuideArc(ctx, this.player.canvas, arc, color1, color2, key, ox, oy);
+						if (activeRadius === undefined) ctx.restore();
+						if (painted) return;
+					}
+				}
+			}
+			if (uniform) {
 				style = getRGBAString(color1);
 			} else {
 				// Preserve the existing projected endpoint gradient.
@@ -7952,12 +8659,11 @@
 				ctx.save();
 				ctx.globalAlpha = fadeAlpha;
 			}
-			const width = activeRadius ?? getLineWidth(this.player.canvas, scale) / 2;
-			const dx = x2 - x1, easeType = point.easeType;
-			const table = easeTable[easeType] || easeTable[0];
 			if (dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14) {
 				ctx.fillStyle = style;
-				fillStraightJudgedLine(ctx, easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2, width);
+				// 直段可用一次横向渐变采样原横截面；不同颜色的曲线不套用一张直线遮罩。
+				fillStraightJudgedLine(ctx, easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2,
+					width, uniform ? color1 : null);
 				if (activeRadius === undefined) ctx.restore();
 				return;
 			}
@@ -8790,6 +9496,7 @@
 				challenge.start < judgementTick && judgementTick <= challenge.end
 			);
 			if (perfect) {
+				if (!player.exportMode && player.assetsPath) player.preparePerfectCirclePreview();
 				this.perfectSpray = Array.from({ length: PERFECT_SPRAY_COUNT }, (_, i) => {
 					const angle = (86 + Math.random() * 8) * Math.PI / 180;
 					return {
@@ -8798,7 +9505,7 @@
 						yDirection: -Math.sin(angle),
 						speed: 25 + Math.random() * 25,
 						diameter: 0.05 + Math.random() * 0.05,
-						startRadius: 0.2 * (0.8 + Math.random() * 0.2)
+						startRadius: HITFX_MOTION_RADIUS * Math.sqrt(HITFX_MOTION_INNER_RADIUS_SQUARED + (1 - HITFX_MOTION_INNER_RADIUS_SQUARED) * Math.random())
 					};
 				});
 			}
@@ -8841,8 +9548,19 @@
 
 			ctx.save();
 			ctx.globalAlpha = (color.a ?? 255) / 255;
-			if (this.player.texReady('HitFX')) {
-				const tinted = tintAtlasFrame(this.player.textures.HitFX, frame, color);
+			// 已出现的单个特效不会因贴图下载完成而在动画中途变形。
+			const slot = this.player.exportMode ? this._exportSpriteSource : this._previewSpriteSource;
+			const source = slot === undefined
+				? (this.player.exportMode && this.player._exportHitFxSource !== undefined
+					? this.player._exportHitFxSource : this.player._hitFxSource?.current ?? null)
+				: slot;
+			if (this.player.exportMode) this._exportSpriteSource = source;
+			else this._previewSpriteSource = source;
+			if (source?.high) {
+				const tinted = tintHitFxHigh(source, frame, spriteSize, color);
+				if (tinted) ctx.drawImage(tinted, this.x - spriteSize / 2, -spriteSize / 2, spriteSize, spriteSize);
+			} else if (source || this.player.texReady('HitFX')) {
+				const tinted = tintAtlasFrame(source?.image ?? this.player.textures.HitFX, frame, color);
 				ctx.drawImage(tinted, this.x - spriteSize / 2, -spriteSize / 2, spriteSize, spriteSize);
 			} else {
 				// 图集还在加载时，先显示一个小的备用效果。
@@ -8898,8 +9616,14 @@
 
 		drawPerfectSpray(ctx, cvs, elapsed, tick) {
 			const pixelsPerUnit = cvs.height / CAMERA_HEIGHT * PERFECT_SPRAY_SCALE;
+			const tex = this.player.exportMode ? this.player._exportPerfectCircle
+				: usablePerfectCircle(this.player._perfectCircleSource?.image);
+			const color = this.player.getThemeColor(tick, 2);
+			const themeAlpha = (color.a ?? 255) / 255;
+			const raster = HITFX_PARTICLE_TINT_SIZE;
+			let tinted;
 			ctx.save();
-			ctx.fillStyle = getRGBAString(this.player.getThemeColor(tick, 2));
+			if (!tex) ctx.fillStyle = getRGBAString(color);
 			for (const particle of this.perfectSpray) {
 				const progress = (elapsed - particle.delay) / PERFECT_PARTICLE_LIFETIME;
 				if (progress < 0 || progress >= 1) continue;
@@ -8914,16 +9638,21 @@
 				const square = sizeProgress * sizeProgress;
 				const size = Math.max(0, 1 + square * (2 * sizeProgress - 3)
 					- square * (sizeProgress - 1) * 4.257264 * (1 - 0.5004164));
-				ctx.globalAlpha = Math.min(1, 2 * (1 - progress));
-				ctx.beginPath();
-				ctx.arc(
-					this.x + particle.xDirection * distance,
-					particle.yDirection * distance,
-					Math.max(0.5, size * particle.diameter * pixelsPerUnit / 2),
-					0,
-					Math.PI * 2
-				);
-				ctx.fill();
+				const alpha = Math.min(1, 2 * (1 - progress));
+				const x = this.x + particle.xDirection * distance;
+				const y = particle.yDirection * distance;
+				const radius = Math.max(0.5, size * particle.diameter * pixelsPerUnit / 2);
+				if (tex) {
+					// 着色贴图保留自身 alpha，主题透明度只乘一次。
+					tinted ??= tintHitRegion(tex, 0, 0, 512, 512, raster, color);
+					ctx.globalAlpha = alpha * themeAlpha;
+					ctx.drawImage(tinted, 0, 0, raster, raster, x - radius, y - radius, radius * 2, radius * 2);
+				} else {
+					ctx.globalAlpha = alpha;
+					ctx.beginPath();
+					ctx.arc(x, y, radius, 0, Math.PI * 2);
+					ctx.fill();
+				}
 			}
 			ctx.restore();
 		}

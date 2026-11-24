@@ -1815,6 +1815,7 @@
 			const dialog = this._exportDialog;
 			if (!dialog || this._exportCompletion) return;
 			const visualOptions = this.getExportVisualOptions(dialog);
+			const hitFxQuality = this.player.hitFxQuality;
 			const artistName = dialog.querySelector('.rizplayer-export-artist')?.value?.trim() ?? this.artistName;
 			const includeProgress = dialog
 				?.querySelector('.rizplayer-export-top-progress')?.checked === true &&
@@ -1891,22 +1892,6 @@
 			const originalGameCanvas = this.player.gameCanvas;
 			const originalGameCtx = this.player.gameCtx;
 
-			// 冻结实际预览对象；不能用“重新判定到当前位置”代替仍在播放的特效和 Hold 状态。
-			const player = this.player;
-			const previewChart = player.chart;
-			const previewPauseTime = player.pauseTime;
-			const previewPlaying = player.isPlaying;
-			const previewPaused = player.isPaused;
-			const renderScratch = [
-				'nativeCurveFrame', '_lineProjectionFrame', '_nativeNoteCommands',
-				'_nativeNoteCommandPool', '_nativeNoteMaterials'
-			];
-			const previewRenderState = Object.fromEntries([
-				'canvasInstances', 'lineInstances', 'judgedLineDepthPlan', 'noteInstances', 'hitEffects',
-				'_nativeNoteDepthPrevious', '_hasMovingNoteDepth', '_riztimeThemeStateCache',
-				'currentTick', 'currentExportTime', 'hitSoundEvents', ...renderScratch
-			].map(key => [key, player[key]]));
-
 			// 预览尺寸观察和手势不能改动导出画布。
 			this.player.exportMode = true;
 			this.player._exportPreviewLayoutDeferred = false;
@@ -1921,6 +1906,9 @@
 
 			try {
 			this.updateProgress(0, '正在初始化...');
+			if (this.player.prepareExportHitFx) {
+				await this.player.prepareExportHitFx(this.abortController.signal, hitFxQuality, watchTimeline);
+			}
 
 			// 读取导出尺寸与时间范围。
 			const { width, height } = frame;
@@ -1982,7 +1970,6 @@
 
 				// 用导出设置重建渲染对象。
 				this.player.initRenderObjects();
-				for (const key of renderScratch) player[key] = undefined;
 				this.seedExportNoteStates(exportStart);
 
 				this._exportWatchTimeline = watchTimeline.active ? watchTimeline : null;
@@ -2109,9 +2096,10 @@
 
 				// 重置导出模式的数据。
 				this.player.exportMode = false;
+				this.player.clearExportHitFx?.();
 				this.player.exportArtistName = '';
 
-				// 清理 Worker 引用，恢复导出前的正常预览渲染状态。
+				// 清理 Worker 引用，再重建正常预览的渲染状态。
 				this.currentWorker = null;
 				this._abortWorkerExport = null;
 				this._exportProgressPainter = null;
@@ -2119,14 +2107,7 @@
 				this._exportWatchTimeline = null;
 				this._exportWatchPainter = null;
 				try {
-					if (player.chart === previewChart && player.pauseTime === previewPauseTime &&
-						player.isPlaying === previewPlaying && player.isPaused === previewPaused) {
-						Object.assign(player, previewRenderState);
-					} else if (player.chart) {
-						// 导出期间若外部切换了谱面或改变播放位置，不复用旧画面的对象。
-						player.initRenderObjects();
-						if (player.pauseTime > 0) player.updateNoteStatesForSeek(player.pauseTime);
-					}
+					this.player.initRenderObjects();
 					if (this.player._exportPreviewLayoutDeferred) {
 						this.player._exportPreviewLayoutDeferred = false;
 						this.player.setRatio(originalRatio);

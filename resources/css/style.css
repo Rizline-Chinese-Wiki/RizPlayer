@@ -1840,3 +1840,50 @@ canvas.rizplayer-locked-fullscreen-surface {
 	cursor: pointer;
 }
 .riz-watch-drawer-dismiss:focus-visible { outline: 2px solid #eeefef; }
+
+
+/* 预播放只露出同一设置按钮，其他进度/控制栏不接收指针或焦点。 */
+.rizplayer-preplay-settings-icon { display: none; }
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) > .rizplayer-controls-wrapper {
+	opacity: 1;
+	visibility: hidden;
+	pointer-events: none;
+	background: none;
+	padding-top: 0;
+	transition: none;
+}
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) > .rizplayer-controls-wrapper .rizplayer-drawer-group {
+	position: absolute;
+	inset-inline-end: max(8px, env(safe-area-inset-right, 0px));
+	inset-block-end: max(8px, env(safe-area-inset-bottom, 0px));
+	visibility: visible;
+	pointer-events: auto;
+}
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-btn {
+	box-sizing: border-box;
+	width: 44px;
+	height: 44px;
+	margin: 0;
+	background: #252828;
+	border: 1px solid #5e6464;
+	border-radius: 50%;
+	color: #f4f5f5;
+	padding: 0;
+}
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-btn > :not(.rizplayer-preplay-settings-icon) { display: none; }
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-preplay-settings-icon { display: block; width: 22px; height: 22px; }
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-overflow-action { display: none !important; }
+.rizplayer-preplay-settings .rizplayer-drawer-btn:focus-visible,
+.rizplayer-preplay-settings .rizplayer-hitfx-quality:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.rizplayer-drawer-panel .rizplayer-hitfx-quality-setting {
+	display: grid;
+	grid-template-columns: max-content minmax(0, 1fr);
+	align-items: center;
+	gap: 6px;
+	padding: 0 4px;
+	min-height: 42px;
+	border-top: 1px solid #373939;
+	font: inherit;
+	white-space: nowrap;
+}
+.rizplayer-drawer-panel .rizplayer-hitfx-quality { min-height: 36px; }
