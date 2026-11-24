@@ -1012,6 +1012,33 @@
 	const WATCH_INTRO_REVEAL = 2.5, WATCH_INTRO_SLIDE = 2.5, WATCH_OUTRO = 1.7;
 	const WATCH_INTRO = WATCH_INTRO_REVEAL + WATCH_INTRO_SLIDE;
 	const watchOutroAudioGate = duration => Math.fround(Math.fround(duration) - Math.fround(.1));
+	const watchJudgeFloat = new Float32Array(1), watchJudgeBits = new Uint32Array(watchJudgeFloat.buffer);
+	const watchJudgeWindows = { EZ: [.14, .18], HD: [.115, .145], fallback: [.09, .11] };
+
+	function firstWatchTimePastJudgeThreshold(threshold) {
+		// 将严格的单精度比较转换成可供预览和导出共用的秒数下界。
+		watchJudgeFloat[0] = threshold;
+		if (threshold === 0) watchJudgeBits[0] = 1;
+		else watchJudgeBits[0] += threshold > 0 ? 1 : -1;
+		const midpoint = (threshold + watchJudgeFloat[0]) / 2;
+		// 中点若按「舍入到偶数」仍落在阈值，取相邻的下一个双精度值。
+		return Math.fround(midpoint) > threshold ? midpoint :
+			midpoint + 2 ** (Math.floor(Math.log2(Math.abs(midpoint))) - 52);
+	}
+	function watchJudgeRealTime(tick, bpmShifts, baseBPM) {
+		// 谱面值与结果为单精度，换算过程用双精度。
+		const f = Math.fround, t = f(tick), bpm = f(baseBPM);
+		if (!bpmShifts?.length) return f(t * 60 / bpm);
+		let lo = 1, hi = bpmShifts.length;
+		while (lo < hi) {
+			const i = (lo + hi) >>> 1;
+			if (f(bpmShifts[i].time) <= t) lo = i + 1;
+			else hi = i;
+		}
+		const key = bpmShifts[lo - 1];
+		return f((t - f(key.time)) / f(key.value) / bpm * 60 + f(key.floorPosition));
+	}
+
 	const watchOutroMusicGain = elapsed => elapsed <= 1.5 ? (2.5 - Math.max(0, elapsed)) / 2.5 : 0;
 	const WATCH_HUD_REVEAL_DURATION = 1, WATCH_HUD_REVEAL_LEAD = .2;
 	const WATCH_CIRCLE_URL = '/extensions/RizPlayer/resources/textures/WatchCircle-apk280.png?v=7793704f';
@@ -3263,7 +3290,7 @@
 			if (!this.watchOption('outro') || !this._watchPlaybackTicket ||
 				!(time > watchOutroAudioGate(this.audioDuration)) || this._watchPhase || this._progressScrub) return false;
 			this.advancePreviewJudgements(time);
-			if (this.noteInstances?.some(note =>
+			if (time < this.getWatchOutroNoteEnds().shortHoldEnd || this.noteInstances?.some(note =>
 				(!note.isPlayHit && !note.isHit) || (note.info.type === 2 &&
 					Number.isFinite(note.otherInfo[0]) && !note.isTailHit))) return false;
 			return this.beginWatchPhase('outro', { naturalEnd: true, sceneTime: time });
@@ -6111,18 +6138,38 @@
 			this._songProgressTrack.style.backgroundColor = colors.track;
 		}
 
-		getExportWatchOutroTiming(duration) {
+		getWatchOutroNoteEnds() {
 			const chart = this.chart;
-			let lastTick = -Infinity;
+			const { base } = this.parseDiff(this.normalDiffs?.[this.currentDiffIndex]);
+			const cached = this._watchOutroNoteEnds;
+			if (cached?.chart === chart && cached?.lines === chart?.lines && cached?.base === base) return cached;
+			const [ordinary, challenge] = (watchJudgeWindows[base] || watchJudgeWindows.fallback).map(Math.fround);
+			const intervals = (chart?.challengeTimes || []).map(c => [Math.fround(c.start), Math.fround(c.end)]);
+			let lastTick = -Infinity, shortHoldThreshold = -Infinity;
 			for (const line of chart?.lines || []) {
 				for (const note of line?.notes || []) {
 					if (!isPlayableNoteType(note?.type) || !Number.isFinite(note.time)) continue;
 					const tail = note.type === 2 ? note.otherInformations?.[0] : null;
 					lastTick = Math.max(lastTick, note.time, Number.isFinite(tail) ? tail : -Infinity);
+					if (!Number.isFinite(tail)) continue;
+					const headTime = watchJudgeRealTime(note.time, chart.bpmShifts, chart.bPM);
+					const tailTime = watchJudgeRealTime(tail, chart.bpmShifts, chart.bPM);
+					if (!Number.isFinite(headTime) || !Number.isFinite(tailTime) ||
+						Math.fround(headTime + challenge) < tailTime) continue;
+					const headTick = Math.fround(note.time);
+					// 判定按长条头部的 (起点, 终点] 判断，不复用画面主题的区间。
+					const threshold = Math.fround(headTime + (intervals.some(([start, end]) =>
+						headTick > start && headTick <= end) ? challenge : ordinary));
+					if (threshold >= tailTime && Number.isFinite(threshold)) shortHoldThreshold = Math.max(shortHoldThreshold, threshold);
 				}
 			}
-			return { audioGate: watchOutroAudioGate(duration), notesEnd: Number.isFinite(lastTick) ?
-				tickToSeconds(lastTick, chart.bpmShifts, chart.bPM) : 0 };
+			const shortHoldEnd = Number.isFinite(shortHoldThreshold) ? firstWatchTimePastJudgeThreshold(shortHoldThreshold) : -Infinity;
+			const authoredEnd = Number.isFinite(lastTick) ? tickToSeconds(lastTick, chart.bpmShifts, chart.bPM) : 0;
+			return this._watchOutroNoteEnds = { chart, lines: chart?.lines, base, shortHoldEnd, notesEnd: Math.max(authoredEnd, shortHoldEnd) };
+		}
+
+		getExportWatchOutroTiming(duration) {
+			return { audioGate: watchOutroAudioGate(duration), notesEnd: this.getWatchOutroNoteEnds().notesEnd };
 		}
 
 		getExportWatchDurations() {
