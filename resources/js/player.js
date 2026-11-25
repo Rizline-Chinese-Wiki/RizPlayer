@@ -4054,8 +4054,8 @@
 			const cap = this.previewFpsCap || (this.isCoarseInputDevice() ? 60 : 120);
 			const interval = 1000 / cap;
 			// 60 Hz 浏览器的回调时间会略早于限速时钟；避免有空帧却跳到 33ms。
-			// 只放宽 60 帧回调的早到容差，仍按原相位推进，不提高帧率上限。
-			const epsilon = cap === 60 ? 1.20 : PREVIEW_FRAME_EPSILON_MS;
+			// 60 帧容差保留；高刷容差最多 2 ms 或四分之一帧，仍按原相位推进。
+			const epsilon = cap >= 90 ? Math.min(2, interval / 4) : cap === 60 ? 1.20 : PREVIEW_FRAME_EPSILON_MS;
 			let next = this._previewNextPaintAt;
 			if (next == null || timestamp + interval * 2 < next) next = timestamp;
 			if (timestamp + epsilon < next) return false;
