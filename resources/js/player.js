@@ -766,7 +766,7 @@
 	// 大笔画在同一绘制位置提交不重叠的像素块，不因尺寸重算弧长。
 	const GUIDE_ARC_SINGLE_PIXELS = 450000, GUIDE_ARC_MAX_CACHE_PIXELS = 2 * 1024 * 1024;
 	const GUIDE_ARC_TILE_EDGE = 192, GUIDE_ARC_TILE_CACHE_PIXELS = 512 * 1024;
-	const GUIDE_ARC_COMPACT_MIN_PIXELS = 1_000_000;
+	const GUIDE_ARC_COMPACT_MIN_PIXELS = 1000000;
 	const guideArcCache = new Map(), guideArcTileCache = new Map();
 	let guideArcScratch, guideArcCachePixels = 0, guideArcTilePixels = 0;
  const guideArcDirtyTile = new WeakMap(), packedGuideTile = new WeakMap();
