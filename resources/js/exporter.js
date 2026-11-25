@@ -100,8 +100,14 @@
 		return Math.max(2, Math.min(10, Math.floor(64 * MIB / (width * height * 4))));
 	}
 
-	function getEncoderQueueBound(width, height) {
-		return Math.max(1, Math.min(5, Math.floor(48 * MIB / (width * height * 4))));
+	function getEncoderQueueBound(width, height, vp9Config = null) {
+		const frameBytes = width * height * 4;
+		const normal = Math.max(1, Math.min(5, Math.floor(48 * MIB / frameBytes)));
+		// 大画幅 VP9 原来每送一帧就等待。桌面内存充足时保留两帧，让绘制与编码重叠。
+		if (vp9Config && normal === 1 && frameBytes * 2 <= 96 * MIB &&
+			navigator.userAgentData?.mobile === false &&
+			Number(navigator.deviceMemory) >= 8 && Number(navigator.hardwareConcurrency) >= 4) return 2;
+		return normal;
 	}
 
 	function exportStalled() {
@@ -2796,7 +2802,7 @@
 	async encodeOnMainThread(exportCanvas, exportCtx, width, height, bitrate, totalFrames, exportStart, audioData, vp9Config = null) {
 		const waits = createFallbackWaits(this.abortController.signal);
 		const pacer = createFallbackPacer(waits);
-		const queueLimit = getEncoderQueueBound(width, height);
+		const queueLimit = getEncoderQueueBound(width, height, vp9Config);
 		const frameInterval = 1 / this.fps;
 		const renderStartTime = Date.now();
 		let encoder = null, renderMs = 0, progressAt = -Infinity;
@@ -2948,7 +2954,7 @@
 			// 编码回调不能等待磁盘；把写入按位置串行排队，达到低水位前不再渲染。
 			let bytesWritten = 0, queuedWriteBytes = 0;
 			let writeTail = Promise.resolve();
-			const queueLimit = getEncoderQueueBound(width, height);
+			const queueLimit = getEncoderQueueBound(width, height, vp9Config);
 			const streamTarget = new Mp4Muxer.StreamTarget({
 				onData: (data, position) => {
 					waits.check();
