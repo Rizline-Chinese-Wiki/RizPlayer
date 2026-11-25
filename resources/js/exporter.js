@@ -398,7 +398,26 @@
 				}
 			}
 		}
-		throw new Error(`当前设备无法编码 ${width}×${height} 的 H.264 视频（已尝试 Level 5.2~6.2）。请降低导出分辨率或帧率。`);
+		throw avcUnsupportedError(`当前设备无法编码 ${width}×${height} 的 H.264 视频（已尝试 Level 5.2~6.2）。请降低导出分辨率或帧率。`);
+	}
+
+	function avcUnsupportedError(message) {
+		return Object.assign(new Error(message), { code: 'avc-config-unsupported' });
+	}
+
+	async function getAvcFailureHint(error, width, height, bitrate, fps, signal) {
+		if (error.code !== 'avc-config-unsupported' || signal.aborted) return '';
+		// 仅在浏览器报告支持同一组参数时建议 VP9；探测失败不覆盖原报错。
+		let timer;
+		try {
+			const supported = await createFallbackWaits(signal).run(() => Promise.race([
+				pickVp9Config(width, height, bitrate, fps).then(() => true),
+				new Promise(resolve => { timer = setTimeout(() => resolve(false), 1500); })
+			]), () => clearTimeout(timer));
+			return supported ? '\n也可以在「视频编码」中选择「VP9 MP4」后重试，无需降低分辨率或帧率。' : '';
+		} catch (e) {
+			return '';
+		}
 	}
 
 	async function pickVp9Config(width, height, bitrate, fps) {
@@ -624,7 +643,7 @@
 						if (chosenConfig) break;
 					}
 					if (!chosenConfig) {
-						self.postMessage({ type: 'error', error: '当前设备无法编码 ' + width + '×' + height + ' 的 H.264 视频（已尝试 Level 5.2~6.2），请降低导出分辨率或帧率' });
+						self.postMessage({ type: 'error', code: 'avc-config-unsupported', error: '当前设备无法编码 ' + width + '×' + height + ' 的 H.264 视频（已尝试 Level 5.2~6.2），请降低导出分辨率或帧率' });
 						return;
 					}
 					self.postMessage({
@@ -839,7 +858,7 @@
 						if (chosenConfig) break;
 					}
 					if (!chosenConfig) {
-						self.postMessage({ type: 'error', error: '当前设备无法编码 ' + width + '×' + height + ' 的 H.264 视频（已尝试 Level 5.2~6.2），请降低导出分辨率或帧率' });
+						self.postMessage({ type: 'error', code: 'avc-config-unsupported', error: '当前设备无法编码 ' + width + '×' + height + ' 的 H.264 视频（已尝试 Level 5.2~6.2），请降低导出分辨率或帧率' });
 						return;
 					}
 					self.postMessage({
@@ -2118,10 +2137,12 @@
 				this.showExportCompletion(output);
 
 			} catch (error) {
-				if (error.message !== 'Export cancelled') {
-					alert(`导出失败: ${error.message}`);
+				const signal = this.abortController.signal;
+				if (error.message !== 'Export cancelled' && !signal.aborted) {
+					const hint = await getAvcFailureHint(error, frame.width, frame.height, bitrate, this.fps, signal);
+					if (!signal.aborted) alert(`导出失败: ${error.message}${hint}`);
 				}
-				if (error.message === 'Export cancelled') this.hideExportDialog();
+				if (error.message === 'Export cancelled' || signal.aborted) this.hideExportDialog();
 				this.resetExportDialog();
 			} finally {
 				// 无论成功、失败或取消，都恢复原画布、上下文及设置。
@@ -2395,7 +2416,7 @@
 						} else if (type === 'done') {
 							settle(null, e.data.buffer);
 						} else if (type === 'error') {
-							settle(new Error(e.data.error));
+							settle(e.data.code === 'avc-config-unsupported' ? avcUnsupportedError(e.data.error) : new Error(e.data.error));
 						}
 					} catch (error) {
 						settle(error);
@@ -2694,7 +2715,7 @@
 						}
 					}
 					else if (type === 'error') {
-						fail(e.data.error);
+						fail(e.data.code === 'avc-config-unsupported' ? avcUnsupportedError(e.data.error) : e.data.error);
 					}
 				};
 				worker.onerror = (e) => fail('Worker error: ' + e.message);
