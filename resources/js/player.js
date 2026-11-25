@@ -741,12 +741,43 @@
 		return true;
 	}
 
+	// 静态段只缓存几何，不缓存随屏幕像素相位变化的光栅结果。
+	function getStaticGuideArc(player, scratch, table, ease, stride, dx, dy, radius, input) {
+		const key = [ease, stride, dx, dy, radius, input.dx, input.dy, input.zoom]
+			.map(value => Object.is(value, -0) ? '-0' : value).join('/');
+		const cache = player.guideArcGeometry ||= new Map();
+		let mesh = cache.get(key);
+		if (mesh) {
+			cache.delete(key);
+			cache.set(key, mesh);
+		} else {
+			mesh = { xs: [], ys: [], nxs: [], nys: [] };
+			if (!buildGuideArcMesh(mesh, table, stride, 0, 0, dx, dy, radius, input)) return null;
+			if (cache.size >= 128) cache.delete(cache.keys().next().value);
+			cache.set(key, mesh);
+		}
+		// 共用绘制临时数组，缓存项只保留顶点和渐变进度。
+		mesh.vertexColors = scratch.vertexColors ||= [];
+		mesh.arcTriangles = scratch.arcTriangles ||= [];
+		return mesh;
+	}
+
 	// 三角形共享边按同一归属规则处理；局部折返真正交叠时仍按三角形顺序合成。
 	// 大笔画在同一绘制位置提交不重叠的像素块，不因尺寸重算弧长。
 	const GUIDE_ARC_SINGLE_PIXELS = 450000, GUIDE_ARC_MAX_CACHE_PIXELS = 2 * 1024 * 1024;
 	const GUIDE_ARC_TILE_EDGE = 192, GUIDE_ARC_TILE_CACHE_PIXELS = 512 * 1024;
+	const GUIDE_ARC_COMPACT_MIN_PIXELS = 1_000_000;
 	const guideArcCache = new Map(), guideArcTileCache = new Map();
 	let guideArcScratch, guideArcCachePixels = 0, guideArcTilePixels = 0;
+ const guideArcDirtyTile = new WeakMap(), packedGuideTile = new WeakMap();
+	let packedGuideFallback;
+
+	function isExactGuideTileCrop(p, sx, sy, sw, sh) {
+		if (!p) return false;
+		const {x,y,px,py,tr}=p;
+		return (x+sx)*tr.a+tr.e===(px+sx)*tr.a && (y+sy)*tr.d+tr.f===(py+sy)*tr.d &&
+			(x+sx+sw)*tr.a+tr.e===(px+sx+sw)*tr.a && (y+sy+sh)*tr.d+tr.f===(py+sy+sh)*tr.d;
+	}
 
 	function guideArcCacheKey(input, ease, stride, x, y, radius, color0, color1) {
 		const relative = v => Math.round(v * 1e6);
@@ -764,7 +795,7 @@
 		return layer;
 	}
 
-	function paintGuideArc(ctx, canvas, mesh, color0, color1, cacheKey = null, ox = 0, oy = 0) {
+	function paintGuideArc(ctx, canvas, mesh, color0, color1, cacheKey = null, ox = 0, oy = 0, compactTiles = true) {
 		if (typeof ctx.getTransform !== 'function' || typeof ctx.drawImage !== 'function') return false;
 		const tr = ctx.getTransform();
 		if (!tr || Math.abs(tr.a) !== 1 || Math.abs(tr.d) !== 1 || tr.b !== 0 || tr.c !== 0 ||
@@ -828,6 +859,9 @@
 		if (tiled) {
 			// 按目标像素网格分块。相邻块之间不重叠也不插值；只有触及块的三角形参与。
 			const step=GUIDE_ARC_TILE_EDGE;
+			const canCrop=compactTiles && ctx.globalCompositeOperation==='source-over' &&
+				(ctx.filter===undefined || ctx.filter==='none') &&
+				(ctx.shadowColor===undefined || ctx.shadowColor==='rgba(0, 0, 0, 0)');
 			for(let py=t;py<b;py+=step) {
 				const th=Math.min(step,b-py), bins=new Map();
 				for(const tri of list) {
@@ -843,6 +877,9 @@
 				for(const [k,tris] of bins) {
 					const px=l+k*step, tw=Math.min(step,r-px);
 					// 同形状、同像素相位才复用。连续平移的子像素变化不会误用旧色块。
+					const x=px-tx+ox,y=py-ty+oy;
+					const pack=tileBase && canCrop &&
+						x*tr.a+tr.e===px*tr.a && y*tr.d+tr.f===py*tr.d ? {x,y,tr,px,py} : null;
 					const key=tileBase && `${tileBase}|${tx-px}/${ty-py}/${tw}/${th}`;
 					let tile;
 					if(key && guideArcTileCache.has(key)) {
@@ -850,12 +887,37 @@
 						guideArcTileCache.delete(key); guideArcTileCache.set(key,tile);
 					} else {
 						const stored=key ? document.createElement('canvas') : null;
-						tile=rasterGuideArc(tris,colors,tx-px,ty-py,tw,th,stored,true);
+						tile=rasterGuideArc(tris,colors,tx-px,ty-py,tw,th,stored,true,pack,canCrop);
 						if(tile===false)return false;
 						// 共享临时画布不存入缓存；空白块只占一个元数据项。
 						if(key)rememberGuideArcTile(key,tile);
 					}
-					if(tile)ctx.drawImage(tile,0,0,tw,th,px-tx+ox,py-ty+oy,tw,th);
+					if (tile) {
+					const packedRect = packedGuideTile.get(tile);
+					if (packedRect) {
+						const [sx,sy,sw,sh]=packedRect;
+						if (isExactGuideTileCrop(pack,sx,sy,sw,sh)) {
+							ctx.drawImage(tile,0,0,sw,sh,x+sx,y+sy,sw,sh);
+							continue;
+						}
+						// 整像素条件不满足时，恢复同一份缓存像素的原始留白。
+						const full=packedGuideFallback ||= document.createElement('canvas');
+						if (full.width!==tw || full.height!==th) { full.width=tw; full.height=th; }
+						const fullCtx=full.getContext('2d');
+						fullCtx.clearRect(0,0,tw,th);
+						fullCtx.putImageData(packedRect[5],sx,sy);
+						ctx.drawImage(full,0,0,tw,th,x,y,tw,th);
+						continue;
+					}
+					const dirty=canCrop ? guideArcDirtyTile.get(tile) : null;
+					if (dirty && canCrop &&
+						x*tr.a+tr.e===px*tr.a && y*tr.d+tr.f===py*tr.d) {
+							const [sx,sy,sw,sh]=dirty;
+							if ((x+sx)*tr.a+tr.e===(px+sx)*tr.a && (y+sy)*tr.d+tr.f===(py+sy)*tr.d) {
+								ctx.drawImage(tile,sx,sy,sw,sh,x+sx,y+sy,sw,sh);
+							} else ctx.drawImage(tile,0,0,tw,th,x,y,tw,th);
+					} else ctx.drawImage(tile,0,0,tw,th,x,y,tw,th);
+				}
 				}
 			}
 			return true;
@@ -879,11 +941,11 @@
 	}
 
 	function rememberGuideArcTile(key, tile) {
-		const pixels=tile?tile.width*tile.height:0;
+		const pixels=tile?(packedGuideTile.get(tile)?.[4] ?? tile.width*tile.height):0;
 		while(guideArcTilePixels+pixels>GUIDE_ARC_TILE_CACHE_PIXELS || guideArcTileCache.size>=128) {
 			const oldest=guideArcTileCache.keys().next().value, previous=guideArcTileCache.get(oldest);
 			guideArcTileCache.delete(oldest);
-			if(previous)guideArcTilePixels-=previous.width*previous.height;
+			if(previous)guideArcTilePixels-=(packedGuideTile.get(previous)?.[4] ?? previous.width*previous.height);
 		}
 		guideArcTileCache.set(key,tile); guideArcTilePixels+=pixels;
 	}
@@ -905,7 +967,7 @@
 		return right>=left ? [left,right] : null;
 	}
 
-	function rasterGuideArc(list,colors,dx,dy,w,h,destination,tile) {
+	function rasterGuideArc(list,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
 		const pixels = w*h, sw=w*2, sh=h*2;
 		const stage = guideArcScratch ||= { canvas: document.createElement('canvas'),
 			tile: document.createElement('canvas'), samples: new Uint32Array(0),
@@ -914,7 +976,7 @@
 		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
 		const layer=destination || (tile ? stage.tile : stage.canvas);
 		const dirtyKey = tile ? 'tileDirtyBounds' : 'canvasDirtyBounds';
-		if (layer.width < w || layer.height < h || layer.width * layer.height > (tile ? GUIDE_ARC_TILE_EDGE**2 : GUIDE_ARC_SINGLE_PIXELS) || destination) {
+		if (!pack && (layer.width < w || layer.height < h || layer.width * layer.height > (tile ? GUIDE_ARC_TILE_EDGE**2 : GUIDE_ARC_SINGLE_PIXELS) || destination)) {
 			layer.width=w; layer.height=h;
 			if (!destination) stage[dirtyKey] = null;
 		}
@@ -1006,6 +1068,15 @@
 				data[p+3]=a/4;
 			}
 		}
+		if (pack) {
+			if (isExactGuideTileCrop(pack,left,top,width,height)) {
+				layer.width=width; layer.height=height;
+				layer.getContext("2d").putImageData(out,0,0);
+				packedGuideTile.set(layer,[left,top,width,height,pixels,out]);
+				return layer;
+			}
+			layer.width=w; layer.height=h;
+		}
 		if (!destination) {
 			// 同一画布可能复用给完全不同的线段，需清掉上一次留下的区域。
 			const previous=stage[dirtyKey];
@@ -1016,6 +1087,7 @@
 			stage[dirtyKey]=[left,top,width,height];
 		}
 		lctx.putImageData(out,left,top);
+  if (trackTile) guideArcDirtyTile.set(layer,[left,top,width,height]);
 		return layer;
 	}
 
@@ -3626,6 +3698,7 @@
 		}
 
 		initRenderObjects() {
+			this.guideArcGeometry = null;
 			this._nativeNoteDepthPrevious = null;
 			this._hasMovingNoteDepth = false;
 			this.canvasInstances = [];
@@ -6618,7 +6691,10 @@
 				'position:absolute;inset:0;pointer-events:none;border-radius:inherit;' +
 				'background:#35346E;transform:translateX(-100%);will-change:transform;';
 			track.appendChild(fill);
-			this.container.appendChild(track);
+			// 进度条属于游戏画面，也要随舞台一起裁剪。
+			const host = this.stage || this.container;
+			host.appendChild(track);
+			this._songProgressHost = host;
 			this._songProgressTrack = track;
 			this._songProgressBar = fill;
 			let enabled = true;
@@ -6706,17 +6782,23 @@
 			const track = this._songProgressTrack;
 			const canvas = (this.mainCanvas || this.canvas).getBoundingClientRect();
 			if (!(canvas.width > 0 && canvas.height > 0)) return;
-			const host = this.container.getBoundingClientRect();
-			const left = canvas.left - host.left - (this.container.clientLeft || 0) + (this.container.scrollLeft || 0);
-			const top = canvas.top - host.top - (this.container.clientTop || 0) + (this.container.scrollTop || 0);
+			const host = this._songProgressHost || this.container;
+			const bounds = host.getBoundingClientRect();
+			const originX = bounds.left + host.clientLeft - host.scrollLeft;
+			const originY = bounds.top + host.clientTop - host.scrollTop;
+			const left = canvas.left - originX;
+			const top = canvas.top - originY;
 			const rail = getSongProgressRailGeometry(canvas.width, canvas.height);
 			const full = this.isOwnedFullscreen();
+			const safeOffset = full && host !== this.container
+				? this.container.getBoundingClientRect().top + this.container.clientTop - this.container.scrollTop - originY
+				: 0;
 			const px = n => Math.round(n * 100) / 100 + 'px';
 			const rim = px(Math.max(.75, Math.min(1.5, rail.rim)));
 			const rules = {
 				left: px(left + rail.x), width: px(rail.width),
 				top: full
-					? 'max(' + px(top + rail.y) + ', calc(env(safe-area-inset-top, 0px) + ' + px(rail.safeY) + '))'
+					? 'max(' + px(top + rail.y) + ', calc(env(safe-area-inset-top, 0px) + ' + px(safeOffset + rail.safeY) + '))'
 					: px(top + rail.y),
 				height: px(Math.max(5, Math.min(15, rail.height))),
 				'border-width': rim,
@@ -8663,13 +8745,17 @@
 				const input = guideArcEndpoints(point, nextPoint, this.player.nativeCurveFrame,
 					cv?.[point.canvasIndex], cv?.[nextPoint.canvasIndex]);
 				if (input) {
-					const arc = this.player.guideArcMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
+					const scratch = this.player.guideArcMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
 					const key = !input.dynamic && guideArcCacheKey(input, easeType, stride, dx, y2-y1, width, color1, color2);
 					const ox=key?x1:0, oy=key?y1:0;
-					if ((key && guideArcCache.has(key)) ||
-						buildGuideArcMesh(arc, table, stride, x1-ox, y1-oy, x2-ox, y2-oy, width, input)) {
+					const arc = key ? (guideArcCache.has(key) ? scratch :
+						getStaticGuideArc(this.player, scratch, table, easeType, stride, dx, y2-y1, width, input)) :
+						(buildGuideArcMesh(scratch, table, stride, x1-ox, y1-oy, x2-ox, y2-oy, width, input) ? scratch : null);
+					if (arc) {
 						if (activeRadius === undefined) { ctx.save(); ctx.globalAlpha = fadeAlpha; }
-						const painted = paintGuideArc(ctx, this.player.canvas, arc, color1, color2, key, ox, oy);
+						const canvas = this.player.canvas;
+						const compactTiles = !this.player.exportMode && canvas.width * canvas.height >= GUIDE_ARC_COMPACT_MIN_PIXELS;
+						const painted = paintGuideArc(ctx, canvas, arc, color1, color2, key, ox, oy, compactTiles);
 						if (activeRadius === undefined) ctx.restore();
 						if (painted) return;
 					}
