@@ -652,6 +652,13 @@
 		return length < 2 ? 2 : 1;
 	}
 
+	// 纵向画面定位使用原版流速系数；Hold 深度历史沿用旧系数。
+	function visualFloorSpeed(player){
+		if(!Number.isFinite(player.speed))return player.realSpeed;
+		const f=nativeF32;
+		return f(f(f(f(f(player.speed)-1)/9)*7)+6)/CAMERA_HEIGHT;
+	}
+
 	function nativeCurveFrame(state, canvas, sliderSpeed, renderedSpeed, cameraScale, camX) {
 		const f = nativeF32;
 		const sensorAspect = f(nativeFullscreenAspect.get(canvas) ?? f(f(canvas.width) / f(canvas.height)));
@@ -795,6 +802,13 @@
 		return layer;
 	}
 
+	// 判定线柔边取自原版线纹理横向 Alpha，线帽沿用原画法。
+	const GUIDE_ARC_TRANSVERSE_ALPHA = [11, 25, 42, 61, 82, 103, 126, 149, 171, 191, 211, 228, 243, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 243, 228, 211, 192, 171, 149, 127, 104, 82, 61, 42, 25, 11];
+	function guideArcFeather(v) {
+		const k=Math.min(126,Math.max(0,v*127-.5)), i=Math.floor(k);
+		return (GUIDE_ARC_TRANSVERSE_ALPHA[i]+(GUIDE_ARC_TRANSVERSE_ALPHA[Math.min(i+1,126)]-GUIDE_ARC_TRANSVERSE_ALPHA[i])*(k-i))/255;
+	}
+
 	function paintGuideArc(ctx, canvas, mesh, color0, color1, cacheKey = null, ox = 0, oy = 0, compactTiles = true) {
 		const rasterize = compactTiles ? rasterGuideArcScanFast : rasterGuideArc;
 		if (typeof ctx.getTransform !== 'function' || typeof ctx.drawImage !== 'function') return false;
@@ -845,8 +859,8 @@
 		function triangle(...v) { list.push(v); }
 		for (let i = 1; i < num; i++) {
 			const j=i-1, ax=xs[j], ay=ys[j], bx=xs[i], by=ys[i], an=nxs[j], aq=nys[j], bn=nxs[i], bq=nys[i];
-			triangle(ax+an,ay+aq,j,bx+bn,by+bq,i,bx-bn,by-bq,i);
-			triangle(ax+an,ay+aq,j,bx-bn,by-bq,i,ax-an,ay-aq,j);
+			triangle(ax+an,ay+aq,j,bx+bn,by+bq,i,bx-bn,by-bq,i,1,1,0);
+			triangle(ax+an,ay+aq,j,bx-bn,by-bq,i,ax-an,ay-aq,j,1,0,0);
 		}
 		function cap(i, sign) {
 			const x=xs[i], y=ys[i], nx=sign*nxs[i], ny=sign*nys[i], tx=ny, ty=-nx, d=Math.SQRT1_2;
@@ -985,12 +999,12 @@
 		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
 		const samples=stage.samples, first=stage.first, final=stage.last;
 		first.fill(w,0,h); final.fill(-1,0,h);
-		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci) {
+		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci, va, vb, vc) {
 			ax += dx; ay += dy; bx += dx; by += dy; cx += dx; cy += dy;
 			let area = (bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
 			if (Math.abs(area) < 1e-8) return;
 			if (area < 0) {
-				const x = bx, y = by, i = bi; bx = cx; by = cy; bi = ci; cx = x; cy = y; ci = i;
+				const x = bx, y = by, i = bi; bx = cx; by = cy; bi = ci; cx = x; cy = y; ci = i; const sv=vb; vb=vc; vc=sv;
 				area = -area;
 			}
 			const bdx = bx-ax, bdy = by-ay, cdx = cx-ax, cdy = cy-ay;
@@ -1020,7 +1034,7 @@
 					if (a0 < -1e-8 || b0 < -1e-8 || c0 < -1e-8 ||
 						(Math.abs(a0)<=1e-8 && !edgeA) || (Math.abs(b0)<=1e-8 && !edgeB) || (Math.abs(c0)<=1e-8 && !edgeC)) continue;
 					const wa=a0*inv, wb=b0*inv, wc=c0*inv;
-					const a = Math.min(255, Math.max(0, Math.round(colors[ra+3]*wa+colors[rb+3]*wb+colors[rc+3]*wc)));
+					const a = Math.min(255, Math.max(0, Math.round((colors[ra+3]*wa+colors[rb+3]*wb+colors[rc+3]*wc) * (va === undefined ? 1 : guideArcFeather(va*wa+vb*wb+vc*wc)))));
 					if (!a) continue;
 					const loc=sampleBase+sx, old=samples[loc], opacity=a/255;
 					const red=(colors[ra]*wa+colors[rb]*wb+colors[rc]*wc)*opacity;
@@ -1110,12 +1124,12 @@
 		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
 		const samples=stage.samples, first=stage.first, final=stage.last;
 		first.fill(w,0,h); final.fill(-1,0,h);
-		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci) {
+		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci, va, vb, vc) {
 			ax += dx; ay += dy; bx += dx; by += dy; cx += dx; cy += dy;
 			let area = (bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
 			if (Math.abs(area) < 1e-8) return;
 			if (area < 0) {
-				const x = bx, y = by, i = bi; bx = cx; by = cy; bi = ci; cx = x; cy = y; ci = i;
+				const x = bx, y = by, i = bi; bx = cx; by = cy; bi = ci; cx = x; cy = y; ci = i; const sv=vb; vb=vc; vc=sv;
 				area = -area;
 			}
 			const bdx = bx-ax, bdy = by-ay, cdx = cx-ax, cdy = cy-ay;
@@ -1150,7 +1164,7 @@
 					if (a0 < -1e-8 || b0 < -1e-8 || c0 < -1e-8 ||
 						(Math.abs(a0)<=1e-8 && !edgeA) || (Math.abs(b0)<=1e-8 && !edgeB) || (Math.abs(c0)<=1e-8 && !edgeC)) continue;
 					const wa=a0*inv, wb=b0*inv, wc=c0*inv;
-					const a = Math.min(255, Math.max(0, Math.round(channela0*wa+channela1*wb+channela2*wc)));
+					const a = Math.min(255, Math.max(0, Math.round((channela0*wa+channela1*wb+channela2*wc) * (va === undefined ? 1 : guideArcFeather(va*wa+vb*wb+vc*wc)))));
 					if (!a) continue;
 					const loc=sampleBase+sx, old=samples[loc], opacity=a/255;
 					const red=(channelr0*wa+channelr1*wb+channelr2*wc)*opacity;
@@ -4227,7 +4241,7 @@
 			lineFrame.topCull = -cvs.height * 1.5;
 			lineFrame.fieldWidth = getPlayfieldWidth(cvs);
 			lineFrame.sceneScale = getSceneScale(cvs);
-			lineFrame.speed = this.realSpeed;
+			lineFrame.speed = visualFloorSpeed(this);
 			lineFrame.lastRearDepthOrder = -1;
 			lineFrame.rejectable = Number.isFinite(lineFrame.topCull) && lineFrame.height > 0
 				&& Number.isFinite(lineFrame.sceneScale) && lineFrame.sceneScale > 0
@@ -8499,7 +8513,7 @@
 			// 中间值仅供当前帧使用，并保留浮点乘法顺序。
 			const fieldWidth = frameGeometry?.fieldWidth ?? getPlayfieldWidth(cvs);
 			const sceneScale = frameGeometry?.sceneScale ?? getSceneScale(cvs);
-			const speed = frameGeometry?.speed ?? this.player.realSpeed;
+			const speed = frameGeometry?.speed ?? visualFloorSpeed(this.player);
 			const height = frameGeometry?.height ?? cvs.height;
 			const topCull = frameGeometry?.topCull ?? -cvs.height * 1.5;
 			// 重置活跃数量，复用对象池
@@ -9153,7 +9167,7 @@
 			const cvs = this.player.canvas;
 			const width = getPlayfieldWidth(cvs);
 			const sceneScale = getSceneScale(cvs);
-			const speed = this.player.realSpeed;
+			const speed = visualFloorSpeed(this.player);
 			const x1 = point.xPosition * scale * width + canvas.x;
 			const x2 = nextPoint.xPosition * scale * width + nextCanvas.x;
 			const y1 = -(point.fp - canvas.fp) * cvs.height * sceneScale * speed * scale;
@@ -9189,7 +9203,7 @@
 			if (!canvasObj) return;
 
 			const width = scale * getPlayfieldWidth(cvs);
-			const height = cvs.height * getSceneScale(cvs) * this.player.realSpeed * scale;
+			const height = cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale;
 			const x1 = points[0].xPosition * width + canvasObj.x;
 			let x = x1;
 			let y = -(this.fp - canvasObj.fp) * height;
@@ -9479,7 +9493,7 @@
 				endFp = canvasObj.speedToFP(endTimeSeconds);
 			}
 
-			const endY = (canvasObj.fp - endFp) * cvs.height * getSceneScale(cvs) * this.player.realSpeed * scale;
+			const endY = (canvasObj.fp - endFp) * cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale;
 			return {
 				height: endY - y,
 				holdWidth: HOLD_STRIP_WORLD_WIDTH * getSceneUnit(cvs) * scale
@@ -9905,7 +9919,8 @@
 				const alpha = Math.min(1, 2 * (1 - progress));
 				const x = this.x + particle.xDirection * distance;
 				const y = particle.yDirection * distance;
-				const radius = Math.max(0.5, size * particle.diameter * pixelsPerUnit / 2);
+				const radius = size * particle.diameter * pixelsPerUnit / 2;
+				if (!(radius > 0)) continue;
 				if (tex) {
 					// 着色贴图保留自身 alpha，主题透明度只乘一次。
 					tinted ??= tintHitRegion(tex, 0, 0, 512, 512, raster, color);
