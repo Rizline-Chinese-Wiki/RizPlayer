@@ -275,8 +275,105 @@
 		return config.codec + ':' + bytes.join(',');
 	}
 
+	// 只核对实际 SPS 能否覆盖 MP4 的尺寸与帧率，不改码流，也不作为导出失败条件。
+	function getAvcLevelWarning(config, fps) {
+		try {
+			const raw = config?.description;
+			if (!raw || !Number.isFinite(fps) || fps <= 0) return null;
+			const avcc = ArrayBuffer.isView(raw)
+				? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+				: new Uint8Array(raw);
+			// avc1 的 SPS 位于 AVCDecoderConfigurationRecord。若有多个候选 SPS，
+			// 这里不猜 PPS 最终使用的是哪一个。
+			if (avcc.length < 12 || avcc[0] !== 1 || (avcc[5] & 31) !== 1) return null;
+			const length = (avcc[6] << 8) | avcc[7];
+			if (length < 5 || 8 + length >= avcc.length || (avcc[8] & 31) !== 7) return null;
+			const nal = avcc.subarray(8, 8 + length);
+			const rbsp = [];
+			for (let i = 1; i < nal.length; i++) {
+				if (i >= 3 && nal[i] === 3 && nal[i - 1] === 0 && nal[i - 2] === 0 && nal[i + 1] <= 3) continue;
+				rbsp.push(nal[i]);
+			}
+			let bit = 0;
+			const read = n => {
+				if (bit + n > rbsp.length * 8) throw new Error('Truncated SPS');
+				let value = 0;
+				while (n-- > 0) {
+					value = value * 2 + ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1);
+					bit++;
+				}
+				return value;
+			};
+			const ue = () => {
+				let zeros = 0;
+				while (!read(1)) if (++zeros > 30) throw new Error('Invalid SPS value');
+				return 2 ** zeros - 1 + read(zeros);
+			};
+			const se = () => {
+				const value = ue();
+				return value & 1 ? (value + 1) / 2 : -value / 2;
+			};
+			const profile = read(8), constraints = read(8), idc = read(8);
+			ue(); // seq_parameter_set_id
+			if ([44, 83, 86, 100, 110, 118, 122, 128, 134, 135, 138, 139, 144, 244].includes(profile)) {
+				const chroma = ue();
+				if (chroma > 3) return null;
+				if (chroma === 3) read(1);
+				ue(); ue(); read(1);
+				if (read(1)) {
+					for (let i = 0; i < (chroma === 3 ? 12 : 8); i++) {
+						if (!read(1)) continue;
+						let last = 8, next = 8;
+						for (let j = 0; j < (i < 6 ? 16 : 64); j++) {
+							if (next !== 0) next = (last + se()) & 255;
+							if (next !== 0) last = next;
+						}
+					}
+				}
+			} else if (![66, 77, 88].includes(profile)) {
+				return null;
+			}
+			ue(); // log2_max_frame_num_minus4
+			const poc = ue();
+			if (poc === 0) ue();
+			else if (poc === 1) {
+				read(1); se(); se();
+				const offsets = ue();
+				if (offsets > 255) return null;
+				for (let i = 0; i < offsets; i++) se();
+			} else if (poc !== 2) return null;
+			ue(); read(1); // max_num_ref_frames / gaps_in_frame_num_value_allowed_flag
+			const mbWidth = ue() + 1, mapHeight = ue() + 1;
+			const mbHeight = mapHeight * (2 - read(1)); // frame_mbs_only_flag
+			if (mbWidth > 4096 || mbHeight > 4096) return null;
+
+			// ITU-T H.264 Annex A, Table A-1: [level_idc, MaxMBPS, MaxFS]。
+			const levels = [
+				[10, 1485, 99], [11, 3000, 396], [12, 6000, 396], [13, 11880, 396],
+				[20, 11880, 396], [21, 19800, 792], [22, 20250, 1620], [30, 40500, 1620],
+				[31, 108000, 3600], [32, 216000, 5120], [40, 245760, 8192], [41, 245760, 8192],
+				[42, 522240, 8704], [50, 589824, 22080], [51, 983040, 36864], [52, 2073600, 36864],
+				[60, 4177920, 139264], [61, 8355840, 139264], [62, 16711680, 139264]
+			];
+			const is1b = idc === 9 || idc === 11 && (constraints & 16) && [66, 77, 88].includes(profile);
+			const declared = levels.find(level => level[0] === (is1b ? 10 : idc));
+			if (!declared) return null;
+			const mbPerFrame = mbWidth * mbHeight;
+			const fits = ([, maxRate, maxSize]) => mbPerFrame * fps <= maxRate &&
+				mbPerFrame <= maxSize && Math.max(mbWidth, mbHeight) ** 2 <= 8 * maxSize;
+			if (fits(declared)) return null;
+			const needed = levels.find(fits);
+			if (!needed) return null;
+			const label = value => (value / 10).toFixed(1);
+			return { actual: is1b ? '1b' : label(idc), required: label(needed[0]) };
+		} catch (_) {
+			// 诊断不影响保存；不识别或不完整的参数不推断播放能力。
+			return null;
+		}
+	}
+
 	function createCfrVerifier(fps, totalFrames, vp9Config = null) {
-		let index = 0, decoderIdentity = null;
+		let index = 0, decoderIdentity = null, avcLevelWarning = null;
 		return {
 			write(muxer, chunk, meta) {
 				const { timestamp, duration } = videoFrameTiming(index, fps);
@@ -293,6 +390,7 @@
 				if (identity && decoderIdentity && identity !== decoderIdentity) {
 					throw incompatibleCfr('编码器在视频中途切换了视频参数。');
 				}
+				if (!vp9Config && !decoderIdentity && identity) avcLevelWarning = getAvcLevelWarning(cfg, fps);
 				decoderIdentity ||= identity;
 				if (index === 0 && chunk.type !== 'key') throw incompatibleCfr('首帧不是关键帧。');
 				if (chunk.duration !== duration) {
@@ -308,6 +406,7 @@
 				if (index !== totalFrames || !decoderIdentity) {
 					throw incompatibleCfr('期望 ' + totalFrames + ' 帧，收到 ' + index + ' 帧，或缺少视频编码参数。');
 				}
+				return avcLevelWarning;
 			}
 		};
 	}
@@ -509,6 +608,7 @@
 			${videoFrameTiming.toString()}
 			${incompatibleCfr.toString()}
 			${avcDecoderIdentity.toString()}
+			${getAvcLevelWarning.toString()}
 			${createCfrVerifier.toString()}
 			${makeWorkerCredit.toString()}
 			let cfr = null, videoFailure = null;
@@ -740,7 +840,7 @@
 					try {
 						await encoder.flush();
 						if (videoFailure) throw videoFailure;
-						cfr.finish();
+						const avcLevelWarning = cfr.finish();
 						encoder.close();
 						if (audioEncoder) {
 							try {
@@ -752,7 +852,7 @@
 						muxer.finalize();
 
 						const buffer = muxer.target.buffer;
-						self.postMessage({ type: 'done', buffer: buffer }, [buffer]);
+						self.postMessage({ type: 'done', buffer: buffer, avcLevelWarning }, [buffer]);
 					} catch (e) {
 						self.postMessage({ type: 'error', error: e.message });
 					}
@@ -1413,6 +1513,7 @@
 							<h3 class="rizplayer-export-completion-title" tabindex="-1">导出完成</h3>
 							<p class="rizplayer-export-completion-name"></p>
 							<p class="rizplayer-export-completion-tip" role="status"></p>
+							<p class="rizplayer-export-completion-tip rizplayer-export-avc-level-warning" hidden></p>
 							<video class="rizplayer-export-completion-video" aria-label="导出视频预览" controls playsinline preload="auto" hidden></video>
 						</section>
 						<div class="rizplayer-export-settings">
@@ -1462,6 +1563,10 @@
 									<option value="avc">H.264 MP4（兼容优先）</option>
 									<option value="vp9">VP9 MP4（高帧率，兼容性较低）</option>
 								</select>
+							</div>
+							<div class="rizplayer-export-vp9-compat" hidden>
+								<p class="rizplayer-export-vp9-compat-note" role="status">高分辨率或高帧率的 VP9 在部分设备上回放会卡，即使文件帧率正常。</p>
+								<button type="button" class="rizplayer-btn rizplayer-export-vp9-compat-apply">改用 1080p 档／最高 60 FPS</button>
 							</div>
 							<div class="rizplayer-export-row rizplayer-export-custom" style="display:none">
 								<label>自定义宽高比</label>
@@ -1703,6 +1808,18 @@
 			videoCodecOption.value = this.videoCodec;
 			videoCodecOption.addEventListener('change', (e) => {
 				this.videoCodec = e.target.value === 'vp9' ? 'vp9' : 'avc';
+				this.updateExportInfo(dialog);
+			});
+			dialog.querySelector('.rizplayer-export-vp9-compat-apply').addEventListener('click', () => {
+				if (this.isExporting || this._pickingExportFile ||
+					!this.getVp9PlaybackAdvice(this.getValidExportFrame()).offer) return;
+				this.resolution = '1080p';
+				this.fps = Math.min(this.fps, 60);
+				dialog.querySelector('.rizplayer-export-resolution').value = this.resolution;
+				const fpsSelect = dialog.querySelector('.rizplayer-export-fps');
+				fpsSelect.value = String(this.fps);
+				this.updateExportInfo(dialog);
+				fpsSelect.focus({ preventScroll: true });
 			});
 
 		// 选择速度档或画质档。
@@ -1799,9 +1916,19 @@
 				duration: active ? totalFrames / fps : bodyDuration };
 		}
 
-		/**
-		 * 更新导出尺寸、码率和时长提示。
-		 */
+		getValidExportFrame() {
+			try { return this.getExportDimensions(); }
+			catch (_) { return null; }
+		}
+
+		getVp9PlaybackAdvice(frame) {
+			const visible = this.videoCodec === 'vp9' && !!frame &&
+				(this.resolution !== '1080p' || this.fps > 60 ||
+				Math.max(frame.width, frame.height) > 1920 || frame.width * frame.height > 1920 * 1440);
+			return { visible, offer: visible && (this.resolution !== '1080p' || this.fps > 60) };
+		}
+
+		/** 更新导出尺寸、码率和时长提示。 */
 	updateExportInfo(dialog) {
 			let frame, message = '';
 			try {
@@ -1809,6 +1936,12 @@
 				if (frame.exactAspect === false) message = '已取接近此比例的偶数尺寸，以便编码。';
 			} catch (error) {
 				message = error.message;
+			}
+			const compatibility = dialog.querySelector('.rizplayer-export-vp9-compat');
+			if (compatibility) {
+				const { visible, offer } = this.getVp9PlaybackAdvice(frame);
+				compatibility.hidden = !visible;
+				compatibility.querySelector('.rizplayer-export-vp9-compat-apply').hidden = !offer;
 			}
 			const status = dialog.querySelector('.rizplayer-export-ratio-status');
 			status.textContent = message;
@@ -1928,6 +2061,7 @@
 			}
 
 			this.isExporting = true;
+			this._exportAvcLevelWarning = null;
 			this.abortController = new AbortController();
 			this.saveFileHandle = saveFileHandle; // 供封装结束后的保存流程使用。
 
@@ -2183,6 +2317,7 @@
 					for (const [control, disabled] of formState) control.disabled = disabled;
 					this.saveFileHandle = null;
 					this.isExporting = false;
+					this._exportAvcLevelWarning = null;
 				}
 			}
 		}
@@ -2420,6 +2555,7 @@
 							audioDegraded = true;
 							console.warn('[RizPlayer导出] 音频编码不可用，导出将不包含音频');
 						} else if (type === 'done') {
+							this._exportAvcLevelWarning = e.data.avcLevelWarning;
 							settle(null, e.data.buffer);
 						} else if (type === 'error') {
 							settle(e.data.code === 'avc-config-unsupported' ? avcUnsupportedError(e.data.error) : new Error(e.data.error));
@@ -2661,7 +2797,7 @@
 						// 进入前先让等待中的取消事件有机会执行。
 						await yieldTask();
 						waits.check();
-						cfr.finish();
+						this._exportAvcLevelWarning = cfr.finish();
 						muxer.finalize();
 
 						this._lastRenderMs = renderMs;
@@ -2888,7 +3024,7 @@
 			closeEncoderQuietly(encoder);
 			encoder = null;
 			this.updateProgress(98, '正在生成文件...');
-			cfr.finish();
+			this._exportAvcLevelWarning = cfr.finish();
 			muxer.finalize();
 			this._lastRenderMs = renderMs;
 			return muxer.target.buffer;
@@ -3163,7 +3299,7 @@
 
 			// 完成封装。
 			this.updateProgress(95, '正在完成文件...');
-			cfr.finish();
+			this._exportAvcLevelWarning = cfr.finish();
 			muxer.finalize();
 
 			// 关闭写入流。
@@ -3443,6 +3579,12 @@
 			dialog.querySelector('.rizplayer-export-completion-tip').textContent = output.handle
 				? '视频已保存到你选择的位置。'
 				: '已交给浏览器下载。请在浏览器的「下载内容」或设备的「下载」文件夹里打开。';
+			const avcWarning = dialog.querySelector('.rizplayer-export-avc-level-warning');
+			const avcLevel = this._exportAvcLevelWarning;
+			avcWarning.hidden = !avcLevel;
+			avcWarning.textContent = avcLevel
+				? `H.264 兼容性提醒：编码器标记为 Level ${avcLevel.actual}，按此分辨率和帧率至少需要 Level ${avcLevel.required}。部分播放器可能无法流畅播放；遇到问题可尝试降低帧率或分辨率。`
+				: '';
 			dialog.querySelector('.rizplayer-export-completion-title').focus({ preventScroll: true });
 		}
 
