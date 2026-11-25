@@ -4037,13 +4037,17 @@
 
 		shouldPaintPreviewFrame(timestamp) {
 			if (!Number.isFinite(timestamp) || this.exportMode) return true;
-			const interval = 1000 / (this.previewFpsCap || (this.isCoarseInputDevice() ? 60 : 120));
+			const cap = this.previewFpsCap || (this.isCoarseInputDevice() ? 60 : 120);
+			const interval = 1000 / cap;
+			// 60 Hz 浏览器的回调时间会略早于限速时钟；避免有空帧却跳到 33ms。
+			// 只放宽 60 帧回调的早到容差，仍按原相位推进，不提高帧率上限。
+			const epsilon = cap === 60 ? 1.20 : PREVIEW_FRAME_EPSILON_MS;
 			let next = this._previewNextPaintAt;
 			if (next == null || timestamp + interval * 2 < next) next = timestamp;
-			if (timestamp + PREVIEW_FRAME_EPSILON_MS < next) return false;
+			if (timestamp + epsilon < next) return false;
 			// 保留相位余量，144Hz 上限 120 帧不会退成每隔一帧。
 			this._previewNextPaintAt = next +
-				(1 + Math.max(0, Math.floor((timestamp + PREVIEW_FRAME_EPSILON_MS - next) / interval))) * interval;
+				(1 + Math.max(0, Math.floor((timestamp + epsilon - next) / interval))) * interval;
 			return true;
 		}
 
