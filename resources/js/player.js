@@ -1759,6 +1759,25 @@
 		return f((t - f(key.time)) / f(key.value) / bpm * 60 + f(key.floorPosition));
 	}
 
+	function watchHoldJudgeProfile(chart, base) {
+		const [ordinary, challenge] = (watchJudgeWindows[base] || watchJudgeWindows.fallback).map(nativeF32);
+		const intervals = (chart.challengeTimes || []).map(c => [nativeF32(c.start), nativeF32(c.end)]);
+		return { ordinary, challenge, intervals };
+	}
+
+	function watchShortHoldThreshold(chart, profile, head, tail) {
+		const { ordinary, challenge, intervals } = profile;
+		const f = nativeF32;
+		const headTime = watchJudgeRealTime(head, chart.bpmShifts, chart.bPM);
+		const tailTime = watchJudgeRealTime(tail, chart.bpmShifts, chart.bPM);
+		if (!Number.isFinite(headTime) || !Number.isFinite(tailTime) || f(headTime + challenge) < tailTime) return -Infinity;
+		const headTick = f(head);
+		// 挑战区间按 Hold 头部的 (起点, 终点] 判定。
+		const threshold = f(headTime + (intervals.some(([start, end]) =>
+			headTick > start && headTick <= end) ? challenge : ordinary));
+		return threshold >= tailTime && Number.isFinite(threshold) ? threshold : -Infinity;
+	}
+
 	const watchOutroMusicGain = elapsed => elapsed <= 1.5 ? (2.5 - Math.max(0, elapsed)) / 2.5 : 0;
 	const WATCH_HUD_REVEAL_DURATION = 1, WATCH_HUD_REVEAL_LEAD = .2;
 	const WATCH_CIRCLE_URL = '/extensions/RizPlayer/resources/textures/WatchCircle-apk280.png?v=7793704f';
@@ -3870,6 +3889,8 @@
 				this.canvasInstances.push(new CanvasObject(this, i));
 			}
 
+			const { base } = this.parseDiff(this.normalDiffs?.[this.currentDiffIndex]);
+			const holdProfile = watchHoldJudgeProfile(this.chart, base);
 			// 创建判定线实例与音符
 			for (let i = 0; i < this.chart.lines.length; i++) {
 				const lineInfo = this.chart.lines[i];
@@ -3882,7 +3903,7 @@
 					for (let j = 0; j < lineInfo.notes.length; j++) {
 						const note = lineInfo.notes[j];
 						if (!isPlayableNoteType(note?.type)) continue;
-						const instance = new NoteObject(this, j, note, lineInfo, this.noteInstances.length);
+						const instance = new NoteObject(this, j, note, lineInfo, this.noteInstances.length, holdProfile);
 						this.noteInstances.push(instance);
 						if (instance.nativeNoteOwner.moving) this._hasMovingNoteDepth = true;
 					}
@@ -3913,13 +3934,7 @@
 					note.isPlayHit = true;
 
 					// 长按音符另行检查尾部是否也已命中
-					if (note.info.type === 2 && note.otherInfo[0] !== undefined) {
-						if (tick >= note.otherInfo[0]) {
-							note.isTailHit = true;
-						} else {
-							note.isTailHit = false;
-						}
-					}
+					if (note.info.type === 2) note.isTailHit = note.isHoldTailDue(tick, time);
 				} else {
 					// 音符尚未命中
 					note.isHit = false;
@@ -4074,7 +4089,7 @@
 			for (const note of this.noteInstances) {
 				if (tick < note.activationTick) continue;
 				if ((!note.isHit && !note.isPlayHit && tick >= note.info.time) ||
-					(note.info.type === 2 && !note.isTailHit && note.otherInfo[0] !== undefined && tick >= note.otherInfo[0])) {
+					(note.info.type === 2 && !note.isTailHit && note.isHoldTailDue(tick, time))) {
 					due.push(note);
 				}
 			}
@@ -4097,7 +4112,7 @@
 				for (const note of due) {
 					const headScale = note.info.type === 2 ? note.getHoldHeadScale(tick, time) : 1;
 					note.rememberNativeHoldDepth(tick, depthScene, previousDepth, headScale);
-					note.prepare(tick, scale, headScale);
+					note.prepare(tick, scale, headScale, false, time);
 				}
 			} finally {
 				due.length = 0;
@@ -4314,7 +4329,7 @@
 			for (const note of this.noteInstances) {
 				const headScale = note.info.type === 2 ? note.getHoldHeadScale(tick, timeSeconds) : 1;
 				note.rememberNativeHoldDepth(tick, scene, previous, headScale);
-				note.prepare(tick, zoom, headScale, suppressJudgement);
+				note.prepare(tick, zoom, headScale, suppressJudgement, timeSeconds);
 				if (!note.frameVisible) continue;
 				const owner = note.nativeNoteOwner;
 				const local = owner.moving ? (note.nativeHoldLocalDepth ?? nativeMovingNoteLocalDepth(note.info.type, scene, zoom))
@@ -5040,10 +5055,10 @@
 			ctx.restore();
 		}
 
-		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick) {
+		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick, sprayTime) {
 			if (this._watchPhase && !this.exportMode) return;
 			const time = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
-			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey, sprayTick));
+			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey, sprayTick, sprayTime));
 		}
 
 		setHitFxQuality(value) {
@@ -7030,8 +7045,7 @@
 			const { base } = this.parseDiff(this.normalDiffs?.[this.currentDiffIndex]);
 			const cached = this._watchOutroNoteEnds;
 			if (cached?.chart === chart && cached?.lines === chart?.lines && cached?.base === base) return cached;
-			const [ordinary, challenge] = (watchJudgeWindows[base] || watchJudgeWindows.fallback).map(Math.fround);
-			const intervals = (chart?.challengeTimes || []).map(c => [Math.fround(c.start), Math.fround(c.end)]);
+			const profile = watchHoldJudgeProfile(chart || {}, base);
 			let lastTick = -Infinity, shortHoldThreshold = -Infinity;
 			for (const line of chart?.lines || []) {
 				for (const note of line?.notes || []) {
@@ -7039,15 +7053,7 @@
 					const tail = note.type === 2 ? note.otherInformations?.[0] : null;
 					lastTick = Math.max(lastTick, note.time, Number.isFinite(tail) ? tail : -Infinity);
 					if (!Number.isFinite(tail)) continue;
-					const headTime = watchJudgeRealTime(note.time, chart.bpmShifts, chart.bPM);
-					const tailTime = watchJudgeRealTime(tail, chart.bpmShifts, chart.bPM);
-					if (!Number.isFinite(headTime) || !Number.isFinite(tailTime) ||
-						Math.fround(headTime + challenge) < tailTime) continue;
-					const headTick = Math.fround(note.time);
-					// 判定按长条头部的 (起点, 终点] 判断，不复用画面主题的区间。
-					const threshold = Math.fround(headTime + (intervals.some(([start, end]) =>
-						headTick > start && headTick <= end) ? challenge : ordinary));
-					if (threshold >= tailTime && Number.isFinite(threshold)) shortHoldThreshold = Math.max(shortHoldThreshold, threshold);
+					shortHoldThreshold = Math.max(shortHoldThreshold, watchShortHoldThreshold(chart, profile, note.time, tail));
 				}
 			}
 			const shortHoldEnd = Number.isFinite(shortHoldThreshold) ? firstWatchTimePastJudgeThreshold(shortHoldThreshold) : -Infinity;
@@ -9104,7 +9110,7 @@
 	// ============================================================
 
 	class NoteObject {
-		constructor(player, index, info, lineInfo, emissionIndex = index) {
+		constructor(player, index, info, lineInfo, emissionIndex = index, holdProfile) {
 			this.player = player;
 			this.index = index;
 			this.emissionIndex = emissionIndex;
@@ -9120,18 +9126,36 @@
 			this.isPlayHit = false;
 			this.isBad = false;
 			this.isTailHit = false; // 长按尾部命中标记
+			if (this.holdTailSeconds !== null && holdProfile) {
+				const gate = watchShortHoldThreshold(player.chart, holdProfile, info.time, this.otherInfo[0]);
+				if (Number.isFinite(gate)) {
+					this.shortHoldTailEffectTime = firstWatchTimePastJudgeThreshold(gate);
+					const dueTick = secondsToTick(this.shortHoldTailEffectTime, player.chart.bpmShifts, player.chart.bPM);
+					this.shortHoldTailEffectLateTick = Math.max(this.otherInfo[0], dueTick) + .5;
+				}
+			}
 
 			// 查找该音符时间点对应的判定线关键点
 			this.foundPoints = this.findPoints(info.time);
 			this.nativeNoteOwner = nativeNoteOwner(this.points, info.time);
 			this.nativeHoldLocalDepth = null;
+			const segment = this.nativeNoteOwner.segmentIndex;
+			const terminal = this.points[segment + 1];
+			// 跨画布的末点仍属于最后一段；原版 floor 与起点画布配对。
+			const terminalFloor = this.nativeNoteOwner.moving && terminal === this.points.at(-1) &&
+				terminal === this.foundPoints[0] && nativeF32(info.time) === nativeF32(terminal.time) &&
+				Number.isFinite(info.floorPosition) && player.canvasInstances[this.points[segment].canvasIndex] &&
+				player.canvasInstances[terminal.canvasIndex] ? nativeF32(info.floorPosition) : null;
+			if (terminalFloor !== null) this.foundPoints = [this.points[segment], terminal];
 
 			// 计算 floor 位置
 			const canvasObj = player.canvasInstances[this.foundPoints[0]?.canvasIndex];
 			this.activationTick = Number.isFinite(canvasObj?.activationTick)
 				? canvasObj.activationTick
 				: -Infinity;
-			if (canvasObj) {
+			if (terminalFloor !== null) {
+				this.fp = terminalFloor;
+			} else if (canvasObj) {
 				const timeSeconds = tickToSeconds(info.time, player.chart.bpmShifts, player.chart.bPM);
 				this.fp = canvasObj.speedToFP(timeSeconds);
 			} else {
@@ -9179,7 +9203,12 @@
 			return Number.isFinite(x) ? x : fallbackX;
 		}
 
-		prepare(tick, scale, headScale = this.getHoldHeadScale(tick), suppressJudgement = false) {
+		isHoldTailDue(tick, time) {
+			return this.shortHoldTailEffectTime === undefined
+				? tick >= this.otherInfo[0] : time >= this.shortHoldTailEffectTime;
+		}
+
+		prepare(tick, scale, headScale = this.getHoldHeadScale(tick), suppressJudgement = false, timeSeconds) {
 			this.frameVisible = false;
 
 			// 原版 CanvasMove 直到首个移动事件才出现。
@@ -9191,8 +9220,12 @@
 			const isHold = this.info.type === 2;
 			if (!isHold && this.isHit) return;
 
-			// 尾端过渡只保留仍有画面面积的 Hold 头；条身仍按原有尾端条件剔除。
-			if (this.info.type === 2 && !(headScale > 0)) return;
+			const shortTail = isHold && this.shortHoldTailEffectTime !== undefined;
+			const now = shortTail
+				? (timeSeconds ?? tickToSeconds(tick, this.player.chart.bpmShifts, this.player.chart.bPM)) : timeSeconds;
+			const tailDue = !suppressJudgement && isHold && !this.isTailHit && this.isHoldTailDue(tick, now);
+			// 画面仍按原谱尾点收缩；延迟的尾判定不依赖头部是否还可见。
+			if (isHold && !(headScale > 0) && !(shortTail && tailDue)) return;
 
 			const cvs = this.player.canvas;
 
@@ -9244,7 +9277,7 @@
 			const canEmitHit = !suppressJudgement &&
 				(this.info.type !== 2 || !(tick >= this.otherInfo[0] + .5));
 			// 处理命中状态
-			if (canEmitHit && !this.isHit && !this.isPlayHit && tick >= this.info.time) {
+			if (canEmitHit && (!isHold || headScale > 0) && !this.isHit && !this.isPlayHit && tick >= this.info.time) {
 				this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, this.isBad, this.info.time, this.emissionIndex * 2);
 				if (!this.isBad) {
 					this.player.playHitSound(this.info.type);
@@ -9252,14 +9285,17 @@
 				this.isPlayHit = true;
 			}
 
-			// 处理 Hold 尾部命中特效 (只有画面，无打击音)
-			if (canEmitHit && this.info.type === 2 && !this.isTailHit) {
-				const endTime = this.otherInfo[0];
-				if (endTime !== undefined && tick >= endTime) {
-					this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, false, this.info.time, this.emissionIndex * 2 + 1, endTime);
-					this.isTailHit = true;
+			// 尾判定不播放音效。短 Hold 以判定门槛而非条身尾点为特效起点。
+			if (tailDue && (shortTail || canEmitHit)) {
+				const fresh = !shortTail || tick < this.shortHoldTailEffectLateTick ||
+					now < this.shortHoldTailEffectTime + .05;
+				if (fresh) {
+					this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, false, this.info.time,
+						this.emissionIndex * 2 + 1, this.otherInfo[0], this.shortHoldTailEffectTime);
 				}
+				this.isTailHit = true;
 			}
+			if (isHold && !(headScale > 0)) return;
 
 			if (tick >= this.info.time) {
 				if (!suppressJudgement) this.isHit = true;
@@ -9806,7 +9842,7 @@
 	const BAD_HITFX_COLOR = { r: 82, g: 82, b: 82, a: 255 };
 
 	class HitEffect {
-		constructor(player, x, time, tick, isBad, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick) {
+		constructor(player, x, time, tick, isBad, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick, sprayTime) {
 			this.player = player;
 			this.x = x;
 			this.hitBackingCanvas = player.canvas;
@@ -9827,7 +9863,7 @@
 				this.perfectSpray = createPerfectSprayParticles(judgementTick, emissionKey);
 				// 预览仍用实际判定回调；逐帧导出用谱面头/尾时刻，避免帧率改变上喷的相位。
 				this.perfectSprayStartTime = player.exportMode
-					? tickToSeconds(sprayTick, player.chart.bpmShifts, player.chart.bPM)
+					? (sprayTime ?? tickToSeconds(sprayTick, player.chart.bpmShifts, player.chart.bPM))
 					: time;
 			}
 		}

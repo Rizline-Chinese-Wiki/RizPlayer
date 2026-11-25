@@ -2334,7 +2334,7 @@
 				// Hold 头尾独立：跨过起点的尾判定仍正常触发。
 				const tailTick = note.otherInfo[0];
 				if (note.info.type === 2 && Number.isFinite(tailTick) &&
-					tickToSeconds(tailTick, bpmShifts, baseBPM) < exportStart) {
+					(note.shortHoldTailEffectTime ?? tickToSeconds(tailTick, bpmShifts, baseBPM)) < exportStart) {
 					note.isTailHit = true;
 				}
 			}
