@@ -9362,36 +9362,50 @@
 	const PERFECT_SPRAY_RATE = 100;
 	const PERFECT_SPRAY_COUNT = 5;
 	const PERFECT_SPRAY_SCALE = 1.55;
-	const PERFECT_TRAVEL_SAMPLES = 100;
-
-	// sharedassets5 的粒子 157：加权速度曲线只积分一次。
-	function createPerfectTravelTable() {
-		const table = new Float64Array(PERFECT_TRAVEL_SAMPLES + 1);
-		const outWeight = 0.078651674;
-		const outValue = 1 - 9.493332863 * outWeight;
-		const inValue = 0.104364902;
-		let previousSpeed = 1;
-		for (let i = 1; i <= PERFECT_TRAVEL_SAMPLES; i++) {
-			const progress = i / PERFECT_TRAVEL_SAMPLES;
-			let low = 0;
-			let high = 1;
-			for (let iteration = 0; iteration < 16; iteration++) {
-				const param = (low + high) / 2;
-				const x = 3 * (1 - param) ** 2 * param * outWeight + param ** 3;
-				if (x < progress) low = param;
-				else high = param;
-			}
-			const param = (low + high) / 2;
-			const inverse = 1 - param;
-			const speed = inverse ** 3 + 3 * inverse ** 2 * param * outValue
-				+ 3 * inverse * param ** 2 * inValue;
-			table[i] = table[i - 1] + (previousSpeed + speed) / (2 * PERFECT_TRAVEL_SAMPLES);
-			previousSpeed = speed;
+	// 加权速度倍率：先由曲线的时间分量求参数，再读取速度分量。
+	function perfectSpeedModifier(progress) {
+		if (progress <= 0) return 1;
+		if (progress >= 1) return 0;
+		const outWeight = 0.07865167409181595;
+		const outValue = 1 - 9.493332862854004 * outWeight;
+		const inValue = 0.10436490178108215;
+		let low = 0;
+		let high = 1;
+		for (let i = 0; i < 24; i++) {
+			const p = (low + high) / 2;
+			if (3 * (1 - p) ** 2 * p * outWeight + p ** 3 < progress) low = p;
+			else high = p;
 		}
-		return table;
+		const p = (low + high) / 2;
+		const q = 1 - p;
+		return q ** 3 + 3 * q * q * p * outValue + 3 * q * p * p * inValue;
 	}
 
-	const perfectTravel = createPerfectTravelTable();
+	// 用命中时刻为基准的固定 60 Hz 模拟；预览和导出只读取同一条轨迹。
+	// 首步只走出生后剩余的时间，每步都按步首年龄取速度。
+	const perfectFlightReference = Array.from({ length: PERFECT_SPRAY_COUNT }, (_, phase) => {
+		const step = HITFX_MOTION_FRAME;
+		const birth = (phase + 1) / PERFECT_SPRAY_RATE;
+		const first = (Math.floor(birth / step + HITFX_PARTICLE_TIME_EPSILON) + 1) * step - birth;
+		const offsets = new Float64Array(Math.ceil(PERFECT_PARTICLE_LIFETIME / step) + 2);
+		const speeds = new Float64Array(offsets.length - 1);
+		let age = 0;
+		for (let i = 0; i < speeds.length; i++) {
+			const nextAge = Math.min(PERFECT_PARTICLE_LIFETIME, first + i * step);
+			speeds[i] = perfectSpeedModifier(age / PERFECT_PARTICLE_LIFETIME);
+			offsets[i + 1] = offsets[i] + (nextAge - age) * speeds[i];
+			age = nextAge;
+		}
+		return { first, step, offsets, speeds };
+	});
+
+	function perfectSprayTravel(reference, age) {
+		if (age <= 0) return 0;
+		const { first, step, offsets, speeds } = reference;
+		const k = age < first ? 0 : 1 + Math.floor((age - first) / step);
+		const stepAge = k ? first + (k - 1) * step : 0;
+		return offsets[k] + (age - stepAge) * speeds[k];
+	}
 
 	// sharedassets5 粒子 #158 / sharedassets2 #365：按寿命归一化的两键 Hermite 阻力。
 	function baseParticleDrag(u) {
@@ -9501,6 +9515,7 @@
 					const angle = (86 + Math.random() * 8) * Math.PI / 180;
 					return {
 						delay: (i + 1) / PERFECT_SPRAY_RATE,
+						flight: perfectFlightReference[i],
 						xDirection: Math.cos(angle),
 						yDirection: -Math.sin(angle),
 						speed: 25 + Math.random() * 25,
@@ -9625,13 +9640,11 @@
 			ctx.save();
 			if (!tex) ctx.fillStyle = getRGBAString(color);
 			for (const particle of this.perfectSpray) {
-				const progress = (elapsed - particle.delay) / PERFECT_PARTICLE_LIFETIME;
+				const age = elapsed - particle.delay;
+				const progress = age / PERFECT_PARTICLE_LIFETIME;
 				if (progress < 0 || progress >= 1) continue;
-				const sample = progress * PERFECT_TRAVEL_SAMPLES;
-				const index = Math.floor(sample);
-				const travel = perfectTravel[index]
-					+ (sample - index) * (perfectTravel[index + 1] - perfectTravel[index]);
-				const distance = (particle.startRadius + particle.speed * PERFECT_PARTICLE_LIFETIME * travel) * pixelsPerUnit;
+				const travel = perfectSprayTravel(particle.flight, age);
+				const distance = (particle.startRadius + particle.speed * travel) * pixelsPerUnit;
 
 				// 粒子生命的前半段，大小和 alpha 都保持不变。
 				const sizeProgress = Math.max(0, (progress - 0.5004164) / (1 - 0.5004164));
