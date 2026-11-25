@@ -913,12 +913,13 @@
 		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(pixels * 4);
 		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
 		const layer=destination || (tile ? stage.tile : stage.canvas);
+		const dirtyKey = tile ? 'tileDirtyBounds' : 'canvasDirtyBounds';
 		if (layer.width < w || layer.height < h || layer.width * layer.height > (tile ? GUIDE_ARC_TILE_EDGE**2 : GUIDE_ARC_SINGLE_PIXELS) || destination) {
 			layer.width=w; layer.height=h;
+			if (!destination) stage[dirtyKey] = null;
 		}
 		const lctx=layer.getContext('2d');
 		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
-		const out=lctx.createImageData(w,h), data=out.data;
 		const samples=stage.samples, first=stage.first, final=stage.last;
 		first.fill(w,0,h); final.fill(-1,0,h);
 		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci) {
@@ -948,6 +949,8 @@
 				if (py >= acLo && py <= acHi && cdy) { s=ax+ay0*acSlope; lo=Math.min(lo,s); hi=Math.max(hi,s); }
 				if (py >= bcLo && py <= bcHi && u) { s=bx-(py-by)*bcSlope; lo=Math.min(lo,s); hi=Math.max(hi,s); }
 				const minX = Math.max(0, Math.ceil((lo-.250000001)*2)), maxX = Math.min(sw-1,Math.floor((hi-.249999999)*2));
+				const row=sy>>1, sampleBase=sy*sw;
+				let firstHit=-1,lastHit=-1;
 				for (let sx = minX; sx <= maxX; sx++) {
 					const px = sx*.5+.25;
 					const a0 = u*(px-bx) + bc*(py-by), b0 = v*(px-cx) + ca*(py-cy), c0 = q*(px-ax) + ab*ay0;
@@ -956,28 +959,46 @@
 					const wa=a0*inv, wb=b0*inv, wc=c0*inv;
 					const a = Math.min(255, Math.max(0, Math.round(colors[ra+3]*wa+colors[rb+3]*wb+colors[rc+3]*wc)));
 					if (!a) continue;
-					const loc=sy*sw+sx, old=samples[loc], retain=(255-a)/255, opacity=a/255;
-					const oa=a+Math.round((old>>>24)*retain);
-					const rr=Math.round((colors[ra]*wa+colors[rb]*wb+colors[rc]*wc)*opacity+(old&255)*retain);
-					const gg=Math.round((colors[ra+1]*wa+colors[rb+1]*wb+colors[rc+1]*wc)*opacity+((old>>>8)&255)*retain);
-					const bb=Math.round((colors[ra+2]*wa+colors[rb+2]*wb+colors[rc+2]*wc)*opacity+((old>>>16)&255)*retain);
-					samples[loc]=(oa<<24)|(bb<<16)|(gg<<8)|rr;
-					const row=sy>>1, col=sx>>1;
-					if (col<first[row]) first[row]=col;
-					if (col>final[row]) final[row]=col;
+					const loc=sampleBase+sx, old=samples[loc], opacity=a/255;
+					const red=(colors[ra]*wa+colors[rb]*wb+colors[rc]*wc)*opacity;
+					const green=(colors[ra+1]*wa+colors[rb+1]*wb+colors[rc+1]*wc)*opacity;
+					const blue=(colors[ra+2]*wa+colors[rb+2]*wb+colors[rc+2]*wc)*opacity;
+					if (old===0) {
+						samples[loc]=(a<<24)|(Math.round(blue)<<16)|(Math.round(green)<<8)|Math.round(red);
+					} else {
+						const retain=(255-a)/255;
+						const oa=a+Math.round((old>>>24)*retain);
+						const rr=Math.round(red+(old&255)*retain);
+						const gg=Math.round(green+((old>>>8)&255)*retain);
+						const bb=Math.round(blue+((old>>>16)&255)*retain);
+						samples[loc]=(oa<<24)|(bb<<16)|(gg<<8)|rr;
+					}
+					if (firstHit<0) firstHit=sx;
+					lastHit=sx;
+				}
+				if (firstHit>=0) {
+					const lo=firstHit>>1, hi=lastHit>>1;
+					if (lo<first[row]) first[row]=lo;
+					if (hi>final[row]) final[row]=hi;
 				}
 			}
 		}
 		for (const v of list) triangle(...v);
 		// 引导线通常只占包围盒里的很窄一带，扫描和清理实际命中的像素。
-		let nonempty=false;
-		for(let y=0; y<h; y++) {
-			for(let x=first[y],p=(y*w+x)*4; x<=final[y]; x++,p+=4) {
+		let left=w, right=-1, top=h, bottom=-1;
+		for (let y=0; y<h; y++) if (final[y]>=first[y]) {
+			left=Math.min(left,first[y]); right=Math.max(right,final[y]);
+			top=Math.min(top,y); bottom=y;
+		}
+		if (right<left) return null;
+		const width=right-left+1, height=bottom-top+1;
+		const out=lctx.createImageData(width,height), data=out.data;
+		for(let y=top; y<=bottom; y++) {
+			for(let x=first[y],p=((y-top)*width+x-left)*4; x<=final[y]; x++,p+=4) {
 				const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
 				samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
 				const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
 				if (!a) continue;
-				nonempty=true;
 				const f=255/a;
 				data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
 				data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
@@ -985,8 +1006,17 @@
 				data[p+3]=a/4;
 			}
 		}
-		if (nonempty) lctx.putImageData(out,0,0);
-		return nonempty ? layer : null;
+		if (!destination) {
+			// 同一画布可能复用给完全不同的线段，需清掉上一次留下的区域。
+			const previous=stage[dirtyKey];
+			if (previous && (previous[0]<left || previous[1]<top ||
+				previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
+				lctx.clearRect(...previous);
+			}
+			stage[dirtyKey]=[left,top,width,height];
+		}
+		lctx.putImageData(out,left,top);
+		return layer;
 	}
 
 	function getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2) {
