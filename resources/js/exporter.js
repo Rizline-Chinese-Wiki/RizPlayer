@@ -269,7 +269,7 @@
 		return config.codec + ':' + bytes.join(',');
 	}
 
-	function createCfrVerifier(fps, totalFrames) {
+	function createCfrVerifier(fps, totalFrames, vp9Config = null) {
 		let index = 0, decoderIdentity = null;
 		return {
 			write(muxer, chunk, meta) {
@@ -277,9 +277,15 @@
 				if (index >= totalFrames || chunk.timestamp !== timestamp || chunk.byteLength === 0) {
 					throw incompatibleCfr('第 ' + (index + 1) + ' 帧丢失、重复或顺序异常。');
 				}
-				const identity = avcDecoderIdentity(meta?.decoderConfig);
+				const cfg = meta?.decoderConfig;
+				if (vp9Config && cfg && (cfg.codec !== vp9Config.codec ||
+					(cfg.codedWidth && cfg.codedWidth !== vp9Config.width) ||
+					(cfg.codedHeight && cfg.codedHeight !== vp9Config.height))) {
+					throw incompatibleCfr('VP9 编码参数与所选配置不一致。');
+				}
+				const identity = vp9Config ? cfg?.codec : avcDecoderIdentity(cfg);
 				if (identity && decoderIdentity && identity !== decoderIdentity) {
-					throw incompatibleCfr('编码器在视频中途切换了 H.264 参数。');
+					throw incompatibleCfr('编码器在视频中途切换了视频参数。');
 				}
 				decoderIdentity ||= identity;
 				if (index === 0 && chunk.type !== 'key') throw incompatibleCfr('首帧不是关键帧。');
@@ -294,7 +300,7 @@
 			},
 			finish() {
 				if (index !== totalFrames || !decoderIdentity) {
-					throw incompatibleCfr('期望 ' + totalFrames + ' 帧，收到 ' + index + ' 帧，或缺少 H.264 参数。');
+					throw incompatibleCfr('期望 ' + totalFrames + ' 帧，收到 ' + index + ' 帧，或缺少视频编码参数。');
 				}
 			}
 		};
@@ -393,6 +399,22 @@
 			}
 		}
 		throw new Error(`当前设备无法编码 ${width}×${height} 的 H.264 视频（已尝试 Level 5.2~6.2）。请降低导出分辨率或帧率。`);
+	}
+
+	async function pickVp9Config(width, height, bitrate, fps) {
+		const samplesPerSecond = width * height * fps;
+		const level = samplesPerSecond <= 1800000000 && bitrate <= 240000000 ? '61' : '62';
+		if (width * height > 35651584 || samplesPerSecond > 3600000000 || bitrate > 480000000) {
+			throw new Error('当前参数超出 VP9 导出范围，请缩小尺寸、帧率或码率。');
+		}
+		const config = {
+			codec: 'vp09.00.' + level + '.08', width, height, bitrate, framerate: fps,
+			latencyMode: 'quality', hardwareAcceleration: 'no-preference'
+		};
+		if (!(await VideoEncoder.isConfigSupported(config)).supported) {
+			throw new Error('当前浏览器不支持 ' + width + '×' + height + ' / ' + fps + ' 帧的 VP9 编码。');
+		}
+		return config;
 	}
 
 	/**
@@ -1050,6 +1072,7 @@
 		this.artistName = '';
 		this.includeWatchTransitions = true;
 		this.applyPreviewDefaults();
+		this.videoCodec = 'avc';
 		this.encodePreference = 'speed'; // 速度档为 0.75 倍码率；画质档保留全码率。两档均不以 realtime 丢帧。
 		this.exportMethod = 'standard'; // standard 为标准导出，streaming 为流式导出。
 
@@ -1408,6 +1431,13 @@
 									</div>
 								</div>
 							</div>
+							<div class="rizplayer-export-row">
+								<label>视频编码</label>
+								<select class="rizplayer-export-video-codec" aria-label="视频编码">
+									<option value="avc">H.264 MP4（兼容优先）</option>
+									<option value="vp9">VP9 MP4（高帧率，兼容性较低）</option>
+								</select>
+							</div>
 							<div class="rizplayer-export-row rizplayer-export-custom" style="display:none">
 								<label>自定义宽高比</label>
 								<div style="display:flex;align-items:center;gap:.35em">
@@ -1644,6 +1674,12 @@
 				});
 			}
 
+		const videoCodecOption = dialog.querySelector('.rizplayer-export-video-codec');
+			videoCodecOption.value = this.videoCodec;
+			videoCodecOption.addEventListener('change', (e) => {
+				this.videoCodec = e.target.value === 'vp9' ? 'vp9' : 'avc';
+			});
+
 		// 选择速度档或画质档。
 		dialog.querySelector('.rizplayer-export-encode-pref').addEventListener('change', (e) => {
 			this.encodePreference = e.target.value;
@@ -1821,6 +1857,7 @@
 				?.querySelector('.rizplayer-export-top-progress')?.checked === true &&
 				typeof this.player.createExportSongProgressPainter === 'function';
 			const exportRatio = this.exportRatio;
+			const videoCodec = this.videoCodec === 'vp9' ? 'vp9' : 'avc';
 			const { start: exportStart, end: exportEnd } = this.getExportTimeRange();
 			const watchTimeline = this.getExportWatchTimeline(exportStart, exportEnd, dialog);
 			const exportDuration = watchTimeline.duration;
@@ -1834,7 +1871,8 @@
 				return;
 			}
 			// 先在用户点击的上下文中获取保存文件句柄。
-			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
+			const codecSuffix = videoCodec === 'vp9' ? '_vp9' : '';
+			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps${codecSuffix}.mp4`;
 			let saveFileHandle = null;
 
 			if (window.showSaveFilePicker) {
@@ -1902,10 +1940,12 @@
 			this.player.realSpeed = (215 / 32 + this.noteSpeed) * (10 / 129);
 
 			// 检查是否支持 Worker 编码。
-			const useWorker = supportsWorkerEncoding();
+			const useWorker = videoCodec === 'avc' && supportsWorkerEncoding();
 
 			try {
 			this.updateProgress(0, '正在初始化...');
+			const vp9Config = videoCodec === 'vp9' ? await createFallbackWaits(this.abortController.signal).run(
+				() => pickVp9Config(frame.width, frame.height, bitrate, this.fps)) : null;
 			if (this.player.prepareExportHitFx) {
 				await this.player.prepareExportHitFx(this.abortController.signal, hitFxQuality, watchTimeline);
 			}
@@ -2017,7 +2057,7 @@
 				// 流式模式通过 OPFS 逐块写盘。
 				const output = await this.encodeStreaming(
 					exportCanvas, exportCtx, width, height, bitrate,
-					totalFrames, exportStart, exportDuration, audioData
+					totalFrames, exportStart, exportDuration, audioData, vp9Config
 				);
 				// 流式路径已完成写入和临时文件清理，不保留 OPFS 文件用于预览。
 				this.player.hitSoundEvents = [];
@@ -2052,7 +2092,7 @@
 				// 回退到主线程编码。
 				resultBuffer = await this.encodeOnMainThread(
 					exportCanvas, exportCtx, width, height, bitrate,
-					totalFrames, exportStart, audioData
+					totalFrames, exportStart, audioData, vp9Config
 				);
 			}
 
@@ -2732,7 +2772,7 @@
 	/**
 	 * 主线程编码的回退路径。
 	 */
-	async encodeOnMainThread(exportCanvas, exportCtx, width, height, bitrate, totalFrames, exportStart, audioData) {
+	async encodeOnMainThread(exportCanvas, exportCtx, width, height, bitrate, totalFrames, exportStart, audioData, vp9Config = null) {
 		const waits = createFallbackWaits(this.abortController.signal);
 		const pacer = createFallbackPacer(waits);
 		const queueLimit = getEncoderQueueBound(width, height);
@@ -2746,20 +2786,20 @@
 			const aacConfig = audioData ? await waits.run(() => probeAacConfig(audioData.sampleRate, audioChannels)) : null;
 			const muxerConfig = {
 				target: new Mp4Muxer.ArrayBufferTarget(),
-				video: { codec: 'avc', width, height, frameRate: this.fps },
+				video: { codec: vp9Config ? 'vp9' : 'avc', width, height, frameRate: this.fps },
 				fastStart: 'in-memory'
 			};
 			if (aacConfig) {
 				muxerConfig.audio = { codec: 'aac', sampleRate: audioData.sampleRate, numberOfChannels: audioChannels };
 			}
 			const muxer = new Mp4Muxer.Muxer(muxerConfig);
-			const cfr = createCfrVerifier(this.fps, totalFrames);
+			const cfr = createCfrVerifier(this.fps, totalFrames, vp9Config);
 			encoder = new VideoEncoder({
 				output: (chunk, meta) => { try { cfr.write(muxer, chunk, meta); } catch (error) { waits.fail(error); } },
 				error: error => waits.fail(error)
 			});
 
-			const encoderConfig = await waits.run(() => pickAvcConfig(width, height, bitrate, this.fps));
+			const encoderConfig = vp9Config || await waits.run(() => pickAvcConfig(width, height, bitrate, this.fps));
 			const hwNote = encoderConfig.hardwareAcceleration === 'prefer-hardware'
 				? '已请求GPU加速（实际由浏览器决定）' : '浏览器自选后端';
 			console.log('[RizPlayer导出] 编码器配置: ' + encoderConfig.codec + ' ' + hwNote);
@@ -2835,7 +2875,7 @@
 		 * 流式导出：将音视频编码包直接写入 OPFS 临时文件，
 		 * 减少对内存中整份成片的占用。
 		 */
-		async encodeStreaming(exportCanvas, exportCtx, width, height, bitrate, totalFrames, exportStart, exportDuration, audioData) {
+		async encodeStreaming(exportCanvas, exportCtx, width, height, bitrate, totalFrames, exportStart, exportDuration, audioData, vp9Config = null) {
 			const waits = createFallbackWaits(this.abortController.signal);
 			const pacer = createFallbackPacer(waits);
 			let opfsRoot = null, fileName = null, writable = null, writableClosed = false, ownsFile = false;
@@ -2912,7 +2952,7 @@
 			const muxerConfig = {
 				target: streamTarget,
 				video: {
-					codec: 'avc',
+					codec: vp9Config ? 'vp9' : 'avc',
 					width: width,
 					height: height,
 					frameRate: this.fps
@@ -2933,13 +2973,13 @@
 
 		// 创建视频编码器。暂存异步编码错误，
 		// 再由编码流程抛出，以保留用户可见的真实错误。
-		const cfr = createCfrVerifier(this.fps, totalFrames);
+		const cfr = createCfrVerifier(this.fps, totalFrames, vp9Config);
 		videoEncoder = new VideoEncoder({
 			output: (chunk, meta) => { try { cfr.write(muxer, chunk, meta); } catch (error) { waits.fail(error); } },
 			error: error => waits.fail(error)
 		});
 
-		const videoEncoderConfig = await waits.run(() => pickAvcConfig(width, height, bitrate, this.fps));
+		const videoEncoderConfig = vp9Config || await waits.run(() => pickAvcConfig(width, height, bitrate, this.fps));
 		const hwNote = videoEncoderConfig.hardwareAcceleration === 'prefer-hardware'
 			? '已请求GPU加速（实际由浏览器决定）' : '浏览器自选后端';
 		console.log(`[RizPlayer导出] 编码器配置: ${videoEncoderConfig.codec} ${hwNote}`);
@@ -3110,7 +3150,7 @@
 			const file = await waits.run(() => fileHandle.getFile());
 			waits.check();
 
-			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps.mp4`;
+			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps${vp9Config ? '_vp9' : ''}.mp4`;
 			const output = await this.saveExportOutput(file, suggestedName, this.abortController.signal, async () => {
 				// 标记只在临时文件已写好、必须交给浏览器下载时创建。
 				downloadMarker = fileName + OPFS_DOWNLOAD_MARKER;

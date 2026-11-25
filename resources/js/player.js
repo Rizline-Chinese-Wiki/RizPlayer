@@ -796,6 +796,7 @@
 	}
 
 	function paintGuideArc(ctx, canvas, mesh, color0, color1, cacheKey = null, ox = 0, oy = 0, compactTiles = true) {
+		const rasterize = compactTiles ? rasterGuideArcScanFast : rasterGuideArc;
 		if (typeof ctx.getTransform !== 'function' || typeof ctx.drawImage !== 'function') return false;
 		const tr = ctx.getTransform();
 		if (!tr || Math.abs(tr.a) !== 1 || Math.abs(tr.d) !== 1 || tr.b !== 0 || tr.c !== 0 ||
@@ -887,7 +888,7 @@
 						guideArcTileCache.delete(key); guideArcTileCache.set(key,tile);
 					} else {
 						const stored=key ? document.createElement('canvas') : null;
-						tile=rasterGuideArc(tris,colors,tx-px,ty-py,tw,th,stored,true,pack,canCrop);
+						tile=rasterize(tris,colors,tx-px,ty-py,tw,th,stored,true,pack,canCrop);
 						if(tile===false)return false;
 						// 共享临时画布不存入缓存；空白块只占一个元数据项。
 						if(key)rememberGuideArcTile(key,tile);
@@ -922,7 +923,7 @@
 			}
 			return true;
 		}
-		const raster=rasterGuideArc(list,colors,tx-l,ty-t,w,h,layer,false);
+		const raster=rasterize(list,colors,tx-l,ty-t,w,h,layer,false);
 		if (raster===false) return false;
 		if (!raster) return true;
 		const pixels=w*h;
@@ -1025,6 +1026,136 @@
 					const red=(colors[ra]*wa+colors[rb]*wb+colors[rc]*wc)*opacity;
 					const green=(colors[ra+1]*wa+colors[rb+1]*wb+colors[rc+1]*wc)*opacity;
 					const blue=(colors[ra+2]*wa+colors[rb+2]*wb+colors[rc+2]*wc)*opacity;
+					if (old===0) {
+						samples[loc]=(a<<24)|(Math.round(blue)<<16)|(Math.round(green)<<8)|Math.round(red);
+					} else {
+						const retain=(255-a)/255;
+						const oa=a+Math.round((old>>>24)*retain);
+						const rr=Math.round(red+(old&255)*retain);
+						const gg=Math.round(green+((old>>>8)&255)*retain);
+						const bb=Math.round(blue+((old>>>16)&255)*retain);
+						samples[loc]=(oa<<24)|(bb<<16)|(gg<<8)|rr;
+					}
+					if (firstHit<0) firstHit=sx;
+					lastHit=sx;
+				}
+				if (firstHit>=0) {
+					const lo=firstHit>>1, hi=lastHit>>1;
+					if (lo<first[row]) first[row]=lo;
+					if (hi>final[row]) final[row]=hi;
+				}
+			}
+		}
+		for (const v of list) triangle(...v);
+		// 引导线通常只占包围盒里的很窄一带，扫描和清理实际命中的像素。
+		let left=w, right=-1, top=h, bottom=-1;
+		for (let y=0; y<h; y++) if (final[y]>=first[y]) {
+			left=Math.min(left,first[y]); right=Math.max(right,final[y]);
+			top=Math.min(top,y); bottom=y;
+		}
+		if (right<left) return null;
+		const width=right-left+1, height=bottom-top+1;
+		const out=lctx.createImageData(width,height), data=out.data;
+		for(let y=top; y<=bottom; y++) {
+			for(let x=first[y],p=((y-top)*width+x-left)*4; x<=final[y]; x++,p+=4) {
+				const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
+				samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
+				const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
+				if (!a) continue;
+				const f=255/a;
+				data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
+				data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
+				data[p+2]=(((c0>>>16)&255)+((c1>>>16)&255)+((c2>>>16)&255)+((c3>>>16)&255))*f;
+				data[p+3]=a/4;
+			}
+		}
+		if (pack) {
+			if (isExactGuideTileCrop(pack,left,top,width,height)) {
+				layer.width=width; layer.height=height;
+				layer.getContext("2d").putImageData(out,0,0);
+				packedGuideTile.set(layer,[left,top,width,height,pixels,out]);
+				return layer;
+			}
+			layer.width=w; layer.height=h;
+		}
+		if (!destination) {
+			// 同一画布可能复用给完全不同的线段，需清掉上一次留下的区域。
+			const previous=stage[dirtyKey];
+			if (previous && (previous[0]<left || previous[1]<top ||
+				previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
+				lctx.clearRect(...previous);
+			}
+			stage[dirtyKey]=[left,top,width,height];
+		}
+		lctx.putImageData(out,left,top);
+  if (trackTile) guideArcDirtyTile.set(layer,[left,top,width,height]);
+		return layer;
+	}
+
+	// Keep the original raster for exports and small previews. Hoist only loop-invariant work here.
+	function rasterGuideArcScanFast(list,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
+		const pixels = w*h, sw=w*2, sh=h*2;
+		const stage = guideArcScratch ||= { canvas: document.createElement('canvas'),
+			tile: document.createElement('canvas'), samples: new Uint32Array(0),
+			first: new Int32Array(0), last: new Int32Array(0) };
+		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(pixels * 4);
+		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
+		const layer=destination || (tile ? stage.tile : stage.canvas);
+		const dirtyKey = tile ? 'tileDirtyBounds' : 'canvasDirtyBounds';
+		if (!pack && (layer.width < w || layer.height < h || layer.width * layer.height > (tile ? GUIDE_ARC_TILE_EDGE**2 : GUIDE_ARC_SINGLE_PIXELS) || destination)) {
+			layer.width=w; layer.height=h;
+			if (!destination) stage[dirtyKey] = null;
+		}
+		const lctx=layer.getContext('2d');
+		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
+		const samples=stage.samples, first=stage.first, final=stage.last;
+		first.fill(w,0,h); final.fill(-1,0,h);
+		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci) {
+			ax += dx; ay += dy; bx += dx; by += dy; cx += dx; cy += dy;
+			let area = (bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
+			if (Math.abs(area) < 1e-8) return;
+			if (area < 0) {
+				const x = bx, y = by, i = bi; bx = cx; by = cy; bi = ci; cx = x; cy = y; ci = i;
+				area = -area;
+			}
+			const bdx = bx-ax, bdy = by-ay, cdx = cx-ax, cdy = cy-ay;
+			const u = by-cy, v = cy-ay, q = ay-by;
+			const bc = cx-bx, ca = ax-cx, ab = bx-ax;
+			const minY = Math.max(0, Math.ceil((Math.min(ay,by,cy) - .25) * 2));
+			const maxY = Math.min(sh-1, Math.floor((Math.max(ay,by,cy) - .25) * 2));
+			const edgeA = u > 0 || (u === 0 && bc > 0);
+			const edgeB = v > 0 || (v === 0 && ca > 0);
+			const edgeC = q > 0 || (q === 0 && ab > 0);
+			const ra=ai*4, rb=bi*4, rc=ci*4, inv=1/area;
+			const channelr0=colors[ra],channelr1=colors[rb],channelr2=colors[rc];
+			const channelg0=colors[ra+1],channelg1=colors[rb+1],channelg2=colors[rc+1];
+			const channelb0=colors[ra+2],channelb1=colors[rb+2],channelb2=colors[rc+2];
+			const channela0=colors[ra+3],channela1=colors[rb+3],channela2=colors[rc+3];
+			const abLo=Math.min(ay,by), abHi=Math.max(ay,by), abSlope=bdx/bdy;
+			const acLo=Math.min(ay,cy), acHi=Math.max(ay,cy), acSlope=cdx/cdy;
+			const bcLo=Math.min(by,cy), bcHi=Math.max(by,cy), bcSlope=bc/u;
+			for (let sy = minY; sy <= maxY; sy++) {
+				const py = sy * .5 + .25, ay0 = py-ay;
+				let lo=Infinity, hi=-Infinity, s;
+				if (py >= abLo && py <= abHi && bdy) { s=ax+ay0*abSlope; lo=Math.min(lo,s); hi=Math.max(hi,s); }
+				if (py >= acLo && py <= acHi && cdy) { s=ax+ay0*acSlope; lo=Math.min(lo,s); hi=Math.max(hi,s); }
+				if (py >= bcLo && py <= bcHi && u) { s=bx-(py-by)*bcSlope; lo=Math.min(lo,s); hi=Math.max(hi,s); }
+				const minX = Math.max(0, Math.ceil((lo-.250000001)*2)), maxX = Math.min(sw-1,Math.floor((hi-.249999999)*2));
+				const row=sy>>1, sampleBase=sy*sw;
+				const aY=bc*(py-by),bY=ca*(py-cy),cY=ab*ay0;
+				let firstHit=-1,lastHit=-1;
+				for (let sx = minX; sx <= maxX; sx++) {
+					const px = sx*.5+.25;
+					const a0 = u*(px-bx) + aY, b0 = v*(px-cx) + bY, c0 = q*(px-ax) + cY;
+					if (a0 < -1e-8 || b0 < -1e-8 || c0 < -1e-8 ||
+						(Math.abs(a0)<=1e-8 && !edgeA) || (Math.abs(b0)<=1e-8 && !edgeB) || (Math.abs(c0)<=1e-8 && !edgeC)) continue;
+					const wa=a0*inv, wb=b0*inv, wc=c0*inv;
+					const a = Math.min(255, Math.max(0, Math.round(channela0*wa+channela1*wb+channela2*wc)));
+					if (!a) continue;
+					const loc=sampleBase+sx, old=samples[loc], opacity=a/255;
+					const red=(channelr0*wa+channelr1*wb+channelr2*wc)*opacity;
+					const green=(channelg0*wa+channelg1*wb+channelg2*wc)*opacity;
+					const blue=(channelb0*wa+channelb1*wb+channelb2*wc)*opacity;
 					if (old===0) {
 						samples[loc]=(a<<24)|(Math.round(blue)<<16)|(Math.round(green)<<8)|Math.round(red);
 					} else {
