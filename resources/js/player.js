@@ -8264,6 +8264,62 @@
 		ctx.fill();
 	}
 
+
+	// 直线纵向 RGBA 与横向线纹理相乘后只合成一次，避免抹掉下面已画好的图层。
+	let guideStraightLayer;
+	function paintGradientStraightGuide(ctx, canvas, x, y, endX, endY, radius, gx, gy, gu, gv, a, b) {
+		const dx = endX - x, dy = endY - y, length = Math.hypot(dx, dy);
+		if (!(radius > 0 && length > 0) || !Number.isFinite(length + radius)) return false;
+		const tr = ctx.getTransform?.();
+		if (!tr || typeof ctx.drawImage !== 'function') return false;
+		const u = dx / length, v = dy / length;
+		const aa = tr.a * u + tr.c * v, ab = tr.b * u + tr.d * v;
+		const ba = tr.c * u - tr.a * v, bb = tr.d * u - tr.b * v;
+		const det = aa * bb - ab * ba;
+		if (!Number.isFinite(det) || det === 0) return false;
+		const ex = tr.a * x + tr.c * y + tr.e, ey = tr.b * x + tr.d * y + tr.f;
+		const shift = (ba * ey - bb * ex) / det, sw = bb * canvas.width / det, sh = -ba * canvas.height / det;
+		const side = (ab * ex - aa * ey) / det, nw = -ab * canvas.width / det, nh = aa * canvas.height / det;
+		if (side + Math.max(0, nw) + Math.max(0, nh) < -radius ||
+			side + Math.min(0, nw) + Math.min(0, nh) > radius) return true;
+		const axisScale = Math.hypot(aa, ab), crossScale = Math.hypot(ba, bb);
+		const left = Math.floor(Math.max(-radius, shift + Math.min(0, sw) + Math.min(0, sh) - 2 / axisScale) * axisScale) - 1;
+		const right = Math.ceil(Math.min(length + radius, shift + Math.max(0, sw) + Math.max(0, sh) + 2 / axisScale) * axisScale) + 1;
+		const w = right - left, h = Math.ceil(4 * radius * crossScale) + 4;
+		if (!(w > 0)) return true;
+		if (w > 16384 || h > 256 || w * h > 1048576) return false;
+		const layer = guideStraightLayer ||= document.createElement('canvas');
+		if (layer.width < w || layer.width > 16384) layer.width = Math.ceil(w / 64) * 64;
+		if (layer.height < h) layer.height = Math.ceil(h / 8) * 8;
+		const c = layer.getContext('2d');
+		if (!c) return false;
+		c.setTransform(1, 0, 0, 1, 0, 0);
+		c.clearRect(0, 0, w, h);
+		const cross = crossScale * 2, top = radius * cross + 2;
+		c.save();
+		c.setTransform(axisScale, 0, 0, cross, -left, top);
+		const localX = (px, py) => (px - x) * u + (py - y) * v;
+		const localY = (px, py) => (py - y) * u - (px - x) * v;
+		// 保留原有渐变在世界坐标轴上的投影，包括阶跃缓动的直段。
+		const gradient = c.createLinearGradient(localX(gx, gy), localY(gx, gy),
+			localX(gu, gv), localY(gu, gv));
+		gradient.addColorStop(0, getRGBAString(a));
+		gradient.addColorStop(1, getRGBAString(b));
+		c.fillStyle = gradient;
+		fillStraightJudgedLine(c, 0, 0, length, 0, radius);
+		c.globalCompositeOperation = 'destination-in';
+		c.scale(radius, radius);
+		c.fillStyle = guideTransversePaint(c, GUIDE_MASK_WHITE);
+		c.fillRect(left / (axisScale * radius), -top / (cross * radius), w / (axisScale * radius), h / (cross * radius));
+		c.restore();
+		ctx.save();
+		ctx.transform(u, v, -v, u, x, y);
+		ctx.drawImage(layer, 0, 0, w, h, left / axisScale, -top / cross, w / axisScale, h / cross);
+		ctx.restore();
+		return true;
+	}
+	const GUIDE_MASK_WHITE = { r: 255, g: 255, b: 255, a: 255 };
+
 	function nativeStaticGuidePoints(points, first, last, speed) {
 		const f = nativeF32, xs = [], ys = [];
 		let x = 0, y = 0;
@@ -8892,7 +8948,6 @@
 				return;
 			}
 
-			let style;
 			const uniform = color1.r === color2.r && color1.g === color2.g &&
 				color1.b === color2.b && color1.a === color2.a;
 			const dx = x2 - x1, easeType = point.easeType;
@@ -8919,6 +8974,16 @@
 					}
 				}
 			}
+			const straight = dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14;
+			if (straight && !uniform) {
+				if (activeRadius === undefined) { ctx.save(); ctx.globalAlpha = fadeAlpha; }
+				const painted = paintGradientStraightGuide(ctx, this.player.canvas,
+					easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2, width,
+					x1, y1, x2, y2, color1, color2);
+				if (activeRadius === undefined) ctx.restore();
+				if (painted) return;
+			}
+			let style;
 			if (uniform) {
 				style = getRGBAString(color1);
 			} else {
@@ -8933,7 +8998,7 @@
 				ctx.save();
 				ctx.globalAlpha = fadeAlpha;
 			}
-			if (dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14) {
+			if (straight) {
 				ctx.fillStyle = style;
 				// 直段可用一次横向渐变采样原横截面；不同颜色的曲线不套用一张直线遮罩。
 				fillStraightJudgedLine(ctx, easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2,
