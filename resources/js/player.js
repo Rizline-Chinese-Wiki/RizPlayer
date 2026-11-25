@@ -866,9 +866,12 @@
 			const x=xs[i], y=ys[i], nx=sign*nxs[i], ny=sign*nys[i], tx=ny, ty=-nx, d=Math.SQRT1_2;
 			const ax=x+nx, ay=y+ny, bx=x+(nx+tx)*d, by=y+(ny+ty)*d;
 			const cx=x+tx, cy=y+ty, fx=x+(tx-nx)*d, fy=y+(ty-ny)*d;
-			triangle(ax,ay,i,bx,by,i,cx,cy,i);
-			triangle(ax,ay,i,cx,cy,i,fx,fy,i);
-			triangle(ax,ay,i,fx,fy,i,x-nx,y-ny,i);
+			// 原版线帽是中心扇形，边缘 UV 按步编号；沿用现有线身 V 方向避免接缝断层。
+			const v0=sign>0?1:0, v1=.5+.25*sign, v3=.5-.25*sign, v4=1-v0;
+			triangle(x,y,i,ax,ay,i,bx,by,i,.5,v0,v1);
+			triangle(x,y,i,bx,by,i,cx,cy,i,.5,v1,.5);
+			triangle(x,y,i,cx,cy,i,fx,fy,i,.5,.5,v3);
+			triangle(x,y,i,fx,fy,i,x-nx,y-ny,i,.5,v3,v4);
 		}
 		cap(0,-1); cap(last,1);
 		if (tiled) {
@@ -5037,10 +5040,10 @@
 			ctx.restore();
 		}
 
-		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0) {
+		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick) {
 			if (this._watchPhase && !this.exportMode) return;
 			const time = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
-			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey));
+			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey, sprayTick));
 		}
 
 		setHitFxQuality(value) {
@@ -9253,7 +9256,7 @@
 			if (canEmitHit && this.info.type === 2 && !this.isTailHit) {
 				const endTime = this.otherInfo[0];
 				if (endTime !== undefined && tick >= endTime) {
-					this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, false, this.info.time, this.emissionIndex * 2 + 1);
+					this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, false, this.info.time, this.emissionIndex * 2 + 1, endTime);
 					this.isTailHit = true;
 				}
 			}
@@ -9625,7 +9628,7 @@
 
 	const PERFECT_PARTICLE_LIFETIME = 0.5;
 	const PERFECT_SPRAY_RATE = 100;
-	const PERFECT_SPRAY_COUNT = 5;
+	const PERFECT_SPRAY_EMISSION_DURATION = 0.05;
 	const PERFECT_SPRAY_SCALE = 1.55;
 	// 加权速度倍率：先由曲线的时间分量求参数，再读取速度分量。
 	function perfectSpeedModifier(progress) {
@@ -9646,11 +9649,32 @@
 		return q ** 3 + 3 * q * q * p * outValue + 3 * q * p * p * inValue;
 	}
 
-	// 用命中时刻为基准的固定 60 Hz 模拟；预览和导出只读取同一条轨迹。
+	// 原作走 Unity 实际帧步；网页以命中特效的开始时刻为锚点，统一用 60 Hz 参考步。
+	// 只按当前年龄读轨迹，不随预览/导出帧率改变步长，也不靠播放过前帧来推进。
+	const PERFECT_SPRAY_REFERENCE_STEP = 1 / 60;
+
+	function buildPerfectSprayBirthTimes() {
+		const step = PERFECT_SPRAY_REFERENCE_STEP;
+		const steps = Math.ceil(PERFECT_SPRAY_EMISSION_DURATION / step);
+		const births = [];
+		let carry = 0;
+		for (let i = 0; i < steps; i++) {
+			const start = i * step;
+			const end = Math.min((i + 1) * step, PERFECT_SPRAY_EMISSION_DURATION);
+			const total = carry + (end - start) * PERFECT_SPRAY_RATE;
+			// 帧末若正好达到整数也在本步出生；余下不足一颗的发射量留给下一步。
+			const count = Math.floor(total + 1e-9);
+			for (let j = 1; j <= count; j++) {
+				births.push(Math.min(end, start + (j - carry) / PERFECT_SPRAY_RATE));
+			}
+			carry = Math.max(0, total - count);
+		}
+		return births;
+	}
+
 	// 首步只走出生后剩余的时间，每步都按步首年龄取速度。
-	const perfectFlightReference = Array.from({ length: PERFECT_SPRAY_COUNT }, (_, phase) => {
-		const step = HITFX_MOTION_FRAME;
-		const birth = (phase + 1) / PERFECT_SPRAY_RATE;
+	const perfectSprayReference = buildPerfectSprayBirthTimes().map(birth => {
+		const step = PERFECT_SPRAY_REFERENCE_STEP;
 		const first = (Math.floor(birth / step + HITFX_PARTICLE_TIME_EPSILON) + 1) * step - birth;
 		const offsets = new Float64Array(Math.ceil(PERFECT_PARTICLE_LIFETIME / step) + 2);
 		const speeds = new Float64Array(offsets.length - 1);
@@ -9661,8 +9685,32 @@
 			offsets[i + 1] = offsets[i] + (nextAge - age) * speeds[i];
 			age = nextAge;
 		}
-		return { first, step, offsets, speeds };
+		return { birth, first, step, offsets, speeds };
 	});
+
+	function createPerfectSprayParticles(judgementTick, emissionKey) {
+		// 谱面判定 tick 加音符/头尾索引决定本次起点、方向、速度和大小。不是 Unity 的随机种子。
+		// 只用于上喷；普通粒子的序列不共用或消耗此随机状态。
+		const key = Math.round(judgementTick * 65536);
+		let seed = (Math.imul(key, 0x85EBCA6B) ^ Math.imul(Math.floor(key / 0x100000000), 0xC2B2AE35) ^
+			Math.imul(emissionKey + 1, 0x9E3779B1) ^ 0xA511E9B3) || 1;
+		const random = () => {
+			seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+			return (seed >>> 0) / 0x100000000;
+		};
+		return perfectSprayReference.map(flight => {
+			const angle = (86 + random() * 8) * Math.PI / 180;
+			return {
+				delay: flight.birth,
+				flight,
+				xDirection: Math.cos(angle),
+				yDirection: -Math.sin(angle),
+				speed: 25 + random() * 25,
+				diameter: 0.05 + random() * 0.05,
+				startRadius: HITFX_MOTION_RADIUS * Math.sqrt(HITFX_MOTION_INNER_RADIUS_SQUARED + (1 - HITFX_MOTION_INNER_RADIUS_SQUARED) * random())
+			};
+		});
+	}
 
 	function perfectSprayTravel(reference, age) {
 		if (age <= 0) return 0;
@@ -9758,7 +9806,7 @@
 	const BAD_HITFX_COLOR = { r: 82, g: 82, b: 82, a: 255 };
 
 	class HitEffect {
-		constructor(player, x, time, tick, isBad, judgementTick = tick, emissionKey = 0) {
+		constructor(player, x, time, tick, isBad, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick) {
 			this.player = player;
 			this.x = x;
 			this.hitBackingCanvas = player.canvas;
@@ -9776,18 +9824,11 @@
 			);
 			if (perfect) {
 				if (!player.exportMode && player.assetsPath) player.preparePerfectCirclePreview();
-				this.perfectSpray = Array.from({ length: PERFECT_SPRAY_COUNT }, (_, i) => {
-					const angle = (86 + Math.random() * 8) * Math.PI / 180;
-					return {
-						delay: (i + 1) / PERFECT_SPRAY_RATE,
-						flight: perfectFlightReference[i],
-						xDirection: Math.cos(angle),
-						yDirection: -Math.sin(angle),
-						speed: 25 + Math.random() * 25,
-						diameter: 0.05 + Math.random() * 0.05,
-						startRadius: HITFX_MOTION_RADIUS * Math.sqrt(HITFX_MOTION_INNER_RADIUS_SQUARED + (1 - HITFX_MOTION_INNER_RADIUS_SQUARED) * Math.random())
-					};
-				});
+				this.perfectSpray = createPerfectSprayParticles(judgementTick, emissionKey);
+				// 预览仍用实际判定回调；逐帧导出用谱面头/尾时刻，避免帧率改变上喷的相位。
+				this.perfectSprayStartTime = player.exportMode
+					? tickToSeconds(sprayTick, player.chart.bpmShifts, player.chart.bPM)
+					: time;
 			}
 		}
 
@@ -9811,7 +9852,7 @@
 				this.drawParticles(ctx, cvs, scale, elapsed, color);
 			}
 			if (this.perfectSpray) {
-				this.drawPerfectSpray(ctx, cvs, elapsed, tick);
+				this.drawPerfectSpray(ctx, cvs, time - this.perfectSprayStartTime, tick);
 			}
 
 			this.drawSprite(ctx, cvs, scale, elapsed, color);
@@ -9906,8 +9947,8 @@
 			if (!tex) ctx.fillStyle = getRGBAString(color);
 			for (const particle of this.perfectSpray) {
 				const age = elapsed - particle.delay;
-				const progress = age / PERFECT_PARTICLE_LIFETIME;
-				if (progress < 0 || progress >= 1) continue;
+				if (age < -HITFX_PARTICLE_TIME_EPSILON || age >= PERFECT_PARTICLE_LIFETIME - HITFX_PARTICLE_TIME_EPSILON) continue;
+				const progress = Math.max(0, age / PERFECT_PARTICLE_LIFETIME);
 				const travel = perfectSprayTravel(particle.flight, age);
 				const distance = (particle.startRadius + particle.speed * travel) * pixelsPerUnit;
 
