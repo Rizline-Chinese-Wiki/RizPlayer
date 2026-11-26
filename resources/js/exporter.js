@@ -1447,8 +1447,7 @@
 
 			lookup('.rizplayer-export-fps').value = String(this.fps);
 			const speed = lookup('.rizplayer-export-speed');
-			// 模板给出的流速也可以是小数，不提前舍入到滑块的 .5 步长。
-			speed.step = this.noteSpeed * 2 % 1 === 0 ? '0.5' : 'any';
+			// 精确保留模板流速；用户拖动滑块或按方向键时再按 0.1 调整。
 			speed.value = String(this.noteSpeed);
 			lookup('.rizplayer-export-speed-val').textContent = this.noteSpeed;
 			const volume = String(Math.round(this.sfxVolume * 100));
@@ -1552,7 +1551,7 @@
 								<div class="rizplayer-export-field">
 									<label>流速</label>
 									<div class="rizplayer-export-speed-wrap">
-										<input type="range" class="rizplayer-export-speed" min="1" max="20" step="0.5">
+										<input type="range" class="rizplayer-export-speed" min="1" max="20" step="0.1">
 										<span class="rizplayer-export-speed-val"></span>
 									</div>
 								</div>

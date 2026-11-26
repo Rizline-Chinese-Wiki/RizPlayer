@@ -1122,6 +1122,39 @@ td.rizplayer-diff-bar {
 	font-weight: 600;
 }
 
+/* VP9 compatibility advice is a form action, not a square toolbar control. */
+.rizplayer-export-dialog .rizplayer-export-vp9-compat {
+	margin: 8px 0 12px;
+	padding: 9px 10px;
+	border: 1px solid rgba(255, 255, 255, .12);
+	border-radius: 8px;
+	background: rgba(255, 255, 255, .035);
+}
+.rizplayer-export-dialog .rizplayer-export-vp9-compat-note {
+	margin: 0;
+	color: rgba(255, 255, 255, .78);
+	font-size: 12px;
+	line-height: 1.5;
+}
+.rizplayer-export-dialog .rizplayer-export-vp9-compat-apply {
+	display: inline-flex;
+	width: auto;
+	max-width: 100%;
+	height: auto;
+	min-height: 36px;
+	margin: 7px 0 0;
+	padding: 5px 9px;
+	border: 1px solid rgba(255, 255, 255, .18);
+	border-radius: 6px;
+	background: rgba(255, 255, 255, .07);
+	color: #f1f1f1;
+	font: 500 12px/1.4 system-ui, sans-serif;
+	text-align: start;
+}
+.rizplayer-export-dialog .rizplayer-export-vp9-compat-apply:hover { background: rgba(255, 255, 255, .13); }
+.rizplayer-export-dialog .rizplayer-export-vp9-compat-apply:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.rizplayer-export-dialog :is(.rizplayer-export-vp9-compat, .rizplayer-export-vp9-compat-apply)[hidden] { display: none; }
+
 .rizplayer-export-row {
 	display: flex;
 	align-items: center;
@@ -1843,7 +1876,7 @@ canvas.rizplayer-locked-fullscreen-surface {
 
 
 /* 预播放只露出同一设置按钮，其他进度/控制栏不接收指针或焦点。 */
-.rizplayer-preplay-settings-icon { display: none; }
+.rizplayer-preplay-settings-icon, .rizplayer-preplay-settings-caption { display: none; }
 .rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) > .rizplayer-controls-wrapper {
 	opacity: 1;
 	visibility: hidden;
@@ -1861,18 +1894,51 @@ canvas.rizplayer-locked-fullscreen-surface {
 }
 .rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-btn {
 	box-sizing: border-box;
-	width: 44px;
+	width: auto;
+	min-width: 44px;
 	height: 44px;
+	min-height: 44px;
+	transition: color .15s ease;
 	margin: 0;
-	background: #252828;
-	border: 1px solid #5e6464;
-	border-radius: 50%;
-	color: #f4f5f5;
-	padding: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 5px;
+	background: transparent;
+	border: 0;
+	border-radius: 5px;
+	color: #dce0df;
+	padding: 0 6px;
+	font: 500 12px/1 system-ui, sans-serif;
+	white-space: nowrap;
 }
-.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-btn > :not(.rizplayer-preplay-settings-icon) { display: none; }
-.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-preplay-settings-icon { display: block; width: 22px; height: 22px; }
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-btn:hover { color: #fff; }
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-btn > :not(.rizplayer-preplay-settings-icon, .rizplayer-preplay-settings-caption) { display: none; }
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-btn > .rizplayer-preplay-settings-caption { display: inline; }
+.rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-btn > .rizplayer-preplay-settings-icon { display: block; width: 15px; height: 15px; flex: none; }
 .rizplayer-preplay-settings:not(.playing, .paused, .locked):has(.rizplayer-play-btn:not(:disabled)) .rizplayer-drawer-overflow-action { display: none !important; }
+/* Both preview states use this text row, independent of toolbar overflow. */
+.rizplayer-drawer-panel > .rizplayer-settings-export {
+	box-sizing: border-box;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	width: 100%;
+	min-height: 44px;
+	margin: 3px 0 0;
+	padding: 0 4px;
+	text-align: start;
+	border: 0;
+	border-top: 1px solid #454747;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+.rizplayer-drawer-panel > .rizplayer-settings-export:hover { background: rgba(255, 255, 255, 0.06); }
+.rizplayer-drawer-panel > .rizplayer-settings-export:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.rizplayer-settings-export svg { width: 15px; height: 15px; flex: none; }
+.rizplayer-settings-export-chevron { margin-inline-start: auto; opacity: .65; }
 .rizplayer-preplay-settings .rizplayer-drawer-btn:focus-visible,
 .rizplayer-preplay-settings .rizplayer-hitfx-quality:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .rizplayer-drawer-panel .rizplayer-hitfx-quality-setting {

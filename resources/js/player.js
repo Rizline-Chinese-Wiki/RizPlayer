@@ -2793,6 +2793,8 @@
 			// 混音器：流速滑块
 			const speedSlider = this.container.querySelector('.rizplayer-speed-slider');
 			if (speedSlider) {
+				speedSlider.step = '0.1';
+				this.updateSpeedUI();
 				speedSlider.addEventListener('input', (e) => {
 					this.speed = parseFloat(e.target.value);
 					this.realSpeed = (215 / 32 + this.speed) * (10 / 129);
@@ -3601,8 +3603,8 @@
 			}
 		}
 
-		async load() {
-			if (this.loadingController) return;
+		async load({ startPreview = true } = {}) {
+			if (this.loadingController || (!startPreview && this.chart && (this.audioBuffer || this.html5Audio))) return;
 
 			// 从预播放进入加载时关闭同一个菜单，不留下隐形焦点。
 			if (this._openControlPopup?.name === 'drawer')
@@ -3678,7 +3680,7 @@
 				this.audioDuration = audio.duration;
 				this.probeAnomalyChart();
 				this.initRenderObjects();
-				this.startLoadedPreview();
+				if (startPreview) this.startLoadedPreview();
 			} catch (error) {
 				controller.abort();
 				if (loadedAudio?.element) {
@@ -3697,6 +3699,11 @@
 				if (this.loadingDiv) this.loadingDiv.style.display = 'none';
 			} finally {
 				this.loadingController = null;
+				if (!startPreview) {
+					this.playBtn.disabled = false;
+					this.playBtn.style.display = '';
+					if (this.loadingDiv) this.loadingDiv.style.display = 'none';
+				}
 			}
 		}
 
@@ -6698,16 +6705,40 @@
 			const { group, button, panel } = drawer;
 			const doc = this.container.ownerDocument;
 			const ns = 'http://www.w3.org/2000/svg';
-			const gear = doc.createElementNS(ns, 'svg');
-			gear.classList.add('rizplayer-preplay-settings-icon');
-			gear.setAttribute('viewBox', '0 0 24 24');
-			gear.setAttribute('aria-hidden', 'true');
-			gear.setAttribute('focusable', 'false');
-			const path = doc.createElementNS(ns, 'path');
-			path.setAttribute('fill', 'currentColor');
-			path.setAttribute('d', 'M9.9 3h4.2l.4 2.2 1.6.9 2.1-.8 2.1 3.6-1.7 1.5v1.9l1.7 1.5-2.1 3.6-2.1-.8-1.6.9-.4 2.2H9.9l-.4-2.2-1.6-.9-2.1.8-2.1-3.6 1.7-1.5v-1.9L3.7 8.9l2.1-3.6 2.1.8 1.6-.9L9.9 3zm2.1 5.8a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2z');
-			gear.appendChild(path);
-			button.appendChild(gear);
+			const icon = (drawing, className) => {
+				const svg = doc.createElementNS(ns, 'svg');
+				if (className) svg.classList.add(className);
+				svg.setAttribute('viewBox', '0 0 24 24');
+				svg.setAttribute('aria-hidden', 'true');
+				svg.setAttribute('focusable', 'false');
+				const path = doc.createElementNS(ns, 'path');
+				path.setAttribute('fill', 'none');
+				path.setAttribute('stroke', 'currentColor');
+				path.setAttribute('stroke-width', '1.8');
+				path.setAttribute('stroke-linecap', 'round');
+				path.setAttribute('stroke-linejoin', 'round');
+				path.setAttribute('d', drawing);
+				svg.appendChild(path);
+				return svg;
+			};
+			const caption = doc.createElement('span');
+			caption.className = 'rizplayer-preplay-settings-caption';
+			caption.textContent = '设置';
+			button.append(icon('M4 7h16M4 17h16M9 4v6m6 4v6', 'rizplayer-preplay-settings-icon'), caption);
+			const exportAction = doc.createElement('button');
+			exportAction.type = 'button';
+			exportAction.className = 'rizplayer-settings-export';
+			const exportLabel = doc.createElement('span');
+			exportLabel.textContent = '导出视频';
+			exportAction.append(icon('M12 3v11m-4-4 4 4 4-4M4 15v5h16v-5'), exportLabel,
+				icon('m9 6 6 6-6 6', 'rizplayer-settings-export-chevron'));
+			exportAction.addEventListener('click', () => {
+				if (this.isLocked) return;
+				this.setControlPopup(null, { focus: button, immediate: true });
+				this.showExportDialog(button);
+			});
+			panel.appendChild(exportAction);
+			this._settingsExport = exportAction;
 			button.setAttribute('aria-label', '播放设置');
 			this.container.classList.add('rizplayer-preplay-settings');
 			// 只在普通内嵌菜单内部接管 Esc；不阻止全屏/浏览器的退出。
@@ -7347,12 +7378,12 @@
 			this._toolbarPanel = this._toolbarDrawer?.querySelector('.rizplayer-drawer-panel');
 			if (this._toolbarDrawerButton && this._toolbarPanel) {
 				this._toolbarActions = [
-					['.rizplayer-export-btn', '导出视频'],
+					['.rizplayer-export-btn', '导出视频', true],
 					['.rizplayer-restart-btn', '重新播放'],
 					['.rizplayer-lock-btn', '锁定画面']
-				].flatMap(([selector, label]) => {
+				].flatMap(([selector, label, inSettings]) => {
 					const source = wrapper.querySelector(selector);
-					return source ? [{ source, label }] : [];
+					return source ? [{ source, label, inSettings }] : [];
 				});
 				this._toolbarDrawerButton.addEventListener('click', () => {
 					for (const action of this._toolbarActions) {
@@ -7516,6 +7547,11 @@
 		}
 
 		moveToolbarAction(action) {
+			// 导出已在两态共用的设置菜单里，窄屏不再插入第二个导出项。
+			if (action.inSettings && this._settingsExport) {
+				this.setSavedStyles(this._toolbarActionStyles ||= new Map(), action.source, { display: 'none' });
+				return;
+			}
 			if (!action.proxy) {
 				const button = document.createElement('button');
 				button.type = 'button';
@@ -8023,7 +8059,7 @@
 		/**
 		 * 显示导出对话框
 		 */
-		async showExportDialog() {
+		async showExportDialog(opener = null) {
 			const custom = this.ratio === 'custom' ? this._customDisplayRatio : null;
 			const supportsCustom = this.exporter
 				? this.exporter.supportsCustomAspectRatio === true ||
@@ -8034,13 +8070,10 @@
 				return;
 			}
 			if (!this.chart) {
-				// 自动加载谱面和音频，暂停以配置导出
-				await this.load();
+				// 详情页直接配置导出，加载谱面和音频但不启动预览。
+				if (this.loadingController) return;
+				await this.load({ startPreview: false });
 				if (!this.chart) return;
-				// 暂停而不是停止，避免遮盖层盖住导出窗口。
-				if (this.isPlaying && !this.isPaused) {
-					this.togglePause();
-				}
 			}
 
 			// 与旧固定比例流程一致，加载完成后再初始化模块。
@@ -8054,6 +8087,7 @@
 				if (this.isPlaying && !this.isPaused) {
 					this.togglePause();
 				}
+				opener?.focus({ preventScroll: true });
 				if (custom) {
 					this.exporter.showExportDialog({
 						customRatio: custom.label,
