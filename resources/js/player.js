@@ -3614,23 +3614,44 @@
 			if (this.loadingDiv) this.loadingDiv.style.display = 'flex';
 			if (this.loadingText) this.loadingText.textContent = '加载谱面和音频...';
 
+			const controller = this.loadingController = new AbortController();
+			const signal = controller.signal;
+			let preparation;
+			if (startPreview && !previewGuidesPrepared) {
+				this._pendingPreviewPreparation = controller;
+				preparation = prepareGuidesAfterLoadingPaint(this, signal);
+			}
 			if (this.chart && (this.audioBuffer || this.html5Audio)) {
-				// 自然结束后沿用已解码的歌曲，但头尾命中状态需要从头建立。
-				this.cancelPreviewHitSounds();
-				this.initRenderObjects();
-				if (this.pauseTime > 0) this.updateNoteStatesForSeek(this.pauseTime);
-				this.startLoadedPreview();
+				const chart = this.chart, audio = this.audioBuffer || this.html5Audio;
+				const difficulty = this.normalDiffs[this.currentDiffIndex];
+				try {
+					if (preparation) {
+						await preparation;
+						if (signal.aborted || !this.container.isConnected || this.chart !== chart ||
+							(this.audioBuffer || this.html5Audio) !== audio ||
+							this.normalDiffs[this.currentDiffIndex] !== difficulty) {
+							this.playBtn.disabled = false;
+							this.playBtn.style.display = '';
+							if (this.loadingDiv) this.loadingDiv.style.display = 'none';
+							return;
+						}
+					}
+					// 自然结束后沿用已解码的歌曲，但头尾命中状态需要从头建立。
+					this.cancelPreviewHitSounds();
+					this.initRenderObjects();
+					if (this.pauseTime > 0) this.updateNoteStatesForSeek(this.pauseTime);
+					this.startLoadedPreview();
+				} finally {
+					this._pendingPreviewPreparation = null;
+					this.loadingController = null;
+				}
 				return;
 			}
-
-			const controller = new AbortController();
-			this.loadingController = controller;
 			let loadedAudio;
 			try {
 				if (!this.audioContext) {
 					this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
 				}
-				const signal = controller.signal;
 				const requestChart = (url, requestSignal) => fetch(url, { signal: requestSignal }).then(response => {
 					if (!response.ok) throw new Error('Chart not found: ' + response.status);
 					return response.json();
@@ -3666,7 +3687,9 @@
 					loadedAudio = audio;
 					return audio;
 				});
-				const [chart, audio] = await Promise.all([chartRequest, audioRequest, this.loadHitSounds()]);
+				const [chart, audio] = await Promise.all([chartRequest, audioRequest, this.loadHitSounds(), preparation]);
+				signal.throwIfAborted();
+				if (startPreview && !this.container.isConnected) throw new Error('Player detached while loading');
 				const selected = this.getUrls(this.normalDiffs[this.currentDiffIndex]);
 				if (selected.chart !== urls.chart || selected.audio !== urls.audio) {
 					throw new Error('Chart selection changed while loading');
@@ -3698,6 +3721,7 @@
 				this.playBtn.style.display = '';
 				if (this.loadingDiv) this.loadingDiv.style.display = 'none';
 			} finally {
+				this._pendingPreviewPreparation = null;
 				this.loadingController = null;
 				if (!startPreview) {
 					this.playBtn.disabled = false;
@@ -5464,6 +5488,7 @@
 		}
 
 		stop(reachedEnd = false, preserveWatchControls = false) {
+			this._pendingPreviewPreparation?.abort();
 			this.cancelWatchPhase();
 			this._watchPlaybackTicket = null;
 			this._watchLateEnd = null;
@@ -8464,6 +8489,100 @@
 		return true;
 	}
 	const GUIDE_MASK_WHITE = { r: 255, g: 255, b: 255, a: 255 };
+
+	// Prime the guide materials on detached canvases so the real chart never changes.
+	let previewGuidesPrepared = false;
+	function preparePreviewGuideGradients(player) {
+		const output = player.canvas;
+		const playfield = player.pcMode && player.gameCanvas || output;
+		if (previewGuidesPrepared || !output.width || !output.height || !playfield.width || !playfield.height) return;
+		previewGuidesPrepared = true;
+		const canvases = [];
+		try {
+			const makeContext = (width, height) => {
+				const canvas = document.createElement('canvas');
+				canvas.width = width;
+				canvas.height = height;
+				canvases.push(canvas);
+				return canvas.getContext('2d');
+			};
+			const source = makeContext(256, 256), strip = makeContext(300, 150);
+			const stage = makeContext(output.width, output.height);
+			const field = playfield === output ? stage : makeContext(playfield.width, playfield.height);
+			if (!source || !field || !strip || !stage) return;
+
+			// Keep every sample inside the displayed field even on a small or cropped custom viewport.
+			const fieldScale = output.height / playfield.height;
+			const fieldWidth = playfield.width * fieldScale;
+			const fieldX = (output.width - fieldWidth) / 2;
+			const scale = Math.min(1, 1 / fieldScale, playfield.width / 256,
+				playfield.height / 256, output.width / (256 * fieldScale));
+			const left = Math.floor((playfield.width - 256 * scale) / 2);
+			const tileTop = Math.floor((playfield.height - 256 * scale) / 2);
+			field.setTransform(scale, 0, 0, scale, left, tileTop);
+
+			// Fractional mask edges use the same antialiased rectangle path as the preview.
+			source.fillStyle = '#649edd';
+			source.fillRect(0, 0, 256, 256);
+			source.setTransform(16, 0, 0, 16, 128, 128);
+			source.globalCompositeOperation = 'destination-in';
+			source.fillStyle = guideTransversePaint(source, GUIDE_MASK_WHITE);
+			source.fillRect(-4.17, -1.26, 8.48, 2.53);
+			field.drawImage(source.canvas, 0, 0);
+
+			// The short strip is supersampled across its width, just like a fading straight guide.
+			const radius = 2.43, length = 129.2, top = 2 * radius + 2;
+			strip.setTransform(1, 0, 0, 2, 4, top);
+			const along = strip.createLinearGradient(0, 0, length, 0);
+			along.addColorStop(0, '#fcae77');
+			along.addColorStop(1, 'rgba(252,174,119,0)');
+			strip.fillStyle = along;
+			fillStraightJudgedLine(strip, 0, 0, length, 0, radius);
+			strip.globalCompositeOperation = 'destination-in';
+			strip.scale(radius, radius);
+			strip.fillStyle = guideTransversePaint(strip, GUIDE_MASK_WHITE);
+			strip.fillRect(-4 / radius, -top / (2 * radius), 131 / radius, 14 / (2 * radius));
+			field.drawImage(strip.canvas, 0, 0, 131, 14, 8, 176, 131, 7);
+
+			// A direct, clipped guide exercises the transverse gradient on a filled path.
+			fillStraightJudgedLine(field, 72.5, 92.25, 72.5, -8972.75, radius,
+				{ r: 232, g: 116, b: 123, a: 255 });
+			if (field !== stage) stage.drawImage(field.canvas, fieldX, 0, fieldWidth, output.height);
+
+			// The actual PC composite or direct portrait target must produce these pixels.
+			const x = Math.max(0, Math.floor(fieldX + left * fieldScale));
+			const y = Math.max(0, Math.floor(tileTop * fieldScale));
+			const right = Math.min(output.width, Math.ceil(fieldX + (left + 256 * scale) * fieldScale));
+			const bottom = Math.min(output.height, Math.ceil((tileTop + 256 * scale) * fieldScale));
+			stage.getImageData(x, y, right - x, bottom - y);
+		} catch {
+			// Preview still works if an offscreen drawing context or readback is unavailable.
+		} finally {
+			for (const canvas of canvases) canvas.width = 0;
+		}
+	}
+
+	function prepareGuidesAfterLoadingPaint(player, signal) {
+		return new Promise(resolve => {
+			let frame;
+			const finish = () => {
+				if (frame != null) cancelAnimationFrame(frame);
+				document.removeEventListener('visibilitychange', visibility);
+				signal.removeEventListener('abort', finish);
+				if (!signal.aborted && player.container.isConnected) preparePreviewGuideGradients(player);
+				resolve();
+			};
+			const visibility = () => { if (document.hidden) finish(); };
+			// A background document can suspend rAF indefinitely. The readback is the barrier in either case.
+			if (document.hidden) {
+				queueMicrotask(finish);
+			} else {
+				document.addEventListener('visibilitychange', visibility);
+				signal.addEventListener('abort', finish, { once: true });
+				frame = requestAnimationFrame(() => { frame = requestAnimationFrame(finish); });
+			}
+		});
+	}
 
 	function nativeStaticGuidePoints(points, first, last, speed) {
 		const f = nativeF32, xs = [], ys = [];
