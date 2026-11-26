@@ -8511,6 +8511,17 @@
 				previous = start;
 				previousStatic = isStatic;
 			}
+			// 无音符的短同色圆弧使用连续网格和横向线纹理，包含同一组内的接缝。
+			if (this.points.length >= 2 && this.points.length <= 3 && !this.info.notes?.length) {
+				const g = this.judgedLineGroups[0], a = this.points[0];
+				if (g?.last === this.points.length - 2 && !g.nativeJoin && a.color?.a === 255 &&
+					this.points.every((p, i) => p.canvasIndex === a.canvasIndex &&
+						sameJudgedLineColor(p.color, a.color) &&
+						(!i || (p.time > this.points[i - 1].time && p.xPosition !== this.points[i - 1].xPosition &&
+							(this.points[i - 1].easeType === 15 || this.points[i - 1].easeType === 16))))) {
+					g.nativeCircUV = true;
+				}
+			}
 		}
 
 		// 模拟游戏的 Appear/Disappear 逻辑
@@ -8693,7 +8704,7 @@
 				seg.lineVisible = lineVisible;
 				seg.ringVisible = ringVisible;
 				seg.mixedExactRingHead = mixedExactRingHead && i === 0;
-				if (group?.nativeJoin) {
+				if (group?.nativeJoin || group?.nativeCircUV) {
 					seg.joinUnitX = scale * fieldWidth / GAME_SCENE_WIDTH;
 					seg.joinFloorUnit = height * sceneScale * speed * scale;
 				}
@@ -8748,6 +8759,26 @@
 			const pad = 1.5 * fullWidth * Math.max(1, yUnit / xUnit) + 1;
 			if (x + geometry.right * xUnit + pad < -halfWidth || x + geometry.left * xUnit - pad > halfWidth
 				|| y + geometry.high * yUnit + pad < top || y + geometry.low * yUnit - pad > bottom) return true;
+
+			if (group.nativeCircUV) {
+				if (color.a !== 255) return false;
+				// 局部网格按画布尺度复用；只在尺寸或变焦改变时重建。
+				let mesh = geometry.textured;
+				if (!mesh || mesh.xUnit !== xUnit || mesh.yUnit !== yUnit || mesh.widthScale !== widthScale) {
+					const m = geometry.mesh, num = m.xs.length;
+					const key = 'staticCircUV|' + [speed, xUnit, yUnit, widthScale, ...m.xs, ...m.ys].join('/');
+					mesh = geometry.textured = { key, num, xUnit, yUnit, widthScale, radius: fullWidth / 2,
+						xs: m.xs.map(v => v * xUnit), ys: m.ys.map(v => v * yUnit),
+						nxs: m.nxs.map(v => v * xUnit * widthScale), nys: m.nys.map(v => v * yUnit * widthScale),
+						edges: m.xs.map((v, i) => i / (num - 1)) };
+				}
+				const tintedKey = mesh.key + '/' + color.r + '/' + color.g + '/' + color.b;
+				ctx.save();
+				ctx.globalAlpha = 1;
+				const painted = paintGuideArc(ctx, this.player.canvas, mesh, color, color, tintedKey, x, y, false);
+				ctx.restore();
+				return painted;
+			}
 
 			ctx.save();
 			ctx.globalAlpha = 1;
@@ -8805,7 +8836,7 @@
 			// 等到第一笔实际绘制时，再调整绘图上下文。
 			let saved = false;
 			let meshOpen = false, lastGroup = null, lastIndex = -1;
-			let nativeDrawnGroup = null;
+			let nativeDrawnGroup = null, attemptedCircGroup = null;
 			const padding = drawRingsOnly ? 0 : getGuideLineWidth(cvs) / 2;
 			let lineOverride, colorResolved = false, visibleColor;
 			const mesh = this.player.judgedLineMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
@@ -8838,6 +8869,23 @@
 					}
 				} else {
 					const group = this.judgedLineGroups[seg.index];
+					if (group?.nativeCircUV) {
+						if (nativeDrawnGroup === group) continue;
+						if (attemptedCircGroup !== group) {
+							attemptedCircGroup = group;
+							if (!colorResolved) {
+								colorResolved = true;
+								lineOverride = getCurrentGuideColorWithIndex(this.lineColor, tick, this.lineColorIndex);
+							}
+							const firstColor = this.points[group.first].color;
+							const color = lineOverride ? mixColor(firstColor, lineOverride) : firstColor;
+							if (this.drawNativeJoinedGuide(ctx, group, seg, color, halfWidth, top, bottom)) {
+								nativeDrawnGroup = group;
+								if (color.a !== 0) visibleColor = color;
+								continue;
+							}
+						}
+					}
 					if (group?.nativeJoin) {
 						if (nativeDrawnGroup === group) continue;
 						if (meshOpen) {
