@@ -2165,6 +2165,11 @@
 				this.player.exportMode = true;
 				this.artistName = artistName;
 				this.player.exportArtistName = artistName;
+				if (visualOptions.songInfo && !this.player.pcMode && width <= height) {
+					const signal = this.abortController.signal;
+					this.player._exportSongInfoFonts = await this.player.prepareExportSongInfo?.(artistName, signal);
+					if (signal.aborted) throw new Error('Export cancelled');
+				}
 				this.player.hitSoundEvents = [];
 
 				// 用导出设置重建渲染对象。
@@ -2179,7 +2184,7 @@
 						this.player.createExportWatchPainter(exportCtx, width, height, {
 							artist: artistName, pcMode: this.player.pcMode,
 							fieldWidth: this.player.pcMode ? this.player.gameCanvas.width : width,
-							includeHud: visualOptions.songInfo, signal
+							includeHud: visualOptions.songInfo, hudFonts: this.player._exportSongInfoFonts, signal
 						})
 					);
 					if (typeof this._exportWatchPainter !== 'function') throw new Error('未能准备片头片尾。');
@@ -2299,6 +2304,7 @@
 				this.player.exportMode = false;
 				this.player.clearExportHitFx?.();
 				this.player.exportArtistName = '';
+				this.player._exportSongInfoFonts = undefined;
 
 				// 清理 Worker 引用，再重建正常预览的渲染状态。
 				this.currentWorker = null;
@@ -2383,7 +2389,7 @@
 				this._exportWatchPainter(phase, elapsed);
 			} else if (this._exportProgressPainter) {
 				// 不录入片头片尾进度条；正片仍按裁剪区间填满。
-				this._exportProgressPainter(progressCount <= 1 ? 1 : progressFrame / (progressCount - 1));
+				this._exportProgressPainter(progressCount <= 1 ? 1 : progressFrame / (progressCount - 1), songTime);
 			}
 		}
 

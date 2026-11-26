@@ -1643,6 +1643,20 @@
 		};
 	}
 
+	function songProgressEntry(time, reduceMotion = false) {
+		const t = Number.isFinite(time) ? Math.max(0, time) : 1;
+		if (t >= 1) return { alpha: 1, offset: 0 };
+		const alpha = watchInOutSine(t);
+		if (reduceMotion || t >= .75) return { alpha, offset: 0 };
+		// 普通游玩 UI 的上场曲线为 .75s；网页只移动进度条，不平移整个 HUD。
+		const rise = watchBezier(t / .75, .00106382952, .5003091, 0, .999999644);
+		// 进度条本身的原版轻弹曲线：.25s 到峰值、.75s 回零，移动 9 个设计单位。
+		const bounce = t < .25
+			? watchBezier(t / .25, .32553190, .35031574, 0, .99909455)
+			: 1 - watchBezier((t - .25) / .5, .03138297, 0, .50212762, .99937141);
+		return { alpha, offset: -38 * (1 - rise) + 9 * bounce };
+	}
+
 	function songProgressPill(ctx, x, y, w, h) {
 		const radius = Math.min(w, h) / 2;
 		ctx.beginPath();
@@ -2016,7 +2030,60 @@
 
 	// Measure in design units so zoom, DPR and rounded CSS pixels cannot change the selected font size.
 	const watchTypeMetrics = new WeakMap();
-	function fitWatchTitle(doc, text, width, minSize, centered = false) {
+	const WATCH_HUD_FALLBACK_FONTS = '"Comfortaa", "Noto Sans SC", "Source Han Sans SC", sans-serif';
+	const WATCH_HUD_FONTS = '"rizline", ' + WATCH_HUD_FALLBACK_FONTS;
+	const portraitHudPainters = new WeakMap();
+
+	function getPortraitWatchHudGeometry(w, h, s = w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920))) {
+		return { s, bottom: Math.max(0, .218 * (.5*h - 480*s)),
+			left: 66.3183*s, right: 60.7493*s, titleWidth: Math.min(w*.46, 491.3633*s),
+			artistWidth: Math.min(w*.46, 341.23*s), copyrightWidth: Math.min(w*.33, 333.10168*s) };
+	}
+
+	function createPortraitWatchHudPainter(doc, ctx, w, h, metadata, fonts = WATCH_HUD_FONTS) {
+		const g = getPortraitWatchHudGeometry(w, h);
+		const titleSize = fitWatchTitle(doc, metadata.title, g.titleWidth / g.s, 3, false, fonts);
+		ctx.save();
+		ctx.textBaseline = 'alphabetic';
+		if ('fontKerning' in ctx) ctx.fontKerning = 'none';
+		const role = (text, x, y, size, width, align) => {
+			const em = size * g.s;
+			const font = '400 ' + em + 'px ' + fonts;
+			ctx.font = font;
+			const measure = ctx.measureText(text || 'M');
+			const A = measure.fontBoundingBoxAscent, D = measure.fontBoundingBoxDescent;
+			// Reproduce the single-em CSS line box, not the individual glyph's measured ink height.
+			const shift = Number.isFinite(A) && Number.isFinite(D) ? (A - D - em)/2 : -.16*em;
+			return {text,x,y:y+shift,font,width,align};
+		};
+		const y = h - g.bottom;
+		const title = role(metadata.title, g.left, y, titleSize, g.titleWidth, 'left');
+		const artist = role(metadata.artist, g.left, y-65*g.s, 24, g.artistWidth, 'left');
+		const copyright = role(metadata.copyright, w-g.right, y, 24, g.copyrightWidth, 'right');
+		ctx.restore();
+		return (accent, alpha) => {
+			if (!(alpha > 0)) return;
+			const paint = (r, fill) => {
+				if (!r.text || !(r.width > 0)) return;
+				ctx.save();
+				ctx.beginPath();
+				ctx.rect(r.align === 'right' ? r.x-r.width : r.x, 0, r.width, h);
+				ctx.clip();
+				ctx.font = r.font;
+				ctx.textBaseline = 'alphabetic';
+				ctx.textAlign = r.align;
+				if ('fontKerning' in ctx) ctx.fontKerning = 'none';
+				ctx.fillStyle = fill;
+				ctx.globalAlpha = alpha;
+				ctx.fillText(r.text, r.x, r.y);
+				ctx.restore();
+			};
+			paint(artist, accent);
+			paint(title, accent);
+			paint(copyright, 'rgba(0,0,0,.2980392)');
+		};
+	}
+	function fitWatchTitle(doc, text, width, minSize, centered = false, fonts = WATCH_HUD_FONTS) {
 		const maxSize = 53;
 		if (!text || !(width > 0)) return maxSize;
 		let ctx = watchTypeMetrics.get(doc);
@@ -2025,7 +2092,7 @@
 			if (!ctx) return maxSize;
 			watchTypeMetrics.set(doc, ctx);
 		}
-		ctx.font = '1000px "rizline", "Comfortaa", "Noto Sans SC", "Source Han Sans SC", sans-serif';
+		ctx.font = '1000px ' + fonts;
 		ctx.textAlign = 'left';
 		ctx.fontKerning = 'none';
 		const m = ctx.measureText(text);
@@ -2241,13 +2308,11 @@
 			}
 			const sideWidth = geometry.pcSideWidth || 0;
 			const clip = geometry.hudClip;
-			const leftInset = (sideWidth ? 60 : 66.3183)*s + (clip?.left || 0);
-			const rightInset = (sideWidth ? 60 : 60.7493)*s + (clip?.right || 0);
-			// PC 与导出的角落布局一致；仅在底栏覆盖文字时向上留出空间。
-			const toolbarTop = Number.isFinite(geometry.controlsTop) ? geometry.controlsTop : h;
-			const baseline = sideWidth
-				? Math.max(60*s + (clip?.bottom || 0), Math.min(h - 100*s, h - toolbarTop + 12*s))
-				: Math.max(0, .218 * (.5*h - 480*s)) + (clip?.bottom || 0);
+			const nativeHud = getPortraitWatchHudGeometry(w, h, s);
+			const leftInset = (sideWidth ? 60*s : nativeHud.left) + (clip?.left || 0);
+			const rightInset = (sideWidth ? 60*s : nativeHud.right) + (clip?.right || 0);
+			// 正片曲目信息固定在画面下方。保留实际裁切，不随播放器控件显隐抬高。
+			const baseline = (sideWidth ? 60*s : nativeHud.bottom) + (clip?.bottom || 0);
 			const leftRoom = sideWidth ? Math.max(0, sideWidth - leftInset - 18*s) : w*.46;
 			const rightRoom = sideWidth ? Math.max(0, sideWidth - rightInset - 18*s) : w*.33;
 			const ready = container.ownerDocument.fonts?.check('53px "rizline"') ?? true;
@@ -2363,6 +2428,8 @@
 		const widthRight = Math.min(side ? Math.max(0, side - rightInset - 18*s) : w*.33, 333.10168*s);
 		const hudTitleSize = options.includeHud && widthLeft > 0 ?
 			fitWatchTitle(doc, metadata.title, widthLeft / s, 3) : 0;
+		const portraitHud = options.includeHud && !options.pcMode && w <= h
+			? createPortraitWatchHudPainter(doc, ctx, w, h, metadata, options.hudFonts) : null;
 		const fieldDesigner = metadata.designer;
 
 		function withMask(diameter, paint, alpha = 1) {
@@ -2454,6 +2521,7 @@
 
 		const hud = (meta, accent, alpha) => {
 			if (!(alpha > 0) || !hudTitleSize) return;
+			if (portraitHud) return portraitHud(accent, alpha);
 			ctx.save();
 			ctx.beginPath();
 			ctx.rect(leftInset, 0, widthLeft, h);
@@ -5002,6 +5070,14 @@
 			return tintImgCached(tex, color, tex.naturalWidth, tex.naturalHeight);
 		}
 
+		async prepareExportSongInfo(artist, signal) {
+			const fonts = (this.container?.ownerDocument || document).fonts;
+			if (!fonts?.load) return WATCH_HUD_FONTS;
+			const load = Promise.resolve().then(() => fonts.load('400 53px "rizline"', [this.songName, artist, '©Pigeon Games'].join(' ')));
+			const ready = await waitForExportWatchData(load, null, signal, 1200);
+			return ready?.length ? WATCH_HUD_FONTS : WATCH_HUD_FALLBACK_FONTS;
+		}
+
 		drawWatermark() {
 			// 只在导出时画水印；PC 模式改画在两侧。
 			if (!this.exportMode || this.pcMode) return;
@@ -5010,6 +5086,24 @@
 			const cvs = this.canvas;
 			const width = cvs.width;
 			const height = cvs.height;
+			if (width <= height) {
+				const title = this.songName || 'Untitled', artist = this.exportArtistName || '';
+				const copyright = `©${new Date().getFullYear()} Pigeon Games`;
+				const fonts = this._exportSongInfoFonts || WATCH_HUD_FONTS;
+				let slot = portraitHudPainters.get(ctx);
+				if (!slot || slot.width !== width || slot.height !== height || slot.title !== title ||
+					slot.artist !== artist || slot.copyright !== copyright || slot.fonts !== fonts) {
+					const paint = createPortraitWatchHudPainter(this.container?.ownerDocument || document, ctx, width, height,
+						{ title, artist, copyright }, fonts);
+					portraitHudPainters.set(ctx, slot = { width, height, title, artist, copyright, fonts, paint });
+				}
+				ctx.save();
+				ctx.setTransform(1, 0, 0, 1, 0, 0);
+				ctx.globalCompositeOperation = 'source-over';
+				slot.paint(getRGBAString(this.getThemeColor(this.currentTick || 0, 2)), 1);
+				ctx.restore();
+				return;
+			}
 			const scale = width / 360;
 			const padding = 15 * scale;
 
@@ -5916,8 +6010,9 @@
 				}
 				geometry.hudClip = hudClip;
 			}
-			if (controls && !this.isLocked && (this.isPaused || this.controlsVisible) &&
-				(wide || (phase?.type === 'intro' && this.isCoarseInputDevice()))) {
+			// 片头作者署名仍沿用原有的控件避让；正片底部信息不读取控制栏。
+			if (phase?.type === 'intro' && controls && !this.isLocked && (this.isPaused || this.controlsVisible) &&
+				(wide || this.isCoarseInputDevice())) {
 				const overlaps = bounds => bounds?.height > 0 && bounds.width > 0 && bounds.bottom > overlayTop &&
 					bounds.top < overlayTop + height && bounds.right > overlayLeft && bounds.left < overlayLeft + width;
 				const wrapper = controls.getBoundingClientRect();
@@ -6956,6 +7051,8 @@
 			const left = canvas.left - originX;
 			const top = canvas.top - originY;
 			const rail = getSongProgressRailGeometry(canvas.width, canvas.height);
+			this._songProgressDesignScale = rail.height / 32;
+			this.paintSongProgressEntry(this._songProgressTime);
 			const full = this.isOwnedFullscreen();
 			const safeOffset = full && host !== this.container
 				? this.container.getBoundingClientRect().top + this.container.clientTop - this.container.scrollTop - originY
@@ -6976,6 +7073,17 @@
 			}
 		}
 
+		paintSongProgressEntry(time) {
+			const track = this._songProgressTrack;
+			const reduced = time < 1 && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+			const { alpha, offset } = songProgressEntry(time, reduced);
+			const shift = Math.round(offset * (this._songProgressDesignScale || 0) * 100) / 100;
+			const transform = shift ? 'translateY(' + shift + 'px)' : '';
+			const opacity = alpha < 1 ? String(alpha) : '';
+			if (track.style.transform !== transform) track.style.transform = transform;
+			if (track.style.opacity !== opacity) track.style.opacity = opacity;
+		}
+
 		updateSongProgress(time) {
 			const track = this._songProgressTrack;
 			if (!track) return;
@@ -6987,15 +7095,8 @@
 				this.hideSongProgress();
 				return;
 			}
-			// 顶部进度条在正片开始后轻微滑落；淡入只用于底部信息。
-			let transform = '';
-			if (time < .9 && this.watchEligible() && !window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
-				// 下滑越过目标 1.5px，再收回一次；只移动外轨，不干扰内层填充变换。
-				const offset = time < .55 ? -7 + 8.5 * watchInOutSine(time / .55) :
-					1.5 * (1 - watchInOutSine((time - .55) / .35));
-				transform = 'translateY(' + Math.round(offset * 100) / 100 + 'px)';
-			}
-			if (track.style.transform !== transform) track.style.transform = transform;
+			// 按歌曲时间重放；暂停、拖动、循环和逐帧导出都用同一时间轴。
+			this.paintSongProgressEntry(time);
 			const fraction = Math.max(0, Math.min(1, time / this.audioDuration));
 			const ticks = Math.round(fraction * 10000);
 			const initial = this._songProgressTicks == null;
@@ -7106,30 +7207,61 @@
 
 		createExportSongProgressPainter(ctx, width, height) {
 			const { x, y, width: w, height: h, rim } = getSongProgressRailGeometry(width, height);
-			const insideX = x + rim, insideY = y + rim, insideW = w - 2 * rim, insideH = h - 2 * rim;
-			return fraction => {
-				const progress = Math.max(0, Math.min(1, fraction));
+			const stripX = Math.floor(x - rim) - 1, stripY = Math.floor(y - rim) - 1;
+			let strip, stripCtx;
+			const draw = (target, px, py, progress) => {
 				const colors = this.getSongProgressRailColors(this.currentTick);
+				target.save();
+				try {
+					target.globalAlpha = 1;
+					target.globalCompositeOperation = 'source-over';
+					songProgressPill(target, px - rim, py - rim, w + 2 * rim, h + 2 * rim);
+					target.fillStyle = 'rgba(0, 0, 0, .20)';
+					target.fill();
+					songProgressPill(target, px, py, w, h);
+					target.fillStyle = '#fff';
+					target.fill();
+					const ix = px + rim, iy = py + rim, iw = w - 2 * rim, ih = h - 2 * rim;
+					songProgressPill(target, ix, iy, iw, ih);
+					target.fillStyle = colors.track;
+					target.fill();
+					if (progress > 0) {
+						target.clip();
+						songProgressPill(target, ix - (1 - progress) * iw, iy, iw, ih);
+						target.fillStyle = colors.fill;
+						target.fill();
+					}
+				} finally {
+					target.restore();
+				}
+			};
+			return (fraction, songTime) => {
+				const { alpha, offset } = songProgressEntry(songTime);
+				if (alpha <= 0) return;
+				const progress = Math.max(0, Math.min(1, fraction));
+				const dy = offset * h / 32;
 				ctx.save();
 				try {
 					ctx.setTransform(1, 0, 0, 1, 0, 0);
-					ctx.globalAlpha = 1;
-					ctx.globalCompositeOperation = 'source-over';
-					songProgressPill(ctx, x - rim, y - rim, w + 2 * rim, h + 2 * rim);
-					ctx.fillStyle = 'rgba(0, 0, 0, .20)';
-					ctx.fill();
-					songProgressPill(ctx, x, y, w, h);
-					ctx.fillStyle = '#fff';
-					ctx.fill();
-					songProgressPill(ctx, insideX, insideY, insideW, insideH);
-					ctx.fillStyle = colors.track;
-					ctx.fill();
-					if (progress > 0) {
-						ctx.clip();
-						songProgressPill(ctx, insideX - (1 - progress) * insideW, insideY, insideW, insideH);
-						ctx.fillStyle = colors.fill;
-						ctx.fill();
-					}
+					if (alpha < 1) {
+						// 先在窄画布合成边框和填充，再整体淡入，避免重叠区域叠加透明度。
+						if (!strip) {
+							const sw = Math.ceil(x + w + rim) - stripX + 1;
+							const sh = Math.ceil(y + h + rim) - stripY + 1;
+							if (typeof OffscreenCanvas !== 'undefined') strip = new OffscreenCanvas(sw, sh);
+							else {
+								strip = document.createElement('canvas');
+								strip.width = sw;
+								strip.height = sh;
+							}
+							stripCtx = strip.getContext('2d');
+						}
+						stripCtx.clearRect(0, 0, strip.width, strip.height);
+						draw(stripCtx, x - stripX, y - stripY, progress);
+						ctx.globalAlpha = alpha;
+						ctx.globalCompositeOperation = 'source-over';
+						ctx.drawImage(strip, stripX, stripY + dy);
+					} else draw(ctx, x, y, progress);
 				} finally {
 					ctx.restore();
 				}
@@ -7759,7 +7891,6 @@
 			if (!this.container.classList.contains('show-controls')) {
 				this.container.classList.add('show-controls');
 				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
-				else if (this.pcMode && this._watchHud) this.scheduleWatchGeometry();
 			}
 			if ((this.isPlaying || this._watchControlsAtEnd) && !this.isPaused &&
 				!this._progressScrub && !this._openControlPopup && !this._controlsKeyboardFocus?.()) {
@@ -7800,7 +7931,6 @@
 			if (this.container.classList.contains('show-controls')) {
 				this.container.classList.remove('show-controls');
 				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
-				else if (this.pcMode && this._watchHud) this.scheduleWatchGeometry();
 			}
 		}
 
