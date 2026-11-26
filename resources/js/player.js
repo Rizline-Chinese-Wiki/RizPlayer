@@ -2252,13 +2252,6 @@
 				autograph.setAttribute('height', 65*s);
 				write(watchLabel, '请观赏', cx-181*s, cy+491*s, 26);
 				const author = metadata.designer || metadata.chartDesigner;
-				const creditsBottom = h - (author ? 73 : 116.25)*s;
-				const creditsTop = h - (metadata.illustrator ? 116.25 : 73)*s;
-				const lift = Number.isFinite(geometry.controlsTop)
-					? Math.max(0, creditsBottom + 14*s + 6 - geometry.controlsTop) : 0;
-				// Lift the credits only; clamp against the badge on a short stage.
-				const dy = Math.min(lift, Math.max(0, creditsTop - cy - 544*s));
-				credits.setAttribute('transform', 'translate(0 ' + -dy + ')');
 				write(illustrator, metadata.illustrator ? '插画设计：'+metadata.illustrator : '', 62*s, h-116.25*s, 24, detailAlpha * fade);
 				write(designer, author ? '关卡设计：'+author : '', 62*s, h-73*s, 24, detailAlpha * fade);
 			}
@@ -5986,7 +5979,6 @@
 			const layout = { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' };
 			const geometry = { width, height };
 			const wide = this.pcMode && width > height;
-			const controls = this._controlsWrapper;
 			if (wide) {
 				// 使用整个 PC 合成画面的外框。离屏谱面只用于确定两侧可放文字的宽度。
 				const field = this.gameCanvas;
@@ -6009,19 +6001,6 @@
 					intersect(this.getFullscreenContentBox(this.container));
 				}
 				geometry.hudClip = hudClip;
-			}
-			// 片头作者署名仍沿用原有的控件避让；正片底部信息不读取控制栏。
-			if (phase?.type === 'intro' && controls && !this.isLocked && (this.isPaused || this.controlsVisible) &&
-				(wide || this.isCoarseInputDevice())) {
-				const overlaps = bounds => bounds?.height > 0 && bounds.width > 0 && bounds.bottom > overlayTop &&
-					bounds.top < overlayTop + height && bounds.right > overlayLeft && bounds.left < overlayLeft + width;
-				const wrapper = controls.getBoundingClientRect();
-				if (overlaps(wrapper)) {
-					// PC 优先避开实际控件，而不是它上方的装饰渐变。
-					const activeBounds = wide ? [this.progressSlider?.parentElement, this._inlineControlRow]
-						.map(el => el?.getBoundingClientRect()).filter(overlaps) : [];
-					geometry.controlsTop = (activeBounds.length ? Math.min(...activeBounds.map(r => r.top)) : wrapper.top) - overlayTop;
-				}
 			}
 			const place = node => {
 				for (const [property, value] of Object.entries(layout)) {
@@ -7890,7 +7869,6 @@
 			if (this._controlsWrapper) this._controlsWrapper.inert = false;
 			if (!this.container.classList.contains('show-controls')) {
 				this.container.classList.add('show-controls');
-				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
 			}
 			if ((this.isPlaying || this._watchControlsAtEnd) && !this.isPaused &&
 				!this._progressScrub && !this._openControlPopup && !this._controlsKeyboardFocus?.()) {
@@ -7930,7 +7908,6 @@
 			if (this._controlsWrapper) this._controlsWrapper.inert = true;
 			if (this.container.classList.contains('show-controls')) {
 				this.container.classList.remove('show-controls');
-				if (this._watchPhase?.type === 'intro' || this._watchScrubVisual?.type === 'intro') this.paintWatchDisplay();
 			}
 		}
 
