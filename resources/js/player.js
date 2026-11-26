@@ -3945,6 +3945,9 @@
 			// 尚未加载时加载贴图
 			if (!this.texturesLoaded && this.assetsPath) {
 				this.loadTextures();
+			} else if (!this.exportMode && this.assetsPath && this._hitFxSource?.settled && !this._hitFxSource.current) {
+				// 重播时重试此前失败的图集，不阻塞播放，也不重载其他贴图。
+				this.selectHitFxSource(normalizeHitFxQuality(this.hitFxQuality));
 			}
 
 			// 校验谱面结构
@@ -5213,7 +5216,8 @@
 			const previewQuality = normalizeHitFxQuality(this.hitFxQuality);
 			const source = !this.assetsPath ? this._hitFxSource
 				: quality !== previewQuality ? getHitFxSource(this.assetsPath, quality)
-				: this._hitFxSourceQuality === quality && this._hitFxSource
+				: this._hitFxSourceQuality === quality && this._hitFxSource &&
+					(!this._hitFxSource.settled || this._hitFxSource.current)
 					? this._hitFxSource : this.selectHitFxSource(quality);
 			let onAbort;
 			try {
