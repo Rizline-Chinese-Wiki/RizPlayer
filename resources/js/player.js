@@ -3605,6 +3605,7 @@
 		}
 
 		async load({ startPreview = true } = {}) {
+			if (startPreview && this.container.isConnected === false) return;
 			if (this.loadingController || (!startPreview && this.chart && (this.audioBuffer || this.html5Audio))) return;
 
 			// 从预播放进入加载时关闭同一个菜单，不留下隐形焦点。
@@ -3987,7 +3988,7 @@
 				return;
 			}
 
-			if (this._progressScrub) return;
+			if (this._progressScrub || this.container.isConnected === false) return;
 			const buffer = this.hitBuffers[bufferIndex] || this.hitBuffers[0];
 
 			if (buffer && this.audioContext && this.hitGainNode) {
@@ -4092,7 +4093,7 @@
 		}
 
 		start({ preserveControls = false } = {}) {
-			if (this._progressScrub || this._watchPhase) return;
+			if ((!this.exportMode && this.container.isConnected === false) || this._progressScrub || this._watchPhase) return;
 			if (this.watchUsesTimeline() && this.pauseTime >= this.audioDuration) return;
 			this._watchControlsAtEnd = false;
 			const ticket = this._watchPlaybackTicket = { chart: this.chart };
@@ -4271,6 +4272,10 @@
 		}
 
 		loop(timestamp) {
+			if (!this.exportMode && this.container.isConnected === false) {
+				this.stopPreviewForPageLeave();
+				return;
+			}
 			if (!this.isPlaying || this.isPaused || this._progressScrub || this._watchPhase) return;
 
 			// 页面恢复后，音频可能已自然结束，但旧的 ended 仍在等待派发。
@@ -5542,6 +5547,13 @@
 			}
 		}
 
+		stopPreviewForPageLeave() {
+			if (this.exportMode) return;
+			this.loadingController?.abort();
+			this.cancelPreviewHitSounds();
+			this.stop();
+		}
+
 		stop(reachedEnd = false, preserveWatchControls = false) {
 			this._pendingPreviewPreparation?.abort();
 			this.cancelWatchPhase();
@@ -6129,7 +6141,7 @@
 		}
 
 		beginWatchPhase(type, options = {}) {
-			if (!this.watchOption(type) || !this.chart || !(this.audioDuration > 0)) return false;
+			if ((!this.exportMode && this.container.isConnected === false) || !this.watchOption(type) || !this.chart || !(this.audioDuration > 0)) return false;
 			this._watchControlsAtEnd = false;
 			this.prepareWatchMasks();
 			this.cancelWatchPhase();
@@ -10466,6 +10478,13 @@
 	} else {
 		initAllPlayers();
 	}
+
+	// 内联导航不会销毁文档；在正文真正替换前停止旧谱面。
+	window.addEventListener('rizsoftnav:beforeUnload', () => {
+		for (const container of document.querySelectorAll('.rizplayer-container')) {
+			container.rizPlayerInstance?.stopPreviewForPageLeave();
+		}
+	});
 
 	// 接入 MediaWiki 的内容加载钩子
 	if (typeof mw !== 'undefined' && mw.hook) {
