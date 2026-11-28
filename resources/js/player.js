@@ -2575,6 +2575,7 @@
 			this.playBtn = container.querySelector('.rizplayer-play-btn');
 			this.loadingDiv = container.querySelector('.rizplayer-loading');
 			this.loadingText = this.loadingDiv ? this.loadingDiv.querySelector('span') : null;
+			this.loadingDiv?.setAttribute('role', 'status');
 			this.bufferingDiv = container.querySelector('.rizplayer-buffering');
 			this.header = container.querySelector('.rizplayer-diff-bar');
 			this.lockIndicator = container.querySelector('.rizplayer-lock-indicator');
@@ -3611,7 +3612,10 @@
 				this.setControlPopup(null, { immediate: true });
 			this.playBtn.disabled = true;
 			this.playBtn.style.display = 'none';
-			if (this.loadingDiv) this.loadingDiv.style.display = 'flex';
+			if (this.loadingDiv) {
+				this.loadingDiv.classList.remove('is-error');
+				this.loadingDiv.style.display = 'flex';
+			}
 			if (this.loadingText) this.loadingText.textContent = '加载谱面和音频...';
 
 			const controller = this.loadingController = new AbortController();
@@ -3652,17 +3656,13 @@
 				if (!this.audioContext) {
 					this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
 				}
-				const requestChart = (url, requestSignal) => fetch(url, { signal: requestSignal }).then(response => {
-					if (!response.ok) throw new Error('Chart not found: ' + response.status);
-					return response.json();
-				});
 				let earlyChart;
 				if (this.audioContext.state === 'suspended') {
 					// 在同一点击中恢复音频，并只并行请求当前谱面；音乐和贴图不提前加载。
 					const url = this.getUrls(this.normalDiffs[this.currentDiffIndex]).chart;
 					const lookahead = new AbortController();
 					signal.addEventListener('abort', () => lookahead.abort(signal.reason), { once: true });
-					const request = requestChart(url, lookahead.signal);
+					const request = this.loadPreviewChart(url, lookahead.signal);
 					// 恢复音频尚未完成时，网络错误也必须有处理器。
 					request.catch(() => {});
 					earlyChart = { url, lookahead, request };
@@ -3682,7 +3682,7 @@
 					earlyChart.lookahead.abort();
 					earlyChart = null;
 				}
-				const chartRequest = earlyChart ? earlyChart.request : requestChart(urls.chart, signal);
+				const chartRequest = earlyChart ? earlyChart.request : this.loadPreviewChart(urls.chart, signal);
 				const audioRequest = this.loadPreviewAudio(urls.audio, signal).then(audio => {
 					loadedAudio = audio;
 					return audio;
@@ -3705,6 +3705,7 @@
 				this.initRenderObjects();
 				if (startPreview) this.startLoadedPreview();
 			} catch (error) {
+				const showError = startPreview && !signal.aborted && this.container.isConnected;
 				controller.abort();
 				if (loadedAudio?.element) {
 					loadedAudio.element.removeAttribute('src');
@@ -3719,7 +3720,11 @@
 				this.updateSongProgress(null);
 				this.playBtn.disabled = false;
 				this.playBtn.style.display = '';
-				if (this.loadingDiv) this.loadingDiv.style.display = 'none';
+				if (this.loadingDiv) {
+					this.loadingDiv.classList.toggle('is-error', showError);
+					this.loadingDiv.style.display = showError ? 'flex' : 'none';
+				}
+				if (showError && this.loadingText) this.loadingText.textContent = '谱面或音频加载失败，点击播放重试';
 			} finally {
 				this._pendingPreviewPreparation = null;
 				this.loadingController = null;
@@ -3732,6 +3737,7 @@
 		}
 
 		startLoadedPreview(skipIntro = false) {
+			if (this.loadingDiv) this.loadingDiv.style.display = 'none';
 			this.overlay.classList.add('hidden');
 			this.container.querySelector('.rizplayer-controls-wrapper').classList.add('visible');
 			this._watchFinished = false;
@@ -3743,25 +3749,71 @@
 			this.start();
 		}
 
-		async loadPreviewAudio(url, signal) {
+		async readPreviewAsset(url, signal, read, timeout) {
+			signal.throwIfAborted();
+			const controller = new AbortController();
+			const abort = () => controller.abort(signal.reason);
+			signal.addEventListener('abort', abort, { once: true });
+			const timer = setTimeout(() => controller.abort(), timeout);
 			try {
-				const response = await fetch(url, { mode: 'cors', signal });
+				const response = await fetch(url, { mode: 'cors', signal: controller.signal });
 				if (!response.ok) throw new Error('HTTP ' + response.status);
-				const bytes = await response.arrayBuffer();
+				return await read(response);
+			} finally {
+				clearTimeout(timer);
+				signal.removeEventListener('abort', abort);
+			}
+		}
+
+		async loadPreviewChart(url, signal) {
+			const source = new URL(url, document.baseURI);
+			if (source.origin === 'https://pan.rizwiki.cn' && !source.search && source.pathname.startsWith('/d/chart/')) {
+				source.pathname = source.pathname.replace('/d/chart/', '/p/chart/');
+				try {
+					return await this.readPreviewAsset(source.href, signal, response => response.json(), 8000);
+				} catch {
+					signal.throwIfAborted();
+				}
+			}
+			return this.readPreviewAsset(url, signal, response => response.json(), 10000);
+		}
+
+		async loadPreviewAudio(url, signal) {
+			const source = new URL(url, document.baseURI);
+			const audioKey = source.origin === 'https://pan.rizwiki.cn' && !source.search
+				? source.pathname.match(/^\/d\/song\/([^/]+)\.mp3$/)?.[1]
+				: null;
+			const scriptPath = window.mw?.config?.get('wgScriptPath');
+			const backup = audioKey && typeof scriptPath === 'string'
+				? scriptPath + '/rest.php/rizplayer/v1/preview-audio/' + audioKey
+				: null;
+			try {
+				const bytes = await this.readPreviewAsset(url, signal, response => response.arrayBuffer(), backup ? 4800 : 8000);
 				if (bytes.byteLength < 1000) throw new Error('Audio file is too small');
 				const buffer = await this.audioContext.decodeAudioData(bytes);
 				signal.throwIfAborted();
 				return { buffer, element: null, duration: buffer.duration };
-			} catch (error) {
+			} catch {
 				signal.throwIfAborted();
 			}
+			if (backup) {
+				try {
+					return await this.loadStreamingPreviewAudio(backup, signal);
+				} catch {
+					signal.throwIfAborted();
+				}
+			}
+			return this.loadStreamingPreviewAudio(url, signal);
+		}
 
+		async loadStreamingPreviewAudio(url, signal) {
+			signal.throwIfAborted();
 			const element = new Audio();
 			await new Promise((resolve, reject) => {
 				const finish = error => {
 					clearTimeout(timer);
 					signal.removeEventListener('abort', onAbort);
-					element.oncanplaythrough = null;
+					element.oncanplay = null;
 					element.onerror = null;
 					if (error) {
 						element.removeAttribute('src');
@@ -3774,7 +3826,7 @@
 				const onAbort = () => finish(signal.reason);
 				const timer = setTimeout(() => finish(new Error('Audio timeout')), 15000);
 				signal.addEventListener('abort', onAbort, { once: true });
-				element.oncanplaythrough = () => finish();
+				element.oncanplay = () => finish();
 				element.onerror = () => finish(new Error('Audio playback failed'));
 				element.src = url;
 				element.load();
@@ -4095,6 +4147,9 @@
 
 			this.isPlaying = true;
 			this.isPaused = false;
+			if (this.container.isConnected && !this.exportMode) {
+				window.dispatchEvent(new Event('rizplayer:play'));
+			}
 			this.updatePauseButton();
 
 			// 添加 playing 类，启用控制栏自动收起

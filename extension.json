@@ -23,6 +23,14 @@
 	"Hooks": {
 		"ParserFirstCallInit": "main"
 	},
+	"RestRoutes": [
+		{
+			"path": "/rizplayer/v1/preview-audio/{name}",
+			"method": "GET",
+			"class": "MediaWiki\\Extension\\RizPlayer\\Rest\\PreviewAudioHandler",
+			"services": [ "HttpRequestFactory" ]
+		}
+	],
 	"ResourceModules": {
 		"ext.rizplayer.core": {
 		"scripts": [

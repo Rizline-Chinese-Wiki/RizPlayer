@@ -159,6 +159,16 @@ class Hooks implements ParserFirstCallInitHook {
 		return [ $chartName, $audioName ];
 	}
 
+	public static function isMappedAudioName( string $name ): bool {
+		foreach ( self::loadTrackMapping() ?? [] as $song ) {
+			$key = $song['music'] ?? $song['id'] ?? null;
+			if ( is_string( $key ) && explode( '.', $key, 2 )[0] === $name ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * Render the player
 	 *

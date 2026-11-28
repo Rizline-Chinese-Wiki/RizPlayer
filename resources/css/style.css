@@ -342,6 +342,15 @@ td.rizplayer-diff-bar {
 	font-size: 0.85em;
 }
 
+.rizplayer-loading.is-error {
+	margin: 12px 16px 0;
+	text-align: center;
+}
+
+.rizplayer-loading.is-error .rizplayer-spinner {
+	display: none;
+}
+
 .rizplayer-spinner {
 	width: 36px;
 	height: 36px;
