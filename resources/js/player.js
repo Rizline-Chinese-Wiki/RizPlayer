@@ -238,7 +238,7 @@
 	const _tintCtx = _tintCanvas.getContext('2d');
 	const _tintCache = new Map();
 	const _tintImageIds = new WeakMap();
-	const TINT_CACHE_PIXEL_LIMIT = 4 * 1024 * 1024;
+	const TINT_CACHE_PIXEL_LIMIT = 8 * 1024 * 1024;
 	let _nextTintImageId = 1;
 	let _tintCachePixels = 0;
 
@@ -263,25 +263,35 @@
 			return cached.canvas;
 		}
 
-		const canvas = document.createElement('canvas');
-		canvas.width = width;
-		canvas.height = height;
+		const pixels = width * height;
+		let canvas = null;
+		while (_tintCachePixels + pixels > TINT_CACHE_PIXEL_LIMIT && _tintCache.size > 1) {
+			const oldestKey = _tintCache.keys().next().value;
+			const oldest = _tintCache.get(oldestKey);
+			_tintCache.delete(oldestKey);
+			_tintCachePixels -= oldest.pixels;
+			if (!canvas && oldest.canvas.width === width && oldest.canvas.height === height) {
+				canvas = oldest.canvas;
+			} else {
+				oldest.canvas.width = oldest.canvas.height = 0;
+			}
+		}
+		if (!canvas) {
+			canvas = document.createElement('canvas');
+			canvas.width = width;
+			canvas.height = height;
+		}
 		const ctx = canvas.getContext('2d');
+		ctx.clearRect(0, 0, width, height);
+		ctx.globalCompositeOperation = 'source-over';
 		ctx.drawImage(img, 0, 0, width, height);
 		ctx.globalCompositeOperation = 'source-atop';
 		ctx.fillStyle = `rgb(${color.r || 0},${color.g || 0},${color.b || 0})`;
 		ctx.fillRect(0, 0, width, height);
 		ctx.globalCompositeOperation = 'source-over';
 
-		const pixels = width * height;
 		_tintCache.set(key, { canvas, pixels });
 		_tintCachePixels += pixels;
-		while (_tintCachePixels > TINT_CACHE_PIXEL_LIMIT && _tintCache.size > 1) {
-			const oldestKey = _tintCache.keys().next().value;
-			const oldest = _tintCache.get(oldestKey);
-			_tintCache.delete(oldestKey);
-			_tintCachePixels -= oldest.pixels;
-		}
 
 		return canvas;
 	}
@@ -394,7 +404,8 @@
 	// 图集矩形及相对未裁切帧的 X/Y。只裁全透明外部，不移动动画锚点。
 	const HITFX_HQ_RECTS = [null,[2849,2053,188,188,162,162],[2733,2551,266,266,123,123],[2417,2551,314,314,99,99],[2065,2551,350,350,81,81],[1687,2551,376,376,68,68],[1289,2551,396,396,58,58],[873,2551,414,414,49,49],[443,2551,428,428,42,42],[1,2551,440,440,36,36],[2397,2053,450,450,31,31],[1937,2053,458,458,27,27],[1469,2053,466,466,23,23],[993,2053,474,474,19,19],[2571,515,478,478,17,17],[2571,1,484,484,14,14],[2567,1029,488,488,12,12],[499,2053,492,492,10,10],[1,2053,496,496,8,8],[2535,1543,498,498,7,7],[2031,1543,502,502,5,5],[1019,1543,504,504,4,4],[1525,1543,504,504,4,4],[511,1543,506,506,3,3],[1,1543,508,508,2,2],[1543,1029,510,510,1,1],[2055,1029,510,510,1,1],[1,1,512,512,0,0],[515,1,512,512,0,0],[1029,1,512,512,0,0],[1543,1,512,512,0,0],[2057,1,512,512,0,0],[1,515,512,512,0,0],[515,515,512,512,0,0],[1029,515,512,512,0,0],[1543,515,512,512,0,0],[2057,515,512,512,0,0],[1,1029,512,512,0,0],[515,1029,512,512,0,0],[1029,1029,512,512,0,0],null];
 	const HITFX_LOAD_LIMIT_MS = 20000, HITFX_SOURCE_CACHE_LIMIT = 2;
-	const HITFX_TINT_PIXEL_BUDGET = 2 * 1024 * 1024; // RGBA 8 MiB，含缓存的预着色表面。
+	const HITFX_TINT_PIXEL_BUDGET = 12 * 1024 * 1024;
+	const _hitFxFreePool = [];
 	const hitFxSources = new Map(), hitFxTints = new Map();
 	let hitFxTintPixels = 0, hitFxSourceId = 0;
 
@@ -500,15 +511,24 @@
 		}
 		const pixels = size * size;
 		let canvas;
-		while (hitFxTintPixels + pixels > HITFX_TINT_PIXEL_BUDGET) {
+		while (hitFxTintPixels + pixels > HITFX_TINT_PIXEL_BUDGET && hitFxTints.size > 0) {
 			const [firstKey, first] = hitFxTints.entries().next().value;
 			hitFxTints.delete(firstKey);
 			hitFxTintPixels -= first.width * first.height;
 			if (!canvas && first.width === size) canvas = first;
-			else first.width = first.height = 1;
+			else if (_hitFxFreePool.length < 16) _hitFxFreePool.push(first);
+			else first.width = first.height = 0;
 		}
 		if (!canvas) {
-			canvas = document.createElement('canvas');
+			for (let pi = _hitFxFreePool.length - 1; pi >= 0; pi--) {
+				if (_hitFxFreePool[pi].width === size) {
+					canvas = _hitFxFreePool.splice(pi, 1)[0];
+					break;
+				}
+			}
+		}
+		if (!canvas) {
+			canvas = _hitFxFreePool.pop() || document.createElement('canvas');
 			canvas.width = canvas.height = size;
 		}
 		const ctx = canvas.getContext('2d');
@@ -564,6 +584,8 @@
 			if (oldest.canvas.width === cw && oldest.canvas.height === cw) {
 				canvas = oldest.canvas;
 				ctx = oldest.ctx;
+			} else {
+				oldest.canvas.width = oldest.canvas.height = 0;
 			}
 		}
 		if (!canvas) {
@@ -804,8 +826,8 @@
 
 	// 三角形共享边按同一归属规则处理；局部折返真正交叠时仍按三角形顺序合成。
 	// 大笔画在同一绘制位置提交不重叠的像素块，不因尺寸重算弧长。
-	const GUIDE_ARC_SINGLE_PIXELS = 450000, GUIDE_ARC_MAX_CACHE_PIXELS = 2 * 1024 * 1024;
-	const GUIDE_ARC_TILE_EDGE = 192, GUIDE_ARC_TILE_CACHE_PIXELS = 512 * 1024;
+	const GUIDE_ARC_SINGLE_PIXELS = 450000, GUIDE_ARC_MAX_CACHE_PIXELS = 6 * 1024 * 1024;
+	const GUIDE_ARC_TILE_EDGE = 192, GUIDE_ARC_TILE_CACHE_PIXELS = 3 * 1024 * 1024;
 	const GUIDE_ARC_COMPACT_MIN_PIXELS = 1000000;
 	const guideArcCache = new Map(), guideArcTileCache = new Map();
 	let guideArcScratch, guideArcCachePixels = 0, guideArcTilePixels = 0;
@@ -838,8 +860,11 @@
 	// 判定线柔边取自原版线纹理横向 Alpha，线帽沿用原画法。
 	const GUIDE_ARC_TRANSVERSE_ALPHA = [11, 25, 42, 61, 82, 103, 126, 149, 171, 191, 211, 228, 243, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 243, 228, 211, 192, 171, 149, 127, 104, 82, 61, 42, 25, 11];
 	function guideArcFeather(v) {
-		const k=Math.min(126,Math.max(0,v*127-.5)), i=Math.floor(k);
-		return (GUIDE_ARC_TRANSVERSE_ALPHA[i]+(GUIDE_ARC_TRANSVERSE_ALPHA[Math.min(i+1,126)]-GUIDE_ARC_TRANSVERSE_ALPHA[i])*(k-i))/255;
+		const k = v * 127 - .5;
+		if (k >= 14 && k <= 111) return 1;
+		const kc = k <= 0 ? 0 : k >= 126 ? 126 : k;
+		const i = kc | 0;
+		return (GUIDE_ARC_TRANSVERSE_ALPHA[i] + (GUIDE_ARC_TRANSVERSE_ALPHA[i < 126 ? i + 1 : 126] - GUIDE_ARC_TRANSVERSE_ALPHA[i]) * (kc - i)) / 255;
 	}
 
 	function paintGuideArc(ctx, canvas, mesh, color0, color1, cacheKey = null, ox = 0, oy = 0, compactTiles = true) {
@@ -978,7 +1003,7 @@
 		if (!raster) return true;
 		const pixels=w*h;
 		if (cacheKey) {
-			while (guideArcCachePixels + pixels > GUIDE_ARC_MAX_CACHE_PIXELS || guideArcCache.size >= 256) {
+			while (guideArcCachePixels + pixels > GUIDE_ARC_MAX_CACHE_PIXELS || guideArcCache.size >= 1024) {
 				const oldest=guideArcCache.keys().next().value, old=guideArcCache.get(oldest);
 				guideArcCache.delete(oldest);
 				guideArcCachePixels -= old.layer.width * old.layer.height;
@@ -993,7 +1018,7 @@
 
 	function rememberGuideArcTile(key, tile) {
 		const pixels=tile?(packedGuideTile.get(tile)?.[4] ?? tile.width*tile.height):0;
-		while(guideArcTilePixels+pixels>GUIDE_ARC_TILE_CACHE_PIXELS || guideArcTileCache.size>=128) {
+		while(guideArcTilePixels+pixels>GUIDE_ARC_TILE_CACHE_PIXELS || guideArcTileCache.size>=512) {
 			const oldest=guideArcTileCache.keys().next().value, previous=guideArcTileCache.get(oldest);
 			guideArcTileCache.delete(oldest);
 			if(previous)guideArcTilePixels-=(packedGuideTile.get(previous)?.[4] ?? previous.width*previous.height);
@@ -1025,7 +1050,8 @@
 			tiles: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
 			cSlot: 0, tSlot: 0,
 			samples: new Uint32Array(Math.min(GUIDE_ARC_SINGLE_PIXELS, 262144) * 4),
-			first: new Int32Array(1024), last: new Int32Array(1024)
+			first: new Int32Array(1024), last: new Int32Array(1024),
+			imgData: null, imgU32: null, imgW: 0, imgH: 0
 		};
 		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(Math.max(pixels * 4, Math.min(GUIDE_ARC_SINGLE_PIXELS * 4, stage.samples.length * 2)));
 		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
@@ -1120,21 +1146,21 @@
 		}
 		if (right<left) return null;
 		const width=right-left+1, height=bottom-top+1;
-		const out=lctx.createImageData(width,height), data=out.data;
-		for(let y=top; y<=bottom; y++) {
-			for(let x=first[y],p=((y-top)*width+x-left)*4; x<=final[y]; x++,p+=4) {
-				const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
-				samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
-				const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
-				if (!a) continue;
-				const f=255/a;
-				data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
-				data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
-				data[p+2]=(((c0>>>16)&255)+((c1>>>16)&255)+((c2>>>16)&255)+((c3>>>16)&255))*f;
-				data[p+3]=a/4;
-			}
-		}
 		if (pack) {
+			const out=lctx.createImageData(width,height), data=out.data;
+			for(let y=top; y<=bottom; y++) {
+				for(let x=first[y],p=((y-top)*width+x-left)*4; x<=final[y]; x++,p+=4) {
+					const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
+					samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
+					const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
+					if (!a) continue;
+					const f=255/a;
+					data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
+					data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
+					data[p+2]=(((c0>>>16)&255)+((c1>>>16)&255)+((c2>>>16)&255)+((c3>>>16)&255))*f;
+					data[p+3]=a/4;
+				}
+			}
 			if (isExactGuideTileCrop(pack,left,top,width,height)) {
 				layer.width=width; layer.height=height;
 				layer.getContext("2d").putImageData(out,0,0);
@@ -1142,17 +1168,46 @@
 				return layer;
 			}
 			layer.width=w; layer.height=h;
-		}
-		if (!destination) {
-			// 同一画布可能复用给完全不同的线段，需清掉上一次留下的区域。
-			const previous = scratchEntry.dirty;
-			if (previous && (previous[0]<left || previous[1]<top ||
-				previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
-				lctx.clearRect(previous[0],previous[1],previous[2],previous[3]);
+			lctx.putImageData(out,left,top);
+		} else {
+			if (!stage.imgData || stage.imgW < width || stage.imgH < height) {
+				stage.imgW = Math.max(stage.imgW, width, 256);
+				stage.imgH = Math.max(stage.imgH, height, 256);
+				stage.imgData = lctx.createImageData(stage.imgW, stage.imgH);
+				stage.imgU32 = new Uint32Array(stage.imgData.data.buffer);
 			}
-			scratchEntry.dirty = [left,top,width,height];
+			const out = stage.imgData, data = out.data, u32 = stage.imgU32, strideW = stage.imgW;
+			for (let y = top; y <= bottom; y++) {
+				const rowOff = (y - top) * strideW;
+				const fx = first[y], lx = final[y];
+				if (fx > lx) {
+					u32.fill(0, rowOff, rowOff + width);
+					continue;
+				}
+				if (fx > left) u32.fill(0, rowOff, rowOff + (fx - left));
+				if (lx < right) u32.fill(0, rowOff + (lx - left + 1), rowOff + width);
+				for (let x = fx, idx = rowOff + (fx - left), p = idx * 4; x <= lx; x++, idx++, p += 4) {
+					const i = y * sw * 2 + x * 2, c0 = samples[i], c1 = samples[i+1], c2 = samples[i+sw], c3 = samples[i+sw+1];
+					samples[i] = samples[i+1] = samples[i+sw] = samples[i+sw+1] = 0;
+					const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
+					if (!a) { u32[idx] = 0; continue; }
+					const f = 255 / a;
+					data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
+					data[p+1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
+					data[p+2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
+					data[p+3] = a / 4;
+				}
+			}
+			if (!destination) {
+				const previous = scratchEntry.dirty;
+				if (previous && (previous[0]<left || previous[1]<top ||
+					previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
+					lctx.clearRect(previous[0],previous[1],previous[2],previous[3]);
+				}
+				scratchEntry.dirty = [left,top,width,height];
+			}
+			lctx.putImageData(out, left, top, 0, 0, width, height);
 		}
-		lctx.putImageData(out,left,top);
   if (trackTile) guideArcDirtyTile.set(layer,[left,top,width,height]);
 		return layer;
 	}
@@ -1165,7 +1220,8 @@
 			tiles: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
 			cSlot: 0, tSlot: 0,
 			samples: new Uint32Array(Math.min(GUIDE_ARC_SINGLE_PIXELS, 262144) * 4),
-			first: new Int32Array(1024), last: new Int32Array(1024)
+			first: new Int32Array(1024), last: new Int32Array(1024),
+			imgData: null, imgU32: null, imgW: 0, imgH: 0
 		};
 		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(Math.max(pixels * 4, Math.min(GUIDE_ARC_SINGLE_PIXELS * 4, stage.samples.length * 2)));
 		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
@@ -1265,21 +1321,21 @@
 		}
 		if (right<left) return null;
 		const width=right-left+1, height=bottom-top+1;
-		const out=lctx.createImageData(width,height), data=out.data;
-		for(let y=top; y<=bottom; y++) {
-			for(let x=first[y],p=((y-top)*width+x-left)*4; x<=final[y]; x++,p+=4) {
-				const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
-				samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
-				const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
-				if (!a) continue;
-				const f=255/a;
-				data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
-				data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
-				data[p+2]=(((c0>>>16)&255)+((c1>>>16)&255)+((c2>>>16)&255)+((c3>>>16)&255))*f;
-				data[p+3]=a/4;
-			}
-		}
 		if (pack) {
+			const out=lctx.createImageData(width,height), data=out.data;
+			for(let y=top; y<=bottom; y++) {
+				for(let x=first[y],p=((y-top)*width+x-left)*4; x<=final[y]; x++,p+=4) {
+					const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
+					samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
+					const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
+					if (!a) continue;
+					const f=255/a;
+					data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
+					data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
+					data[p+2]=(((c0>>>16)&255)+((c1>>>16)&255)+((c2>>>16)&255)+((c3>>>16)&255))*f;
+					data[p+3]=a/4;
+				}
+			}
 			if (isExactGuideTileCrop(pack,left,top,width,height)) {
 				layer.width=width; layer.height=height;
 				layer.getContext("2d").putImageData(out,0,0);
@@ -1287,17 +1343,46 @@
 				return layer;
 			}
 			layer.width=w; layer.height=h;
-		}
-		if (!destination) {
-			// 同一画布可能复用给完全不同的线段，需清掉上一次留下的区域。
-			const previous = scratchEntry.dirty;
-			if (previous && (previous[0]<left || previous[1]<top ||
-				previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
-				lctx.clearRect(previous[0],previous[1],previous[2],previous[3]);
+			lctx.putImageData(out,left,top);
+		} else {
+			if (!stage.imgData || stage.imgW < width || stage.imgH < height) {
+				stage.imgW = Math.max(stage.imgW, width, 256);
+				stage.imgH = Math.max(stage.imgH, height, 256);
+				stage.imgData = lctx.createImageData(stage.imgW, stage.imgH);
+				stage.imgU32 = new Uint32Array(stage.imgData.data.buffer);
 			}
-			scratchEntry.dirty = [left,top,width,height];
+			const out = stage.imgData, data = out.data, u32 = stage.imgU32, strideW = stage.imgW;
+			for (let y = top; y <= bottom; y++) {
+				const rowOff = (y - top) * strideW;
+				const fx = first[y], lx = final[y];
+				if (fx > lx) {
+					u32.fill(0, rowOff, rowOff + width);
+					continue;
+				}
+				if (fx > left) u32.fill(0, rowOff, rowOff + (fx - left));
+				if (lx < right) u32.fill(0, rowOff + (lx - left + 1), rowOff + width);
+				for (let x = fx, idx = rowOff + (fx - left), p = idx * 4; x <= lx; x++, idx++, p += 4) {
+					const i = y * sw * 2 + x * 2, c0 = samples[i], c1 = samples[i+1], c2 = samples[i+sw], c3 = samples[i+sw+1];
+					samples[i] = samples[i+1] = samples[i+sw] = samples[i+sw+1] = 0;
+					const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
+					if (!a) { u32[idx] = 0; continue; }
+					const f = 255 / a;
+					data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
+					data[p+1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
+					data[p+2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
+					data[p+3] = a / 4;
+				}
+			}
+			if (!destination) {
+				const previous = scratchEntry.dirty;
+				if (previous && (previous[0]<left || previous[1]<top ||
+					previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
+					lctx.clearRect(previous[0],previous[1],previous[2],previous[3]);
+				}
+				scratchEntry.dirty = [left,top,width,height];
+			}
+			lctx.putImageData(out, left, top, 0, 0, width, height);
 		}
-		lctx.putImageData(out,left,top);
   if (trackTile) guideArcDirtyTile.set(layer,[left,top,width,height]);
 		return layer;
 	}
@@ -3987,7 +4072,7 @@
 			// 停止播放，下次加载新谱面 (同 switchDifficulty)。
 			if (this.chart) {
 				this.stop();
-				this.chart = null;
+				this.releaseChartMemory();
 			}
 		}
 
@@ -4123,6 +4208,29 @@
 			// 正交相机沿 +Z 观察：远处先画；同一深度保留原来的谱面顺序。
 			this.judgedLineDepthPlan.sort((a, b) => b.depth - a.depth || a.order - b.order);
 			for (let i = 0; i < this.judgedLineDepthPlan.length; i++) this.judgedLineDepthPlan[i].depthOrder = i;
+			this._prewarmThemeAssets();
+		}
+
+		_prewarmThemeAssets() {
+			if (!this.chart?.themes?.length) return;
+			const sideTex = this.texReady('side') ? this.textures.side : null;
+			const holdTex = this.texReady('HoldLine512px') ? this.textures.HoldLine512px : null;
+			if (!sideTex && !holdTex) return;
+			const usedIdx = new Set([0]);
+			if (Array.isArray(this.chart.challengeTimes)) {
+				for (let i = 0; i < this.chart.challengeTimes.length; i++) {
+					usedIdx.add(this._getChallengeThemeIndex(i));
+				}
+			}
+			for (const i of usedIdx) {
+				if (i < 0 || i >= this.chart.themes.length) continue;
+				const c0 = this._getThemeColorByIndex(i, 0);
+				const c1 = this._getThemeColorByIndex(i, 1);
+				if (sideTex && c0) tintImgCached(sideTex, c0, sideTex.naturalWidth, sideTex.naturalHeight);
+				if (holdTex && c1 && holdTex.naturalWidth >= HOLD_STRIP_SOURCE_W && holdTex.naturalHeight >= HOLD_STRIP_SOURCE_H) {
+					getHoldStripLayers(holdTex, c1);
+				}
+			}
 		}
 
 		/**
@@ -4483,8 +4591,11 @@
 				&& Number.isFinite(lineFrame.sceneScale) && lineFrame.sceneScale > 0
 				&& Number.isFinite(lineFrame.speed) && lineFrame.speed > 0
 				&& Number.isFinite(frameScale) && frameScale > 0;
+			const activeRingLines = this._activeRingLines ||= [];
+			activeRingLines.length = 0;
 			for (const lineObj of this.lineInstances) {
 				lineObj.update(tick, frameScale, lineFrame);
+				if (lineObj._hasVisibleRing) activeRingLines.push(lineObj);
 			}
 
 			// Only TopSideBack participates in the two world-depth cuts.
@@ -4494,8 +4605,8 @@
 			// 第 5 场景中，上遮罩和前下遮罩先于判定环绘制。
 			// 边缘贴图按各自的前景顺序绘制。
 			this.drawCover(tick);
-			for (const lineObj of this.lineInstances) {
-				lineObj.draw(tick, true);
+			for (let i = 0; i < activeRingLines.length; i++) {
+				activeRingLines[i].draw(tick, true);
 			}
 			this.drawSideCovers(tick);
 
@@ -5430,8 +5541,16 @@
 				img.crossOrigin = null;
 				img.src = url;
 			};
+			const onLoaded = () => {
+				clearHandlers();
+				if (this.chart && (img === this.textures?.side || img === this.textures?.HoldLine512px)) {
+					if (this._prewarmTimer == null) {
+						this._prewarmTimer = setTimeout(() => { this._prewarmTimer = null; this._prewarmThemeAssets(); }, 0);
+					}
+				}
+			};
 			img.crossOrigin = 'anonymous';
-			img.onload = clearHandlers;
+			img.onload = onLoaded;
 			img.onerror = () => {
 				img.onerror = null;
 				fetch(url)
@@ -5619,11 +5738,53 @@
 			}
 		}
 
+		releaseChartMemory() {
+			this.chart = null;
+			this.guideArcGeometry = null;
+			this._rearMaskTimeline = null;
+			this._riztimeThemeStateCache = null;
+			this._watchOutroNoteEnds = null;
+			this._nativeNoteDepthPrevious = null;
+			this.canvasInstances = [];
+			this.lineInstances = [];
+			this.judgedLineDepthPlan = [];
+			this.noteInstances = [];
+			this.hitEffects = [];
+			if (this._activeRingLines) this._activeRingLines.length = 0;
+			if (this._nativeNoteCommands) this._nativeNoteCommands.length = 0;
+			releaseSharedRenderCaches(false);
+		}
+
 		stopPreviewForPageLeave() {
 			if (this.exportMode) return;
+			if (this._prewarmTimer != null) {
+				clearTimeout(this._prewarmTimer);
+				this._prewarmTimer = null;
+			}
 			this.loadingController?.abort();
 			this.cancelPreviewHitSounds();
 			this.stop();
+			this.releaseChartMemory();
+			this.audioBuffer = null;
+			this._previewDecodedAudioUrl = null;
+			this.audioDuration = 0;
+			if (this.html5Audio) {
+				try {
+					this.html5Audio.onended = this.html5Audio.onwaiting = this.html5Audio.onplaying = null;
+					this.html5Audio.removeAttribute('src');
+					this.html5Audio.load();
+				} catch (_) {}
+				this.html5Audio = null;
+				this.useHtml5Audio = false;
+			}
+			if (this.audioContext) {
+				try { this.audioContext.close?.(); } catch (_) {}
+				this.audioContext = null;
+				this.masterGainNode = null;
+				this.hitGainNode = null;
+				this._watchMusicGain = null;
+				this.hitBuffers = {};
+			}
 		}
 
 		stop(reachedEnd = false, preserveWatchControls = false) {
@@ -5692,7 +5853,7 @@
 			// 已加载过谱面时重新加载
 			if (this.chart) {
 				this.stop();
-				this.chart = null;
+				this.releaseChartMemory();
 			}
 		}
 
@@ -8993,11 +9154,12 @@
 		disappear() { this.targetAlpha = 0; }
 		
 		updateAlpha() {
-			// 将当前 alpha 逐步逼近目标 alpha (lerp 0.2)
+			if (this.nowAlpha === this.targetAlpha) {
+				this.lastAlpha = this.nowAlpha;
+				return;
+			}
 			this.lastAlpha = this.nowAlpha;
 			this.nowAlpha = this.lastAlpha + (this.targetAlpha - this.lastAlpha) * 0.2;
-			
-			// 足够接近时直接取目标值，避免浮点值反复更新。
 			if (Math.abs(this.targetAlpha - this.nowAlpha) < 0.001) {
 				this.nowAlpha = this.targetAlpha;
 			}
@@ -9039,6 +9201,7 @@
 		}
 
 		update(tick, scale, frameGeometry) {
+			this._hasVisibleRing = false;
 			this.updateAlpha();
 			const frame = ++this.judgedlineFrame;
 			
@@ -9167,6 +9330,10 @@
 				seg.scale = scale;
 				seg.lineVisible = lineVisible;
 				seg.ringVisible = ringVisible;
+				if (ringVisible) {
+					this._hasVisibleRing = true;
+					if (point.time !== nextPoint.time) seg._cachedRingX = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
+				}
 				seg.mixedExactRingHead = mixedExactRingHead && i === 0;
 				if (group?.nativeJoin || group?.nativeCircUV) {
 					seg.joinUnitX = scale * fieldWidth / GAME_SCENE_WIDTH;
@@ -9198,6 +9365,11 @@
 			const c = next.x2 - next.x1, d = next.y2 - next.y1;
 			if (!((a && !b && !c && d) || (!a && b && c && !d))) return false;
 			if ((Math.abs(a+c) + radius*4) * (Math.abs(b+d) + radius*4) > 40000) return false;
+			const cvs0 = this.player.canvas, hw0 = cvs0.width / 2;
+			const top0 = -cvs0.height / 2 - this.player.getJudgeLineOffset(), bot0 = top0 + cvs0.height;
+			const cullPad = radius * 4 + 4;
+			if (Math.max(seg.x1, seg.x2, next.x2) + cullPad < -hw0 || Math.min(seg.x1, seg.x2, next.x2) - cullPad > hw0 ||
+				Math.max(seg.y1, seg.y2, next.y2) + cullPad < top0 || Math.min(seg.y1, seg.y2, next.y2) - cullPad > bot0) return true;
 			const f = this.player.nativeCurveFrame;
 			const cvs = this.player.canvas, cv = this.player.canvasInstances[seg.point.canvasIndex];
 			const first = curveStrideForEndpoints(seg.point, seg.nextPoint, f, cv, cv);
@@ -9681,7 +9853,7 @@
 		drawJudgeRing(ctx, tick, segment) {
 			const cvs = this.player.canvas;
 			const { point, nextPoint, x1, y1, x2, y2, scale } = segment;
-			const x = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
+			const x = segment._cachedRingX !== undefined ? segment._cachedRingX : getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
 			const y = 0; // 判定线始终在 y=0
 
 			// 通过颜色索引获取判定环颜色
@@ -10693,11 +10865,86 @@
 		initAllPlayers();
 	}
 
-	// 内联导航不会销毁文档；在正文真正替换前停止旧谱面。
+	function freeOffscreenCanvas(canvas) {
+		if (canvas) {
+			canvas.width = 0;
+			canvas.height = 0;
+		}
+	}
+
+	function releaseSharedRenderCaches(includeTextures = true) {
+		for (const container of document.querySelectorAll('.rizplayer-container')) {
+			const inst = container.rizPlayerInstance;
+			if (inst && (inst.exportMode || (inst.isPlaying && !inst.isPaused))) return;
+		}
+		for (const entry of guideArcCache.values()) freeOffscreenCanvas(entry?.layer);
+		guideArcCache.clear();
+		guideArcCachePixels = 0;
+
+		for (const tile of guideArcTileCache.values()) freeOffscreenCanvas(tile);
+		guideArcTileCache.clear();
+		guideArcTilePixels = 0;
+
+		if (paintGradientStraightGuide._cache) {
+			for (const layer of paintGradientStraightGuide._cache.values()) freeOffscreenCanvas(layer);
+			paintGradientStraightGuide._cache.clear();
+		}
+		if (paintGradientStraightGuide._pool) {
+			for (const layer of paintGradientStraightGuide._pool) {
+				if (layer.width > 1 || layer.height > 1) { layer.width = 1; layer.height = 1; }
+			}
+		}
+		if (guideArcScratch) {
+			for (const item of guideArcScratch.canvases) {
+				if (item.canvas.width > 1 || item.canvas.height > 1) { item.canvas.width = 1; item.canvas.height = 1; }
+				item.dirty = null;
+			}
+			for (const item of guideArcScratch.tiles) {
+				if (item.canvas.width > 1 || item.canvas.height > 1) { item.canvas.width = 1; item.canvas.height = 1; }
+				item.dirty = null;
+			}
+			guideArcScratch.imgData = null;
+			guideArcScratch.imgU32 = null;
+			guideArcScratch.imgW = 0;
+			guideArcScratch.imgH = 0;
+			if (guideArcScratch.samples.length > 262144 * 4) {
+				guideArcScratch.samples = new Uint32Array(262144 * 4);
+			}
+		}
+		if (packedGuideFallback) freeOffscreenCanvas(packedGuideFallback);
+
+		if (!includeTextures) return;
+
+		for (const canvas of hitFxTints.values()) freeOffscreenCanvas(canvas);
+		hitFxTints.clear();
+		hitFxTintPixels = 0;
+		while (_hitFxFreePool.length) freeOffscreenCanvas(_hitFxFreePool.pop());
+
+		for (const entry of _tintCache.values()) freeOffscreenCanvas(entry?.canvas);
+		_tintCache.clear();
+		_tintCachePixels = 0;
+
+		for (const entry of _tintRegionCache.values()) freeOffscreenCanvas(entry?.canvas);
+		_tintRegionCache.clear();
+		if (_tintCanvas.width > 1 || _tintCanvas.height > 1) {
+			_tintCanvas.width = 1;
+			_tintCanvas.height = 1;
+		}
+	}
+
+	// 内联导航不会销毁文档；在正文真正替换前停止旧谱面并主动归还离屏画布与音频内存。
 	window.addEventListener('rizsoftnav:beforeUnload', () => {
 		for (const container of document.querySelectorAll('.rizplayer-container')) {
 			container.rizPlayerInstance?.stopPreviewForPageLeave();
 		}
+		releaseSharedRenderCaches(true);
+	});
+	window.addEventListener('pagehide', (event) => {
+		if (event.persisted) return;
+		for (const container of document.querySelectorAll('.rizplayer-container')) {
+			container.rizPlayerInstance?.stopPreviewForPageLeave();
+		}
+		releaseSharedRenderCaches(true);
 	});
 
 	// 接入 MediaWiki 的内容加载钩子
