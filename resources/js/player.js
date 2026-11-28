@@ -537,19 +537,52 @@
 		return tintHitRegion(img, sx, sy, frameSize, frameSize, frameSize, color);
 	}
 
+	const _tintImgIds = new WeakMap();
+	let _nextTintImgId = 1;
+	const _tintRegionCache = new Map();
+	const _TINT_REGION_CACHE_LIMIT = 96;
 	function tintHitRegion(img, sx, sy, sw, sh, size, color) {
-		// 粒子也复用 HitFX 图集的临时画布，只重绘左上角，不另建画布或缓存。
-		if (_tintCanvas.width !== HITFX_ATLAS_FRAME_SIZE) _tintCanvas.width = HITFX_ATLAS_FRAME_SIZE;
-		if (_tintCanvas.height !== HITFX_ATLAS_FRAME_SIZE) _tintCanvas.height = HITFX_ATLAS_FRAME_SIZE;
-		_tintCtx.clearRect(0, 0, size, size);
-		_tintCtx.globalAlpha = 1;
-		_tintCtx.globalCompositeOperation = 'source-over';
-		_tintCtx.drawImage(img, sx, sy, sw, sh, 0, 0, size, size);
-		_tintCtx.globalCompositeOperation = 'source-atop';
-		_tintCtx.fillStyle = `rgb(${color.r||0},${color.g||0},${color.b||0})`;
-		_tintCtx.fillRect(0, 0, size, size);
-		_tintCtx.globalCompositeOperation = 'source-over';
-		return _tintCanvas;
+		let imgId = _tintImgIds.get(img);
+		if (!imgId) {
+			imgId = _nextTintImgId++;
+			_tintImgIds.set(img, imgId);
+		}
+		const r = color.r || 0, g = color.g || 0, b = color.b || 0;
+		const key = `${imgId}|${sx}|${sy}|${sw}|${sh}|${size}|${r},${g},${b}`;
+		let entry = _tintRegionCache.get(key);
+		if (entry) {
+			_tintRegionCache.delete(key);
+			_tintRegionCache.set(key, entry);
+			return entry.canvas;
+		}
+		let canvas, ctx;
+		if (_tintRegionCache.size >= _TINT_REGION_CACHE_LIMIT) {
+			const oldestKey = _tintRegionCache.keys().next().value;
+			const oldest = _tintRegionCache.get(oldestKey);
+			_tintRegionCache.delete(oldestKey);
+			const cw = Math.max(size, HITFX_ATLAS_FRAME_SIZE);
+			if (oldest.canvas.width === cw && oldest.canvas.height === cw) {
+				canvas = oldest.canvas;
+				ctx = oldest.ctx;
+			}
+		}
+		if (!canvas) {
+			canvas = document.createElement('canvas');
+			const cw2 = Math.max(size, HITFX_ATLAS_FRAME_SIZE);
+			canvas.width = cw2;
+			canvas.height = cw2;
+			ctx = canvas.getContext('2d');
+		}
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+		ctx.globalAlpha = 1;
+		ctx.globalCompositeOperation = 'source-over';
+		ctx.drawImage(img, sx, sy, sw, sh, 0, 0, size, size);
+		ctx.globalCompositeOperation = 'source-atop';
+		ctx.fillStyle = `rgb(${r},${g},${b})`;
+		ctx.fillRect(0, 0, size, size);
+		ctx.globalCompositeOperation = 'source-over';
+		_tintRegionCache.set(key, { canvas, ctx });
+		return canvas;
 	}
 
 	function getEaseValue(easeType, progress) {
@@ -987,16 +1020,31 @@
 
 	function rasterGuideArc(list,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
 		const pixels = w*h, sw=w*2, sh=h*2;
-		const stage = guideArcScratch ||= { canvas: document.createElement('canvas'),
-			tile: document.createElement('canvas'), samples: new Uint32Array(0),
-			first: new Int32Array(0), last: new Int32Array(0) };
-		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(pixels * 4);
+		const stage = guideArcScratch ||= {
+			canvases: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
+			tiles: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
+			cSlot: 0, tSlot: 0,
+			samples: new Uint32Array(Math.min(GUIDE_ARC_SINGLE_PIXELS, 262144) * 4),
+			first: new Int32Array(1024), last: new Int32Array(1024)
+		};
+		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(Math.max(pixels * 4, Math.min(GUIDE_ARC_SINGLE_PIXELS * 4, stage.samples.length * 2)));
 		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
-		const layer=destination || (tile ? stage.tile : stage.canvas);
-		const dirtyKey = tile ? 'tileDirtyBounds' : 'canvasDirtyBounds';
-		if (!pack && (layer.width < w || layer.height < h || layer.width * layer.height > (tile ? GUIDE_ARC_TILE_EDGE**2 : GUIDE_ARC_SINGLE_PIXELS) || destination)) {
-			layer.width=w; layer.height=h;
-			if (!destination) stage[dirtyKey] = null;
+		let scratchEntry = null;
+		if (!destination) {
+			if (tile) { scratchEntry = stage.tiles[stage.tSlot]; stage.tSlot = (stage.tSlot + 1) & 3; }
+			else { scratchEntry = stage.canvases[stage.cSlot]; stage.cSlot = (stage.cSlot + 1) & 3; }
+		}
+		const layer = destination || scratchEntry.canvas;
+		const maxPix = tile ? GUIDE_ARC_TILE_EDGE ** 2 : GUIDE_ARC_SINGLE_PIXELS;
+		if (!pack) {
+			if (destination) {
+				layer.width = w; layer.height = h;
+			} else if (layer.width < w || layer.height < h || layer.width * layer.height > maxPix) {
+				const nw = Math.max(layer.width, w), nh = Math.max(layer.height, h);
+				if (nw * nh <= maxPix) { layer.width = nw; layer.height = nh; }
+				else { layer.width = w; layer.height = h; }
+				scratchEntry.dirty = null;
+			}
 		}
 		const lctx=layer.getContext('2d');
 		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
@@ -1097,12 +1145,12 @@
 		}
 		if (!destination) {
 			// 同一画布可能复用给完全不同的线段，需清掉上一次留下的区域。
-			const previous=stage[dirtyKey];
+			const previous = scratchEntry.dirty;
 			if (previous && (previous[0]<left || previous[1]<top ||
 				previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
-				lctx.clearRect(...previous);
+				lctx.clearRect(previous[0],previous[1],previous[2],previous[3]);
 			}
-			stage[dirtyKey]=[left,top,width,height];
+			scratchEntry.dirty = [left,top,width,height];
 		}
 		lctx.putImageData(out,left,top);
   if (trackTile) guideArcDirtyTile.set(layer,[left,top,width,height]);
@@ -1112,16 +1160,31 @@
 	// Keep the original raster for exports and small previews. Hoist only loop-invariant work here.
 	function rasterGuideArcScanFast(list,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
 		const pixels = w*h, sw=w*2, sh=h*2;
-		const stage = guideArcScratch ||= { canvas: document.createElement('canvas'),
-			tile: document.createElement('canvas'), samples: new Uint32Array(0),
-			first: new Int32Array(0), last: new Int32Array(0) };
-		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(pixels * 4);
+		const stage = guideArcScratch ||= {
+			canvases: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
+			tiles: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
+			cSlot: 0, tSlot: 0,
+			samples: new Uint32Array(Math.min(GUIDE_ARC_SINGLE_PIXELS, 262144) * 4),
+			first: new Int32Array(1024), last: new Int32Array(1024)
+		};
+		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(Math.max(pixels * 4, Math.min(GUIDE_ARC_SINGLE_PIXELS * 4, stage.samples.length * 2)));
 		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
-		const layer=destination || (tile ? stage.tile : stage.canvas);
-		const dirtyKey = tile ? 'tileDirtyBounds' : 'canvasDirtyBounds';
-		if (!pack && (layer.width < w || layer.height < h || layer.width * layer.height > (tile ? GUIDE_ARC_TILE_EDGE**2 : GUIDE_ARC_SINGLE_PIXELS) || destination)) {
-			layer.width=w; layer.height=h;
-			if (!destination) stage[dirtyKey] = null;
+		let scratchEntry = null;
+		if (!destination) {
+			if (tile) { scratchEntry = stage.tiles[stage.tSlot]; stage.tSlot = (stage.tSlot + 1) & 3; }
+			else { scratchEntry = stage.canvases[stage.cSlot]; stage.cSlot = (stage.cSlot + 1) & 3; }
+		}
+		const layer = destination || scratchEntry.canvas;
+		const maxPix = tile ? GUIDE_ARC_TILE_EDGE ** 2 : GUIDE_ARC_SINGLE_PIXELS;
+		if (!pack) {
+			if (destination) {
+				layer.width = w; layer.height = h;
+			} else if (layer.width < w || layer.height < h || layer.width * layer.height > maxPix) {
+				const nw = Math.max(layer.width, w), nh = Math.max(layer.height, h);
+				if (nw * nh <= maxPix) { layer.width = nw; layer.height = nh; }
+				else { layer.width = w; layer.height = h; }
+				scratchEntry.dirty = null;
+			}
 		}
 		const lctx=layer.getContext('2d');
 		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
@@ -1227,12 +1290,12 @@
 		}
 		if (!destination) {
 			// 同一画布可能复用给完全不同的线段，需清掉上一次留下的区域。
-			const previous=stage[dirtyKey];
+			const previous = scratchEntry.dirty;
 			if (previous && (previous[0]<left || previous[1]<top ||
 				previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
-				lctx.clearRect(...previous);
+				lctx.clearRect(previous[0],previous[1],previous[2],previous[3]);
 			}
-			stage[dirtyKey]=[left,top,width,height];
+			scratchEntry.dirty = [left,top,width,height];
 		}
 		lctx.putImageData(out,left,top);
   if (trackTile) guideArcDirtyTile.set(layer,[left,top,width,height]);
@@ -2569,7 +2632,7 @@
 			this.container = container;
 			this.canvas = container.querySelector('.rizplayer-canvas');
 			this.mainCanvas = this.canvas;
-			this.ctx = this.canvas.getContext('2d');
+			this.ctx = this.canvas.getContext('2d', { alpha: false });
 			this.overlay = container.querySelector('.rizplayer-overlay');
 			this.stage = container.querySelector('.rizplayer-stage');
 			this.playBtn = container.querySelector('.rizplayer-play-btn');
@@ -4638,14 +4701,23 @@
 
 		drawHitEffects(time, tick) {
 			let color;
-			for (let i = this.hitEffects.length - 1; i >= 0; i--) {
-				const effect = this.hitEffects[i];
+			const list = this.hitEffects;
+			let hasExpired = false;
+			for (let i = list.length - 1; i >= 0; i--) {
+				const effect = list[i];
 				if (time > effect.startTime + effect.duration) {
-					this.hitEffects.splice(i, 1);
+					hasExpired = true;
 				} else {
 					// 本帧普通 HitFX 共用当前的 Riztime 渐变色；BadHit 自取固定灰色。
 					effect.draw(time, tick, effect.isBad ? null : (color ??= this.getThemeColor(tick, 2)));
 				}
+			}
+			if (hasExpired) {
+				let write = 0;
+				for (let i = 0; i < list.length; i++) {
+					if (time <= list[i].startTime + list[i].duration) list[write++] = list[i];
+				}
+				list.length = write;
 			}
 		}
 
@@ -5825,14 +5897,24 @@
 			this.watchBindMarkers();
 			this.syncWatchDisplay();
 			// A paused phase has no paint loop. Observe settled layout independently of audio.
+			const invalidateWatchLayout = () => {
+				this._watchLayoutCache = null;
+				this.scheduleWatchGeometry();
+			};
 			if (typeof ResizeObserver === 'function') {
 				const elements = new Set([this.container, this.stage, this.mainCanvas || this.canvas, this._controlsWrapper]);
-				this._watchGeometryObserver = new ResizeObserver(() => this.scheduleWatchGeometry());
+				this._watchGeometryObserver = new ResizeObserver(invalidateWatchLayout);
 				for (const element of elements) if (element) this._watchGeometryObserver.observe(element);
 			}
+			window.addEventListener('resize', invalidateWatchLayout, { passive: true });
+			window.visualViewport?.addEventListener('resize', invalidateWatchLayout, { passive: true });
+			document.addEventListener('fullscreenchange', invalidateWatchLayout, { passive: true });
+			document.addEventListener('webkitfullscreenchange', invalidateWatchLayout, { passive: true });
+			(this.stage || this.container)?.addEventListener('scroll', invalidateWatchLayout, { passive: true });
 		}
 
 		scheduleWatchGeometry() {
+			this._watchLayoutCache = null;
 			if (this._watchGeometryFrame != null ||
 				(!this._watchPhase && !this._watchScrubVisual &&
 					(!this._watchHud || (!this.isPlaying && !this.isPaused)))) return;
@@ -6068,17 +6150,26 @@
 			}
 			const stage = this.stage || this.container;
 			const cvs = this.mainCanvas || this.canvas;
-			const box = this.getFullscreenContentBox(cvs);
-			const aspect = cvs.width / cvs.height;
-			const width = Math.min(box.width, box.height * aspect);
-			const height = Math.min(box.height, box.width / aspect);
-			if (!(width > 0 && height > 0)) return;
-			const anchor = this.getFullscreenContentBox(stage);
-			const overlayLeft = box.x + (box.width - width) / 2;
-			const overlayTop = box.y + (box.height - height) / 2;
-			// Positioned children start at the padding edge, not the content edge.
-			const left = overlayLeft - anchor.x + anchor.left + (Number(stage.scrollLeft) || 0);
-			const top = overlayTop - anchor.y + anchor.top + (Number(stage.scrollTop) || 0);
+			const fsActive = (document.fullscreenElement || document.webkitFullscreenElement) === this.container ? 1 : 0;
+			const cacheKey = `${cvs.width}x${cvs.height}|${this.pcMode ? 1 : 0}|${this._mobileFillOverflowStyles ? 1 : 0}|${fsActive}`;
+			let wl = this._watchLayoutCache;
+			if (!wl || wl.key !== cacheKey) {
+				const box = this.getFullscreenContentBox(cvs);
+				const aspect = cvs.width / cvs.height;
+				const width = Math.min(box.width, box.height * aspect);
+				const height = Math.min(box.height, box.width / aspect);
+				if (!(width > 0 && height > 0)) return;
+				const anchor = this.getFullscreenContentBox(stage);
+				const overlayLeft = box.x + (box.width - width) / 2;
+				const overlayTop = box.y + (box.height - height) / 2;
+				// Positioned children start at the padding edge, not the content edge.
+				const left = overlayLeft - anchor.x + anchor.left + (Number(stage.scrollLeft) || 0);
+				const top = overlayTop - anchor.y + anchor.top + (Number(stage.scrollTop) || 0);
+				const containerBox = (this.container && stage !== this.container && !this._mobileFillOverflowStyles)
+					? this.getFullscreenContentBox(this.container) : null;
+				wl = this._watchLayoutCache = { key: cacheKey, box, aspect, width, height, anchor, overlayLeft, overlayTop, left, top, containerBox };
+			}
+			const { box, aspect, width, height, anchor, overlayLeft, overlayTop, left, top, containerBox } = wl;
 			const layout = { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' };
 			const geometry = { width, height };
 			const wide = this.pcMode && width > height;
@@ -6101,7 +6192,7 @@
 				};
 				intersect(anchor);
 				if (this.container && stage !== this.container && !this._mobileFillOverflowStyles) {
-					intersect(this.getFullscreenContentBox(this.container));
+					if (containerBox) intersect(containerBox);
 				}
 				geometry.hudClip = hudClip;
 			}
@@ -8525,21 +8616,63 @@
 		const w = right - left, h = Math.ceil(4 * radius * crossScale) + 4;
 		if (!(w > 0)) return true;
 		if (w > 16384 || h > 256 || w * h > 1048576) return false;
-		const layer = guideStraightLayer ||= document.createElement('canvas');
+		const cross = crossScale * 2, top = radius * cross + 2;
+		const lgx = (gx - x) * u + (gy - y) * v, lgy = (gy - y) * u - (gx - x) * v;
+		const lgu = (gu - x) * u + (gv - y) * v, lgv = (gv - y) * u - (gu - x) * v;
+		const fullLeft = Math.floor(-radius * axisScale) - 1;
+		const fullRight = Math.ceil((length + radius) * axisScale) + 1;
+		const fullW = fullRight - fullLeft;
+		const sx = left - fullLeft;
+		const canCache = left === fullLeft && right === fullRight && fullW > 0 && fullW <= 4096 && h <= 64;
+		const cache = (paintGradientStraightGuide._cache ||= new Map());
+		const key = canCache ? `${fullW}|${h}|${fullLeft}|${length}|${radius}|${axisScale}|${crossScale}|${lgx}|${lgy}|${lgu}|${lgv}|${a.r},${a.g},${a.b},${a.a}|${b.r},${b.g},${b.b},${b.a}` : null;
+		let layer;
+		if (key && cache.has(key)) {
+			layer = cache.get(key);
+			cache.delete(key); cache.set(key, layer);
+			ctx.save();
+			ctx.transform(u, v, -v, u, x, y);
+			ctx.drawImage(layer, sx, 0, w, h, left / axisScale, -top / cross, w / axisScale, h / cross);
+			ctx.restore();
+			return true;
+		}
+		if (key) {
+			layer = document.createElement('canvas');
+			layer.width = fullW;
+			layer.height = h;
+			const c = layer.getContext('2d');
+			if (!c) return false;
+			c.setTransform(axisScale, 0, 0, cross, -fullLeft, top);
+			// 保留原有渐变在世界坐标轴上的投影，包括阶跃缓动的直段。
+			const gradient = c.createLinearGradient(lgx, lgy, lgu, lgv);
+			gradient.addColorStop(0, getRGBAString(a));
+			gradient.addColorStop(1, getRGBAString(b));
+			c.fillStyle = gradient;
+			fillStraightJudgedLine(c, 0, 0, length, 0, radius);
+			c.globalCompositeOperation = 'destination-in';
+			c.scale(radius, radius);
+			c.fillStyle = guideTransversePaint(c, GUIDE_MASK_WHITE);
+			c.fillRect(fullLeft / (axisScale * radius), -top / (cross * radius), fullW / (axisScale * radius), h / (cross * radius));
+			if (cache.size >= 256) cache.delete(cache.keys().next().value);
+			cache.set(key, layer);
+			ctx.save();
+			ctx.transform(u, v, -v, u, x, y);
+			ctx.drawImage(layer, sx, 0, w, h, left / axisScale, -top / cross, w / axisScale, h / cross);
+			ctx.restore();
+			return true;
+		}
+		const pool = (paintGradientStraightGuide._pool ||= Array.from({ length: 16 }, () => document.createElement('canvas')));
+		const slot = (paintGradientStraightGuide._slot = ((paintGradientStraightGuide._slot || 0) + 1) & 15);
+		layer = pool[slot];
 		if (layer.width < w || layer.width > 16384) layer.width = Math.ceil(w / 64) * 64;
 		if (layer.height < h) layer.height = Math.ceil(h / 8) * 8;
 		const c = layer.getContext('2d');
 		if (!c) return false;
 		c.setTransform(1, 0, 0, 1, 0, 0);
 		c.clearRect(0, 0, w, h);
-		const cross = crossScale * 2, top = radius * cross + 2;
 		c.save();
 		c.setTransform(axisScale, 0, 0, cross, -left, top);
-		const localX = (px, py) => (px - x) * u + (py - y) * v;
-		const localY = (px, py) => (py - y) * u - (px - x) * v;
-		// 保留原有渐变在世界坐标轴上的投影，包括阶跃缓动的直段。
-		const gradient = c.createLinearGradient(localX(gx, gy), localY(gx, gy),
-			localX(gu, gv), localY(gu, gv));
+		const gradient = c.createLinearGradient(lgx, lgy, lgu, lgv);
 		gradient.addColorStop(0, getRGBAString(a));
 		gradient.addColorStop(1, getRGBAString(b));
 		c.fillStyle = gradient;
