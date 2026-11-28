@@ -870,7 +870,7 @@
 		// 超大局部图只放弃整张缓存；裁剪显示区以后继续用完整弧长着色。
 		let tiled = Boolean(cacheKey && needsTile(Math.ceil(r+pad)-Math.floor(l-pad),Math.ceil(b+pad)-Math.floor(t-pad)));
 		if (tiled) cacheKey = null;
-		const tx=cacheKey?0:tr.e*tr.a+ox, ty=cacheKey?0:tr.f*tr.d+oy;
+		const tx=cacheKey?(mesh.anglePhaseX||0):tr.e*tr.a+ox, ty=cacheKey?(mesh.anglePhaseY||0):tr.f*tr.d+oy;
 		l = Math.max(cacheKey?-Infinity:screenLeft, Math.floor(l + tx - pad));
 		t = Math.max(cacheKey?-Infinity:screenTop, Math.floor(t + ty - pad));
 		r = Math.min(cacheKey?Infinity:screenRight, Math.ceil(r + tx + pad));
@@ -987,7 +987,7 @@
 			guideArcCache.set(cacheKey,{layer,left:l,top:t});
 			guideArcCachePixels += pixels;
 		}
-		ctx.drawImage(raster,0,0,w,h,l-tx+ox,t-ty+oy,w,h);
+		ctx.drawImage(raster,0,0,w,h,l-(cacheKey?0:tx)+ox,t-(cacheKey?0:ty)+oy,w,h);
 		return true;
 	}
 
@@ -9186,6 +9186,72 @@
 			}
 		}
 
+		// 同画布 L 形静态线：保留接头重复采样点，按原版短弦法线的顺序生成网格。
+		// 本路径不把端点相接的不同谱面线合成同一份覆盖率。
+		drawNativeRightAngleGuide(ctx, group, seg, next, color, radius) {
+			if (!next?.lineVisible || group.last !== group.first + 1 || seg.index !== group.first
+				|| next.index !== group.last || !(radius > 0)
+				|| seg.point.easeType !== 0 || next.point.easeType !== 0 || color.a !== 255
+				|| seg.point.canvasIndex !== next.nextPoint.canvasIndex
+				|| seg.x2 !== next.x1 || seg.y2 !== next.y1) return false;
+			const a = seg.x2 - seg.x1, b = seg.y2 - seg.y1;
+			const c = next.x2 - next.x1, d = next.y2 - next.y1;
+			if (!((a && !b && !c && d) || (!a && b && c && !d))) return false;
+			if ((Math.abs(a+c) + radius*4) * (Math.abs(b+d) + radius*4) > 40000) return false;
+			const f = this.player.nativeCurveFrame;
+			const cvs = this.player.canvas, cv = this.player.canvasInstances[seg.point.canvasIndex];
+			const first = curveStrideForEndpoints(seg.point, seg.nextPoint, f, cv, cv);
+			const second = curveStrideForEndpoints(next.point, next.nextPoint, f, cv, cv);
+			const unit = cvs.height / CAMERA_HEIGHT;
+			if (!(unit > 0) || !Number.isFinite(a+b+c+d+unit)) return false;
+			// Quantize only the shape cache key at a scale far below a raster sample.
+			const key = [Math.round(a*1e6),Math.round(b*1e6),Math.round(c*1e6),Math.round(d*1e6),first,second,unit].join('/');
+			let mesh = group.rightAngleMesh;
+			if (!mesh || mesh.key !== key) {
+				const xs=[], ys=[];
+				const append=(x,y,dx,dy,stride)=>{
+					for(let j=0;j<=EASE_SAMPLES;j+=stride){
+						const t=j/EASE_SAMPLES;
+						xs.push((x+t*dx)/unit); ys.push((y+t*dy)/unit);
+					}
+				};
+				append(0,0,a,b,first);
+				append(a,b,c,d,second); // explicitly includes the joint twice
+				const n = nativeStaticGuideSections(xs,ys);
+				// Only collapse spans with identical normals and collinear centers, after native join smoothing.
+				// Uniform color and a transverse-only texture give the same geometry and UV after the merge.
+				const keep=[0];
+				for(let j=1;j+1<xs.length;j++){
+					const k=keep[keep.length-1], l=j+1;
+					const u=xs[j]-xs[k],v=ys[j]-ys[k],x=xs[l]-xs[j],y=ys[l]-ys[j];
+					if (u*y !== v*x || u*x+v*y <= 0 ||
+						n.nxs[k] !== n.nxs[j] || n.nxs[j] !== n.nxs[l] ||
+						n.nys[k] !== n.nys[j] || n.nys[j] !== n.nys[l]) keep.push(j);
+				}
+				keep.push(xs.length-1);
+				mesh=group.rightAngleMesh={key,num:keep.length,radius,
+					xs:keep.map(j=>xs[j]*unit),ys:keep.map(j=>ys[j]*unit),
+					nxs:keep.map(j=>n.nxs[j]*unit),nys:keep.map(j=>n.nys[j]*unit),
+					edges:keep.map(()=>0)};
+			}
+			ctx.save();
+			ctx.globalAlpha = 1;
+			const tr=typeof ctx.getTransform==='function' ? ctx.getTransform() : null;
+			let ox=seg.x1, oy=seg.y1, cache=null;
+			mesh.anglePhaseX=mesh.anglePhaseY=0;
+			if (!this.player.exportMode && tr?.a===1 && tr.d===1 && tr.b===0 && tr.c===0) {
+				const px=seg.x1+tr.e, py=seg.y1+tr.f;
+				const sx=Math.round(px*4)/4, sy=Math.round(py*4)/4;
+				const ix=Math.floor(sx), iy=Math.floor(sy);
+				mesh.anglePhaseX=sx-ix; mesh.anglePhaseY=sy-iy;
+				ox=ix-tr.e; oy=iy-tr.f;
+				cache=['qaAngle',mesh.key,mesh.anglePhaseX,mesh.anglePhaseY,color.r,color.g,color.b].join('/');
+			}
+			const painted=paintGuideArc(ctx,cvs,mesh,color,color,cache,ox,oy,true);
+			ctx.restore();
+			return painted;
+		}
+
 		drawNativeJoinedGuide(ctx, group, seg, color, halfWidth, top, bottom) {
 			const speed = this.player.nativeCurveFrame?.speed;
 			const xUnit = seg.joinUnitX, floorUnit = seg.joinFloorUnit;
@@ -9333,6 +9399,21 @@
 					}
 				} else {
 					const group = this.judgedLineGroups[seg.index];
+					if (nativeDrawnGroup && nativeDrawnGroup === group) continue;
+					if (!meshOpen && group && !group.nativeJoin && !group.nativeCircUV
+						&& seg.index === group.first && group.last === group.first + 1 && i+1 < end) {
+						if (!colorResolved) {
+							colorResolved = true;
+							lineOverride = getCurrentGuideColorWithIndex(this.lineColor, tick, this.lineColorIndex);
+						}
+						const raw = this.points[group.first].color || DEFAULT_JUDGED_LINE_COLOR;
+						const color = lineOverride ? mixColor(raw, lineOverride) : raw;
+						if (this.drawNativeRightAngleGuide(ctx, group, seg, this.segmentPool[i+1], color, padding)) {
+							nativeDrawnGroup = group;
+							visibleColor = color;
+							continue;
+						}
+					}
 					if (group?.nativeCircUV) {
 						if (nativeDrawnGroup === group) continue;
 						if (attemptedCircGroup !== group) {
