@@ -483,7 +483,12 @@
 			}
 			const high = await loadHitFxImage(base + HITFX_HQ_FILE, HITFX_HQ_WIDTH, HITFX_HQ_HEIGHT);
 			if (high) {
-				return (entry.current = { id: ++hitFxSourceId, image: high, rawImage: high, tiles: null, high: true });
+				try { if (typeof high.decode === 'function') await high.decode(); } catch (_) {}
+				const cur = (entry.current = { id: ++hitFxSourceId, image: high, rawImage: high, tiles: null, high: true });
+				for (const glInst of _glActiveInstances) {
+					if (glInst && !glInst.isLost()) glInst.getSpriteTex(high, 'hitfx_hq_' + cur.id, true);
+				}
+				return cur;
 			}
 			// 高清失败时共享标准资源：切换或同时存在多个播放器不会重复请求。
 			return (entry.current = await getHitFxSourceAt(base, 'standard').ready);
@@ -985,14 +990,22 @@
 		return { tpl, vIdx, nVerts };
 	}
 
+	const RENDER_MODE_PREF = 'rizplayer.renderMode.v1';
+	const RENDER_MODE_EVENT = 'rizplayer-render-mode-change';
 	let _hwWebGLProbeCache = null;
-	function _probeHardwareWebGLSupported() {
+
+	function _probeHardwareWebGL() {
 		if (typeof window !== 'undefined') {
-			if (window.__RIZ_FORCE_2D === true) return false;
-			if (window.__RIZ_FORCE_WEBGL === true) return true;
+			if (window.__RIZ_FORCE_2D === true) {
+				return { ok: false, api: '', renderer: '', reasonCode: 'forced-2d', reason: '当前页面已通过调试开关强制使用 Canvas 2D 渲染。' };
+			}
+			if (window.__RIZ_FORCE_WEBGL === true) {
+				return { ok: true, api: 'WebGL2', renderer: 'hardware', reasonCode: '', reason: '' };
+			}
 		}
 		if (_hwWebGLProbeCache !== null) return _hwWebGLProbeCache;
-		let probeCanvas = null, gl = null, ok = false;
+		let probeCanvas = null, gl = null;
+		let result = { ok: false, api: '', renderer: '', reasonCode: 'no-webgl', reason: '当前浏览器不支持 WebGL，或已在浏览器设置中关闭图形硬件加速，已自动回退到 Canvas 2D。' };
 		try {
 			if (typeof OffscreenCanvas !== 'undefined') {
 				probeCanvas = new OffscreenCanvas(1, 1);
@@ -1003,28 +1016,58 @@
 			}
 			if (probeCanvas) {
 				const pAttrs = { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' };
-				gl = probeCanvas.getContext('webgl2', pAttrs) || probeCanvas.getContext('webgl', pAttrs);
+				let api = '';
+				gl = probeCanvas.getContext('webgl2', pAttrs);
+				if (gl) api = 'WebGL2';
+				else {
+					gl = probeCanvas.getContext('webgl', pAttrs);
+					if (gl) api = 'WebGL';
+				}
 				if (gl) {
 					let rendererStr = '';
 					try {
 						const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-						rendererStr = String((dbg && gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '');
+						rendererStr = String((dbg && gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '').trim();
 					} catch (_) {}
-					ok = !/SwiftShader|llvmpipe|Software|Basic Render/i.test(rendererStr);
+					if (/SwiftShader|llvmpipe|Software|Basic Render/i.test(rendererStr)) {
+						const shortRenderer = rendererStr.length > 48 ? rendererStr.slice(0, 48) + '…' : rendererStr;
+						result = {
+							ok: false, api, renderer: rendererStr, reasonCode: 'software-webgl',
+							reason: '当前环境仅提供软件模拟 WebGL（' + (shortRenderer || 'Software') + '），实际性能不如 Canvas 2D，已自动回退。如需启用，请在浏览器设置中开启硬件加速。'
+						};
+					} else {
+						result = { ok: true, api, renderer: rendererStr, reasonCode: '', reason: '' };
+					}
 				}
 			}
 		} catch (_) {
-			ok = false;
+			result = { ok: false, api: '', renderer: '', reasonCode: 'probe-error', reason: '检测 WebGL 硬件加速时发生异常，已自动回退到 Canvas 2D。' };
 		} finally {
 			try { gl?.getExtension('WEBGL_lose_context')?.loseContext(); } catch (_) {}
 			if (probeCanvas) { try { probeCanvas.width = 0; probeCanvas.height = 0; } catch (_) {} }
 		}
-		_hwWebGLProbeCache = ok;
-		return ok;
+		_hwWebGLProbeCache = result;
+		return result;
+	}
+
+	function _probeHardwareWebGLSupported() {
+		return _probeHardwareWebGL().ok;
+	}
+
+	function readSavedRenderMode() {
+		try {
+			const v = window.localStorage?.getItem(RENDER_MODE_PREF);
+			if (v === 'canvas' || v === 'webgl') return v;
+		} catch (_) {}
+		return 'webgl';
 	}
 
 	function createNativeSceneGL(canvas, opts = null) {
-		if (!canvas || !_probeHardwareWebGLSupported()) return null;
+		const probe = _probeHardwareWebGL();
+		if (!canvas || !probe.ok) {
+			opts?.onFail?.(probe.reasonCode || 'no-webgl', probe.reason || '当前浏览器不支持 WebGL 硬件加速，已自动回退到 Canvas 2D。');
+			return null;
+		}
 		const attrs = {
 			alpha: false,
 			antialias: false,
@@ -1039,7 +1082,10 @@
 			if (gl) isWebGL2 = true;
 			else gl = canvas.getContext('webgl', attrs);
 		} catch (_) {}
-		if (!gl) return null;
+		if (!gl) {
+			opts?.onFail?.('context-failed', '无法为画布创建 WebGL 上下文（可能上下文数已达上限或被浏览器拦截），已自动回退到 Canvas 2D。');
+			return null;
+		}
 
 		const vsSrc = [
 			'attribute vec2 a_pos;',
@@ -1189,12 +1235,13 @@
 			return true;
 		}
 
-		if (!initGpuResources()) { try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch (_) {} return null; }
+		if (!initGpuResources()) { try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch (_) {} opts?.onFail?.('shader-failed', 'WebGL 着色器编译或管线初始化失败，已自动回退到 Canvas 2D。'); return null; }
 
 		canvas.addEventListener?.('webglcontextlost', e => {
 			e.preventDefault();
 			lost = true;
 			spriteTextures.clear();
+			opts?.onContextLost?.();
 		});
 		canvas.addEventListener?.('webglcontextrestored', () => {
 			lost = false;
@@ -1591,6 +1638,7 @@
 
 		const api = {
 			canvas, gl, ctxStub,
+			apiVersion: isWebGL2 ? 'WebGL2' : 'WebGL',
 			get texWhite() { return texWhite; },
 			get texLine() { return texLine; },
 			isLost() { return lost || !!gl.isContextLost?.(); },
@@ -2699,21 +2747,24 @@
 	const SONG_PROGRESS_OUTRO_FADE = 0.35;
 
 	function getSongProgressRailGeometry(width, height, pcMode = false) {
-		// APK 2.8.0 NormalModeInLevelController.safeAreaPanel (9/14 限宽) + CanvasScaleControl (9/16 分界 0 / 0.5 缩放)
+		// APK 2.8.0 NormalModeInLevelController.safeAreaPanel (9/14 限宽 + 竖屏挖孔安全区 0.061*h) + CanvasScaleControl
 		const stageW = pcMode ? Math.min(width, height * 9 / 16) : width;
 		const stageX = (width - stageW) / 2;
 		const frame = Math.min(stageW, height * 9 / 14);
-		const unit = stageW / height < 0.5625
+		const aspect = height > 0 ? stageW / height : 0.5625;
+		const unit = aspect < 0.5625
 			? stageW / 1080
 			: Math.sqrt((stageW * height) / (1080 * 1920));
 		const railWidth = Math.max(24, frame - 118 * unit);
+		const baseY = 85 * unit;
+		const y = (!pcMode && aspect < 0.54) ? Math.max(height * 0.061, baseY) : baseY;
 		return {
 			x: stageX + (stageW - railWidth) / 2,
-			y: 85 * unit,
+			y,
 			width: railWidth,
 			height: 32 * unit,
 			rim: 3 * unit,
-			safeY: 85 * unit,
+			safeY: baseY,
 			unit
 		};
 	}
@@ -3665,7 +3716,17 @@
 			this.container = container;
 			this.canvas = container.querySelector('.rizplayer-canvas');
 			this.mainCanvas = this.canvas;
-			this._nativeGl = createNativeSceneGL(this.canvas);
+			const glProbe = _probeHardwareWebGL();
+			this._webglUnavailableReason = glProbe.ok ? '' : glProbe.reason;
+			this._renderModePref = readSavedRenderMode();
+			this._nativeGl = null;
+			if (glProbe.ok && this._renderModePref !== 'canvas') {
+				this._nativeGl = createNativeSceneGL(this.canvas, {
+					onFail: (_, reason) => { this._webglUnavailableReason = reason; },
+					onContextLost: () => { this.handleWebGLContextLost(); }
+				});
+			}
+			this._activeRenderMode = this._nativeGl ? 'webgl' : 'canvas';
 			let ctx2d = this._nativeGl ? this._nativeGl.ctxStub : this.canvas?.getContext('2d', { alpha: false });
 			if (!ctx2d && this.canvas) {
 				const freshCanvas = this.canvas.cloneNode(false);
@@ -3812,6 +3873,7 @@
 			this.bindCustomRatioSetting();
 			this.bindPreviewFpsSetting();
 			this.bindFullscreenModeSetting();
+			this.bindRenderModeSetting();
 			this.bindWatchSettings();
 			this.bindPreplaySettings();
 		}
@@ -4758,18 +4820,26 @@
 				return;
 			}
 			let loadedAudio;
+			let reusedAudio = false;
 			try {
 				if (!this.audioContext) {
-					this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+					const AudioCtx = window.AudioContext || window.webkitAudioContext;
+					try {
+						this.audioContext = new AudioCtx({ latencyHint: 'interactive' });
+					} catch (_) {
+						this.audioContext = new AudioCtx();
+					}
+				}
+				if (!this.texturesLoaded && this.assetsPath) {
+					this.loadTextures();
 				}
 				let earlyChart;
-				if (this.audioContext.state === 'suspended') {
-					// 在同一点击中恢复音频，并只并行请求当前谱面；音乐和贴图不提前加载。
-					const url = this.getUrls(this.normalDiffs[this.currentDiffIndex]).chart;
+				if (this.audioContext.state === 'suspended' || this.audioContext.state === 'interrupted') {
+					const initDiff = this.normalDiffs[this.currentDiffIndex];
+					const url = this.getUrls(initDiff).chart;
 					const lookahead = new AbortController();
 					signal.addEventListener('abort', () => lookahead.abort(signal.reason), { once: true });
-					const request = this.loadPreviewChart(url, lookahead.signal);
-					// 恢复音频尚未完成时，网络错误也必须有处理器。
+					const request = this.loadPreviewChart(url, lookahead.signal, initDiff);
 					request.catch(() => {});
 					earlyChart = { url, lookahead, request };
 					await this.audioContext.resume();
@@ -4783,16 +4853,21 @@
 					this.header.textContent = diff;
 				}
 
-				// 若等待时切换难度，取消旧请求，仍使用恢复后选中的谱面。
 				if (earlyChart && earlyChart.url !== urls.chart) {
 					earlyChart.lookahead.abort();
 					earlyChart = null;
 				}
-				const chartRequest = earlyChart ? earlyChart.request : this.loadPreviewChart(urls.chart, signal);
-				const audioRequest = this.loadPreviewAudio(urls.audio, signal).then(audio => {
-					loadedAudio = audio;
-					return audio;
-				});
+				const chartRequest = earlyChart ? earlyChart.request : this.loadPreviewChart(urls.chart, signal, diff);
+				let audioRequest;
+				if (this.audioBuffer && this._previewDecodedAudioUrl === urls.audio) {
+					reusedAudio = true;
+					audioRequest = Promise.resolve({ buffer: this.audioBuffer, element: null, duration: this.audioDuration || this.audioBuffer.duration });
+				} else {
+					audioRequest = this.loadPreviewAudio(urls.audio, signal).then(audio => {
+						loadedAudio = audio;
+						return audio;
+					});
+				}
 				const [chart, audio] = await Promise.all([chartRequest, audioRequest, this.loadHitSounds(), preparation]);
 				signal.throwIfAborted();
 				if (startPreview && !this.container.isConnected) throw new Error('Player detached while loading');
@@ -4818,11 +4893,13 @@
 					loadedAudio.element.load();
 				}
 				this.chart = null;
-				this.audioBuffer = null;
-				this._previewDecodedAudioUrl = null;
+				if (!reusedAudio) {
+					this.audioBuffer = null;
+					this._previewDecodedAudioUrl = null;
+					this.audioDuration = 0;
+				}
 				this.html5Audio = null;
 				this.useHtml5Audio = false;
-				this.audioDuration = 0;
 				this.updateSongProgress(null);
 				this.playBtn.disabled = false;
 				this.playBtn.style.display = '';
@@ -4830,7 +4907,14 @@
 					this.loadingDiv.classList.toggle('is-error', showError);
 					this.loadingDiv.style.display = showError ? 'flex' : 'none';
 				}
-				if (showError && this.loadingText) this.loadingText.textContent = '谱面或音频加载失败，点击播放重试';
+				if (showError && this.loadingText) {
+					const msg = String(error?.message || '');
+					this.loadingText.textContent = msg.includes('404')
+						? '该难度谱面暂未收录或路径不存在 (404)'
+						: msg.includes('JSON') || error instanceof SyntaxError
+							? '谱面数据解析失败，点击播放重试'
+							: '谱面或音频加载失败，点击播放重试';
+				}
 			} finally {
 				this._pendingPreviewPreparation = null;
 				this.loadingController = null;
@@ -4855,15 +4939,31 @@
 			this.start();
 		}
 
-		async readPreviewAsset(url, signal, read, timeout) {
+		parseRizChartJson(rawText) {
+			const text = typeof rawText === 'string' && rawText.charCodeAt(0) === 0xFEFF ? rawText.slice(1) : String(rawText ?? '');
+			try {
+				return JSON.parse(text);
+			} catch (_) {
+				// 兼容 Python UnityPy 导出的裸 Infinity / -Infinity / NaN（例如极端机关 AT 谱面）
+				const sanitized = text
+					.replace(/([:\[,\s])-Infinity(?=[,\]\}\s])/g, '$1-1e308')
+					.replace(/([:\[,\s])\+?Infinity(?=[,\]\}\s])/g, '$11e308')
+					.replace(/([:\[,\s])-?NaN(?=[,\]\}\s])/g, '$10');
+				return JSON.parse(sanitized);
+			}
+		}
+
+		async readPreviewAsset(url, signal, read, connectTimeout = 12000, bodyTimeout = 60000) {
 			signal.throwIfAborted();
 			const controller = new AbortController();
 			const abort = () => controller.abort(signal.reason);
 			signal.addEventListener('abort', abort, { once: true });
-			const timer = setTimeout(() => controller.abort(), timeout);
+			let timer = setTimeout(() => controller.abort(new Error('Connect timeout')), connectTimeout);
 			try {
 				const response = await fetch(url, { mode: 'cors', signal: controller.signal });
+				clearTimeout(timer);
 				if (!response.ok) throw new Error('HTTP ' + response.status);
+				timer = setTimeout(() => controller.abort(new Error('Read timeout')), bodyTimeout);
 				return await read(response);
 			} finally {
 				clearTimeout(timer);
@@ -4871,17 +4971,59 @@
 			}
 		}
 
-		async loadPreviewChart(url, signal) {
+		getCandidateChartUrls(primaryUrl, diffStr) {
+			const urls = [primaryUrl];
+			if (this.chartUrl && this.audioUrl) return urls;
+			const { variant, base } = this.parseDiff(diffStr ?? this.normalDiffs?.[this.currentDiffIndex]);
+			const effVariant = variant || (this.anomalyOn && this.declaredVariant ? this.declaredVariant : null);
+			const vp = effVariant ? effVariant + '_' : '';
+			const names = [];
+			if (this.mappedAudioName) names.push(this.mappedAudioName);
+			if (this.mappedChartName) names.push(this.mappedChartName.toLowerCase());
+			if (this.songName) {
+				const safe = this.songName.replace(/[\\/:\*\?"<>\|]/g, '-');
+				names.push(encodeURIComponent(safe), encodeURIComponent(safe.replace(/\s+/g, '')));
+			}
+			for (const name of names) {
+				if (!name) continue;
+				const cand = 'https://pan.rizwiki.cn/d/chart/' + vp + name + '_' + base + '.json';
+				if (!urls.includes(cand)) urls.push(cand);
+			}
+			return urls;
+		}
+
+		async loadSingleChartUrl(url, signal) {
+			const parseResp = async response => this.parseRizChartJson(await response.text());
 			const source = new URL(url, document.baseURI);
 			if (source.origin === 'https://pan.rizwiki.cn' && !source.search && source.pathname.startsWith('/d/chart/')) {
 				source.pathname = source.pathname.replace('/d/chart/', '/p/chart/');
 				try {
-					return await this.readPreviewAsset(source.href, signal, response => response.json(), 8000);
-				} catch (_) {
+					return await this.readPreviewAsset(source.href, signal, parseResp, 8000, 60000);
+				} catch (err) {
 					signal.throwIfAborted();
+					if (String(err?.message || '') === 'HTTP 404') {
+						return await this.readPreviewAsset(url, signal, parseResp, 8000, 60000);
+					}
 				}
 			}
-			return this.readPreviewAsset(url, signal, response => response.json(), 10000);
+			return this.readPreviewAsset(url, signal, parseResp, 12000, 60000);
+		}
+
+		async loadPreviewChart(url, signal, diffStr) {
+			const candidates = this.getCandidateChartUrls(url, diffStr);
+			let lastErr;
+			for (let i = 0; i < candidates.length; i++) {
+				try {
+					const chart = await this.loadSingleChartUrl(candidates[i], signal);
+					if (chart && typeof chart === 'object') return chart;
+					throw new Error('Invalid chart JSON');
+				} catch (err) {
+					signal.throwIfAborted();
+					lastErr = err;
+					if (!String(err?.message || '').includes('404')) break;
+				}
+			}
+			throw lastErr || new Error('Chart load failed');
 		}
 
 		async loadPreviewAudio(url, signal) {
@@ -4893,14 +5035,17 @@
 			const backup = audioKey && typeof scriptPath === 'string'
 				? scriptPath + '/rest.php/rizplayer/v1/preview-audio/' + audioKey
 				: null;
-			try {
-				const bytes = await this.readPreviewAsset(url, signal, response => response.arrayBuffer(), backup ? 4800 : 8000);
-				if (bytes.byteLength < 1000) throw new Error('Audio file is too small');
-				const buffer = await this.audioContext.decodeAudioData(bytes);
-				signal.throwIfAborted();
-				return { buffer, element: null, duration: buffer.duration };
-			} catch (_) {
-				signal.throwIfAborted();
+			// 优先完整解码为 WebAudio AudioBuffer（连接超时 12s，传输超时 60s），避免 4.8s 误杀回退到高延迟 HTML5 Audio
+			for (const targetUrl of backup ? [url, backup] : [url]) {
+				try {
+					const bytes = await this.readPreviewAsset(targetUrl, signal, response => response.arrayBuffer(), 12000, 60000);
+					if (bytes.byteLength < 1000) throw new Error('Audio file is too small');
+					const buffer = await this.audioContext.decodeAudioData(bytes);
+					signal.throwIfAborted();
+					return { buffer, element: null, duration: buffer.duration };
+				} catch (_) {
+					signal.throwIfAborted();
+				}
 			}
 			if (backup) {
 				try {
@@ -5026,7 +5171,16 @@
 				this.header.style.backgroundColor = this.getDiffColor(diffStr);
 			}
 
-			// 停止播放，下次加载新谱面 (同 switchDifficulty)。
+			if (this.loadingController) {
+				this.loadingController.abort();
+				this.loadingController = null;
+				this.playBtn.disabled = false;
+				this.playBtn.style.display = '';
+				if (this.loadingDiv) {
+					this.loadingDiv.classList.remove('is-error');
+					this.loadingDiv.style.display = 'none';
+				}
+			}
 			if (this.chart) {
 				this.stop();
 				this.releaseChartMemory();
@@ -5163,7 +5317,7 @@
 				}
 			}
 			// 正交相机沿 +Z 观察：远处先画；同一深度保留原来的谱面顺序。
-			this.judgedLineDepthPlan.sort((a, b) => b.depth - a.depth || a.order - b.order);
+			this.judgedLineDepthPlan.sort((a, b) => (b.depth > a.depth ? 1 : b.depth < a.depth ? -1 : 0) || a.order - b.order);
 			for (let i = 0; i < this.judgedLineDepthPlan.length; i++) this.judgedLineDepthPlan[i].depthOrder = i;
 			this._activePlanWords = new Uint32Array(Math.ceil((this.judgedLineDepthPlan.length || 1) / 32));
 			this._aliveNotes = this.noteInstances.slice();
@@ -5230,6 +5384,7 @@
 				if (tick >= note.info.time) {
 					// 音符应已命中
 					note.isHit = true;
+					note.isAudioHit = true;
 					note.isPlayHit = true;
 
 					// 长按音符另行检查尾部是否也已命中
@@ -5237,6 +5392,7 @@
 				} else {
 					// 音符尚未命中
 					note.isHit = false;
+					note.isAudioHit = false;
 					note.isPlayHit = false;
 					note.isTailHit = false;
 				}
@@ -5283,18 +5439,22 @@
 
 				this.audioStartTimestamp = performance.now() / 1000 - this.pauseTime;
 			} else if (this.audioBuffer) {
-				// Web Audio API 模式
+				// Web Audio API 低延迟模式
+				if (this.audioContext.state === 'suspended' || this.audioContext.state === 'interrupted') {
+					this.audioContext.resume().catch(() => {});
+				}
 				this.audioSource = this.audioContext.createBufferSource();
 				this.audioSource.buffer = this.audioBuffer;
 				this.audioSource.playbackRate.value = this.playbackRate;
 				this.audioSource.connect(this.previewMusicOutput());
-				this.audioSource.start(0, this.pauseTime);
+				const nowCtx = this.audioContext.currentTime;
+				this.audioSource.start(nowCtx, this.pauseTime);
 
 				this.bindBufferEnd(this.audioSource);
 
-				// 记录开始时的音频上下文时间；播放位置 = pauseTime + (ctxNow - _startCtxTime) * playbackRate
-				this._startCtxTime = this.audioContext.currentTime;
-				this.startTime = this.audioContext.currentTime - this.pauseTime;
+				this._startCtxTime = nowCtx;
+				this._smoothedOutLat = null;
+				this.startTime = nowCtx - this.pauseTime;
 			}
 
 			this.isPlaying = true;
@@ -5317,9 +5477,17 @@
 
 		bindBufferEnd(source) {
 			const ticket = this._watchPlaybackTicket;
-			// 停止、跳转或重播时，只让当前音源结束这次播放。
+			// 停止、跳转或重播时，只让当前音源结束这次播放；若有硬件/蓝牙输出延迟，等尾音真正入耳后再触发收尾。
 			source.onended = () => {
-				if (this.audioSource === source) this.completePreviewAudio(ticket);
+				if (this.audioSource !== source) return;
+				const outLatMs = Math.round(this.getAudioOutputLatencySeconds() * 1000);
+				if (outLatMs > 8 && this.isPlaying && !this.isPaused && !this._watchPhase) {
+					setTimeout(() => {
+						if (this.audioSource === source) this.completePreviewAudio(ticket);
+					}, outLatMs);
+				} else {
+					this.completePreviewAudio(ticket);
+				}
 			};
 		}
 
@@ -5367,6 +5535,47 @@
 		resetPreviewFrameClock() {
 			this._previewNextPaintAt = null;
 			this._previewLastAudioTime = null;
+			this._smoothedOutLat = null;
+		}
+
+		getAudioOutputLatencySeconds() {
+			const ctx = this.audioContext;
+			if (!ctx || this.exportMode) return 0;
+			let lat = 0;
+			const baseL = Number(ctx.baseLatency);
+			const outL = Number(ctx.outputLatency);
+			if (Number.isFinite(baseL) && baseL > 0) lat += baseL;
+			if (Number.isFinite(outL) && outL > 0) lat += outL;
+			if (!(lat > 0) && typeof ctx.getOutputTimestamp === 'function') {
+				try {
+					const ts = ctx.getOutputTimestamp();
+					if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+						const est = ctx.currentTime - (ts.contextTime + Math.max(0, performance.now() - ts.performanceTime) / 1000);
+						if (Number.isFinite(est) && est > 0) lat = est;
+					}
+				} catch (_) {}
+			}
+			lat = Math.max(0, Math.min(0.4, lat));
+			if (this._smoothedOutLat == null || Math.abs(lat - this._smoothedOutLat) > 0.08) {
+				this._smoothedOutLat = lat;
+			} else {
+				this._smoothedOutLat += (lat - this._smoothedOutLat) * 0.15;
+			}
+			return this._smoothedOutLat;
+		}
+
+		advancePreviewAudioHits(audioGenTime) {
+			if (!this.chart || this.exportMode || this._watchPhase || this._progressScrub) return;
+			const tickGen = secondsToTick(audioGenTime, this.chart.bpmShifts, this.chart.bPM);
+			const notesList = this._aliveNotes || this.noteInstances;
+			for (let ni = 0, nLen = notesList.length; ni < nLen; ni++) {
+				const note = notesList[ni];
+				if (note.isAudioHit || note.isPlayHit || note.isHit) continue;
+				if (tickGen >= note.activationTick && tickGen >= note.info.time) {
+					note.isAudioHit = true;
+					if (!note.isBad) this.playHitSound(note.info.type);
+				}
+			}
 		}
 
 		shouldPaintPreviewFrame(timestamp) {
@@ -5467,8 +5676,11 @@
 					}
 				}
 			} else {
-				// 按播放倍速折算音频位置：经过时间 × playbackRate。
-				currentTime = this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * this.playbackRate;
+				// 混音游标按音频上下文推进（保证打击音与背景乐零误差混音），画面游标扣除硬件/蓝牙输出延迟以对齐入耳时刻
+				const audioGenTime = this.pauseTime + Math.max(0, this.audioContext.currentTime - this._startCtxTime) * this.playbackRate;
+				const outLat = this.getAudioOutputLatencySeconds();
+				if (outLat > 0.002) this.advancePreviewAudioHits(audioGenTime);
+				currentTime = Math.max(this.pauseTime, audioGenTime - outLat * this.playbackRate);
 			}
 
 			const late = this._watchLateEnd;
@@ -5515,9 +5727,8 @@
 		}
 
 		canHardwareExport() {
-			if (typeof window !== 'undefined' && window.__RIZ_FORCE_2D === true) return false;
-			if (this._nativeGl && !this._nativeGl.isLost()) return true;
-			return typeof window !== 'undefined' && window.__RIZ_FORCE_WEBGL === true;
+			if (this._webglUnavailableReason) return false;
+			return _probeHardwareWebGL().ok;
 		}
 
 		initExportWebGL(width, height) {
@@ -6853,7 +7064,7 @@
 					this.pauseTime = this.html5Audio.currentTime;
 					this.html5Audio.pause();
 				} else {
-					this.pauseTime = this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * this.playbackRate;
+					this.pauseTime = Math.max(this.pauseTime, this.pauseTime + Math.max(0, this.audioContext.currentTime - this._startCtxTime - this.getAudioOutputLatencySeconds()) * this.playbackRate);
 					if (this.audioSource) {
 						this.audioSource.stop();
 						this.audioSource = null;
@@ -7092,13 +7303,25 @@
 			this.currentDiffIndex = (this.currentDiffIndex + 1) % this.normalDiffs.length;
 			const newDiff = this.normalDiffs[this.currentDiffIndex];
 
-			// 更新难度栏
 			if (this.header) {
 				this.header.style.backgroundColor = this.getDiffColor(newDiff);
 				this.header.textContent = newDiff;
 			}
 
-			// 已加载过谱面时重新加载
+			if (this.loadingController) {
+				this.loadingController.abort();
+				this.loadingController = null;
+				this.playBtn.disabled = false;
+				this.playBtn.style.display = '';
+				if (this.loadingDiv) {
+					this.loadingDiv.classList.remove('is-error');
+					this.loadingDiv.style.display = 'none';
+				}
+			} else if (this.loadingDiv?.classList.contains('is-error')) {
+				this.loadingDiv.classList.remove('is-error');
+				this.loadingDiv.style.display = 'none';
+			}
+
 			if (this.chart) {
 				this.stop();
 				this.releaseChartMemory();
@@ -7261,7 +7484,10 @@
 			const top = this._songProgressSwitch?.closest('label');
 			const topSlot = top ? document.createComment('riz-watch-top-progress') : null;
 			if (topSlot) top.before(topSlot);
-			this._watchSettings = { settings, submenu, loop, top, topSlot, title, panel, group };
+			const renderSetting = this._renderModeSettingWrap || null;
+			const renderSlot = renderSetting ? document.createComment('riz-watch-render-mode') : null;
+			if (renderSlot) renderSetting.before(renderSlot);
+			this._watchSettings = { settings, submenu, loop, top, topSlot, renderSetting, renderSlot, title, panel, group };
 			const read = values => {
 				preferences = explicitChoices(values);
 				for (const input of [...submenu.querySelectorAll('[data-watch-option]'), loop.firstElementChild]) {
@@ -7471,13 +7697,17 @@
 
 		syncWatchDisplay() {
 			if (!this._watchSettings) return;
-			const { settings, submenu, loop, top, topSlot, title } = this._watchSettings;
+			const { settings, submenu, loop, top, topSlot, renderSetting, renderSlot, title } = this._watchSettings;
 			const allowed = this.watchEligible();
 			settings.hidden = loop.hidden = title.hidden = !allowed;
 			if (!allowed) settings.open = false;
 			if (top && topSlot?.parentNode) {
 				if (allowed && top.parentNode !== submenu) submenu.appendChild(top);
 				else if (!allowed && top.parentNode === submenu) topSlot.after(top);
+			}
+			if (renderSetting && renderSlot?.parentNode) {
+				if (allowed && renderSetting.parentNode !== submenu) submenu.appendChild(renderSetting);
+				else if (!allowed && renderSetting.parentNode === submenu) renderSlot.after(renderSetting);
 			}
 			const mirror = this.watchOption('mirror');
 			const canvas = this.mainCanvas || this.canvas;
@@ -7679,6 +7909,23 @@
 				coverWaitUntil: !options.paused && options.primeAudio !== false && type === 'intro' && artwork?.state === 'pending' ?
 					performance.now() + 240 : 0 };
 			this.hideSongProgress();
+			// 预热 WebAudio 硬件输出管线，防止 3.1 秒静音片头期间移动端 AAudio/蓝牙输出休眠导致首拍滞后
+			if (type === 'intro' && !element && this.audioContext && options.primeAudio !== false) {
+				try {
+					if (this.audioContext.state === 'suspended' || this.audioContext.state === 'interrupted') {
+						this.audioContext.resume().catch(() => {});
+					}
+					if (!this._silentWarmBuffer) {
+						this._silentWarmBuffer = this.audioContext.createBuffer(1, Math.max(1, Math.round(this.audioContext.sampleRate * 0.05)), this.audioContext.sampleRate);
+					}
+					const warmSrc = this.audioContext.createBufferSource();
+					warmSrc.buffer = this._silentWarmBuffer;
+					warmSrc.loop = true;
+					warmSrc.connect(this.audioContext.destination);
+					warmSrc.start(0);
+					phase.warmSrc = warmSrc;
+				} catch (_) {}
+			}
 			// 只给 HTMLAudio 预热权限：静音、立即暂停并归零。真正播放仍在动画结束后开始。
 			if (type === 'intro' && element && options.primeAudio !== false) {
 				phase.primed = { element, muted: element.muted };
@@ -7783,6 +8030,10 @@
 				if (this.useHtml5Audio && this.html5Audio) {
 					try { this.html5Audio.volume = this.masterVolume; } catch (_) {}
 				}
+			}
+			if (phase.warmSrc) {
+				try { phase.warmSrc.stop(); phase.warmSrc.disconnect(); } catch (_) {}
+				phase.warmSrc = null;
 			}
 			if (phase.primed) {
 				phase.primed.element.pause();
@@ -8255,6 +8506,194 @@
 			populate();
 		}
 
+		bindRenderModeSetting() {
+			const panel = this.container.querySelector('.rizplayer-drawer-panel');
+			if (!panel) return;
+			const doc = this.container.ownerDocument || document;
+			const wrap = doc.createElement('div');
+			wrap.className = 'rizplayer-render-mode-setting';
+			wrap.style.cssText = 'display:flex;flex-direction:column;gap:4px;padding:4px 0;';
+
+			const row = doc.createElement('label');
+			row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;cursor:pointer;';
+			const title = doc.createElement('span');
+			title.textContent = '渲染模式';
+			const select = doc.createElement('select');
+			select.className = 'rizplayer-render-mode-select';
+			select.setAttribute('aria-label', '渲染模式');
+			select.style.cssText = 'max-width:168px;min-height:26px;font-size:12px;border-radius:4px;padding:2px 6px;';
+
+			const optGl = doc.createElement('option');
+			optGl.value = 'webgl';
+			optGl.textContent = 'WebGL（默认）';
+			const opt2d = doc.createElement('option');
+			opt2d.value = 'canvas';
+			opt2d.textContent = 'Canvas 2D';
+			select.append(optGl, opt2d);
+			row.append(title, select);
+
+			const hint = doc.createElement('div');
+			hint.className = 'rizplayer-render-mode-hint';
+			hint.setAttribute('role', 'status');
+			hint.style.cssText = 'font-size:11px;line-height:1.45;opacity:0.78;white-space:normal;word-break:break-word;max-width:236px;';
+
+			wrap.append(row, hint);
+			panel.appendChild(wrap);
+
+			this._renderModeSettingWrap = wrap;
+			this._renderModeSelect = select;
+			this._renderModeOptGl = optGl;
+			this._renderModeOpt2d = opt2d;
+			this._renderModeHint = hint;
+
+			select.addEventListener('change', () => {
+				const wanted = select.value === 'canvas' ? 'canvas' : 'webgl';
+				if (wanted === 'webgl' && this._webglUnavailableReason) {
+					this.syncRenderModeUI();
+					return;
+				}
+				this._renderModePref = wanted;
+				this.applyRenderMode(wanted);
+				if (!this._webglUnavailableReason || wanted === 'canvas') {
+					try { window.localStorage?.setItem(RENDER_MODE_PREF, wanted); } catch (_) {}
+					window.dispatchEvent(new CustomEvent(RENDER_MODE_EVENT, { detail: wanted }));
+				}
+			});
+
+			window.addEventListener(RENDER_MODE_EVENT, event => {
+				const next = event.detail === 'canvas' ? 'canvas' : 'webgl';
+				this._renderModePref = next;
+				if (next === 'canvas' || !this._webglUnavailableReason) this.applyRenderMode(next);
+				else this.syncRenderModeUI();
+			});
+
+			window.addEventListener('storage', event => {
+				if (event.key !== RENDER_MODE_PREF) return;
+				const next = event.newValue === 'canvas' ? 'canvas' : 'webgl';
+				this._renderModePref = next;
+				if (next === 'canvas' || !this._webglUnavailableReason) this.applyRenderMode(next);
+				else this.syncRenderModeUI();
+			});
+
+			this.syncRenderModeUI();
+		}
+
+		syncRenderModeUI() {
+			const select = this._renderModeSelect;
+			const optGl = this._renderModeOptGl;
+			const opt2d = this._renderModeOpt2d;
+			const hint = this._renderModeHint;
+			if (!select || !optGl || !opt2d || !hint) return;
+			const unavailable = Boolean(this._webglUnavailableReason);
+			if (unavailable) {
+				optGl.disabled = true;
+				optGl.textContent = 'WebGL（不可用）';
+				opt2d.textContent = 'Canvas 2D（已回退）';
+				select.value = 'canvas';
+				select.disabled = true;
+				select.title = this._webglUnavailableReason;
+				hint.textContent = '无法开启 WebGL：' + this._webglUnavailableReason;
+				hint.style.opacity = '0.92';
+			} else {
+				optGl.disabled = false;
+				const apiTag = this._nativeGl?.apiVersion || _probeHardwareWebGL().api || 'WebGL';
+				optGl.textContent = apiTag + '（默认）';
+				opt2d.textContent = 'Canvas 2D';
+				select.disabled = false;
+				select.value = this._activeRenderMode === 'webgl' ? 'webgl' : 'canvas';
+				select.title = '切换谱面预览的图形渲染后端';
+				hint.textContent = this._activeRenderMode === 'webgl'
+					? '当前使用 ' + apiTag + ' 硬件加速渲染。'
+					: '当前已手动切换为 Canvas 2D 渲染，可随时切回 ' + apiTag + '。';
+				hint.style.opacity = '0.72';
+			}
+		}
+
+		handleWebGLContextLost() {
+			if (this.exportMode) return;
+			this._webglUnavailableReason = 'WebGL 上下文意外丢失（可能由 GPU 驱动重置或显存不足引起），已自动回退到 Canvas 2D。';
+			this.applyRenderMode('canvas');
+		}
+
+		replaceMainCanvasElement(oldCanvas) {
+			const fresh = oldCanvas.cloneNode(false);
+			fresh.width = oldCanvas.width;
+			fresh.height = oldCanvas.height;
+			oldCanvas.parentNode?.replaceChild(fresh, oldCanvas);
+			if (nativeFullscreenAspect.has(oldCanvas)) {
+				nativeFullscreenAspect.set(fresh, nativeFullscreenAspect.get(oldCanvas));
+				nativeFullscreenAspect.delete(oldCanvas);
+			}
+			for (const obs of [this._chartSwipeObserver, this._customInlineObserver, this._songProgressObserver]) {
+				if (!obs) continue;
+				try { obs.unobserve(oldCanvas); } catch (_) {}
+				try { obs.observe(fresh); } catch (_) {}
+			}
+			const wasMain = this.canvas === oldCanvas;
+			this.mainCanvas = fresh;
+			if (wasMain || !this.pcMode) this.canvas = fresh;
+			return fresh;
+		}
+
+		applyRenderMode(requestedMode) {
+			const target = (requestedMode === 'webgl' && !this._webglUnavailableReason) ? 'webgl' : 'canvas';
+			const currentCanvas = this.mainCanvas || this.canvas;
+			if (!currentCanvas) {
+				this.syncRenderModeUI();
+				return false;
+			}
+			if (target === 'webgl' && this._activeRenderMode === 'webgl' && this._nativeGl && !this._nativeGl.isLost()) {
+				this.syncRenderModeUI();
+				return true;
+			}
+			if (target === 'canvas' && this._activeRenderMode === 'canvas' && !this._nativeGl) {
+				this.syncRenderModeUI();
+				return requestedMode !== 'webgl';
+			}
+
+			if (this._nativeGl) {
+				try { this._nativeGl.destroy(); } catch (_) {}
+				this._nativeGl = null;
+			}
+			this._activeGl = null;
+
+			let nextCanvas = this.replaceMainCanvasElement(currentCanvas);
+			if (target === 'webgl') {
+				const glInst = createNativeSceneGL(nextCanvas, {
+					onFail: (_, reason) => { this._webglUnavailableReason = reason; },
+					onContextLost: () => { this.handleWebGLContextLost(); }
+				});
+				if (glInst) {
+					this._nativeGl = glInst;
+					this._activeRenderMode = 'webgl';
+					this.ctx = glInst.ctxStub;
+					if (this.chart) this._prewarmThemeAssets();
+				} else {
+					if (!this._webglUnavailableReason) {
+						this._webglUnavailableReason = 'WebGL 渲染上下文初始化失败，已自动回退到 Canvas 2D。';
+					}
+					nextCanvas = this.replaceMainCanvasElement(nextCanvas);
+					this._activeRenderMode = 'canvas';
+					this.ctx = nextCanvas.getContext('2d', { alpha: false });
+				}
+			} else {
+				this._activeRenderMode = 'canvas';
+				this.ctx = nextCanvas.getContext('2d', { alpha: false });
+			}
+
+			if (this._activeRenderMode === 'canvas' && this.ctx && typeof this.ctx.setTransform === 'function' && !this.pcMode) {
+				this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+				this.ctx.translate(nextCanvas.width / 2, nextCanvas.height / 2 + this.getJudgeLineOffset());
+			}
+
+			this.syncRenderModeUI();
+			if (this.chart && !this.exportMode) {
+				const t = this.getCurrentTime();
+				this.render(Number.isFinite(t) ? t : 0, undefined, false, true);
+			}
+			return this._activeRenderMode === requestedMode;
+		}
+
 		bindPreviewFpsSetting() {
 			const panel = this.container.querySelector('.rizplayer-drawer-panel');
 			if (!panel) return;
@@ -8554,14 +8993,21 @@
 			track.setAttribute('aria-label', '歌曲播放进度');
 			track.setAttribute('aria-valuemin', '0');
 			track.setAttribute('aria-valuemax', '100');
+			const groove = document.createElement('div');
+			groove.className = 'riz-song-progress-groove';
 			track.style.cssText =
-				'position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:hidden;' +
-				'z-index:1;pointer-events:none;border:1.5px solid #fff;border-radius:999px;' +
-				'background:#E4E3EE;box-shadow:0 1px 3px rgba(0,0,0,.14);';
+				'position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:visible;' +
+				'z-index:1;pointer-events:none;border:none;border-radius:999px;' +
+				'background:#ffffff;box-shadow:0 0 0 1.25px rgba(0,0,0,.20);';
+			groove.style.cssText =
+				'position:absolute;inset:1.25px;pointer-events:none;border-radius:999px;overflow:hidden;' +
+				'background:#E4E3EE;';
 			fill.style.cssText =
-				'position:absolute;left:0;top:0;bottom:0;width:0%;pointer-events:none;border-radius:999px;' +
-				'background:#35346E;will-change:width;';
-			track.appendChild(fill);
+				'position:absolute;inset:0;pointer-events:none;border-radius:999px;' +
+				'background:#35346E;transform:translateX(-100%);will-change:transform;';
+			groove.appendChild(fill);
+			track.appendChild(groove);
+			this._songProgressGroove = groove;
 			// 进度条属于游戏画面，也要随舞台一起裁剪。
 			const host = this.stage || this.container;
 			host.appendChild(track);
@@ -8677,22 +9123,22 @@
 				? containerBox.y - anchor.y + (anchor.top || 0) + (Number(host.scrollTop) || 0)
 				: top;
 			const px = n => Math.round(n * 100) / 100 + 'px';
-			const rimNum = Math.max(0.75, rail.rim);
+			const rimNum = Math.max(0.75, Math.min(2.25, rail.rim));
 			const rim = px(rimNum);
-			const shadowY = px(Math.max(0.5, rail.unit * 1.2));
-			const shadowBlur = px(Math.max(1.5, rail.unit * 4.5));
 			const rules = {
 				left: px(left + rail.x),
 				width: px(rail.width),
 				top: full
 					? 'max(' + px(top + rail.y) + ', calc(env(safe-area-inset-top, 0px) + ' + px(safeOffset + rail.safeY) + '))'
 					: px(top + rail.y),
-				height: px(Math.max(4, rail.height)),
-				'border-width': rim,
-				'box-shadow': '0 ' + shadowY + ' ' + shadowBlur + ' rgba(0, 0, 0, .14)'
+				height: px(Math.max(5, rail.height)),
+				'box-shadow': '0 0 0 ' + rim + ' rgba(0, 0, 0, .20)'
 			};
 			for (const [property, value] of Object.entries(rules)) {
 				if (track.style.getPropertyValue(property) !== value) track.style.setProperty(property, value);
+			}
+			if (this._songProgressGroove && this._songProgressGroove.style.inset !== rim) {
+				this._songProgressGroove.style.inset = rim;
 			}
 		}
 
@@ -8736,12 +9182,12 @@
 			this.paintSongProgressEntry(entryClock, outroElapsed);
 
 			const fraction = Math.max(0, Math.min(1, effectiveTime / this.audioDuration));
-			const widthKey = Math.round(fraction * 100000);
+			const ticks = Math.round(fraction * 10000);
 			const initial = this._songProgressTicks == null;
 			const percent = Math.floor(fraction * 100);
-			if (widthKey !== this._songProgressTicks) {
-				this._songProgressTicks = widthKey;
-				this._songProgressBar.style.width = (widthKey / 1000).toFixed(3) + '%';
+			if (ticks !== this._songProgressTicks) {
+				this._songProgressTicks = ticks;
+				this._songProgressBar.style.transform = 'translateX(' + ((ticks - 10000) / 100) + '%)';
 			}
 			if (percent !== this._songProgressPct) {
 				this._songProgressPct = percent;
@@ -8773,8 +9219,9 @@
 			const colors = this.getSongProgressRailColors(tick);
 			if (this._songProgressThemeKey === colors.key) return;
 			this._songProgressThemeKey = colors.key;
-			this._songProgressBar.style.backgroundColor = colors.fill;
-			this._songProgressTrack.style.backgroundColor = colors.track;
+			if (this._songProgressBar) this._songProgressBar.style.backgroundColor = colors.fill;
+			const groove = this._songProgressGroove || this._songProgressTrack;
+			if (groove) groove.style.backgroundColor = colors.track;
 		}
 
 		getWatchOutroNoteEnds() {
@@ -8845,7 +9292,7 @@
 			const isPc = options.pcMode !== undefined ? !!options.pcMode : !!this.pcMode;
 			const hasIntro = !!options.hasIntro;
 			const { x, y, width: w, height: h, rim, unit } = getSongProgressRailGeometry(width, height, isPc);
-			const pad = Math.ceil(Math.max(rim, unit * 8)) + 2;
+			const pad = Math.ceil(rim) + 2;
 			const stripX = Math.floor(x) - pad, stripY = Math.floor(y) - pad;
 			let strip, stripCtx;
 			const draw = (target, px, py, progress) => {
@@ -8854,22 +9301,19 @@
 				try {
 					target.globalAlpha = 1;
 					target.globalCompositeOperation = 'source-over';
-					target.save();
-					target.shadowColor = 'rgba(0, 0, 0, .14)';
-					target.shadowOffsetX = 0;
-					target.shadowOffsetY = Math.max(0.5, unit * 1.2);
-					target.shadowBlur = Math.max(1.5, unit * 4.5);
+					songProgressPill(target, px - rim, py - rim, w + 2 * rim, h + 2 * rim);
+					target.fillStyle = 'rgba(0, 0, 0, .20)';
+					target.fill();
 					songProgressPill(target, px, py, w, h);
 					target.fillStyle = '#fff';
 					target.fill();
-					target.restore();
 					const ix = px + rim, iy = py + rim, iw = w - 2 * rim, ih = h - 2 * rim;
 					songProgressPill(target, ix, iy, iw, ih);
 					target.fillStyle = colors.track;
 					target.fill();
 					if (progress > 0 && iw > 0 && ih > 0) {
 						target.clip();
-						songProgressPill(target, ix, iy, Math.max(0.01, progress * iw), ih);
+						songProgressPill(target, ix - (1 - progress) * iw, iy, iw, ih);
 						target.fillStyle = colors.fill;
 						target.fill();
 					}
@@ -9630,7 +10074,7 @@
 			if (this.useHtml5Audio && this.html5Audio) {
 				return this.html5Audio.currentTime;
 			} else if (this.audioContext && this.isPlaying && !this.isPaused) {
-				return this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * this.playbackRate;
+				return Math.max(this.pauseTime, this.pauseTime + Math.max(0, this.audioContext.currentTime - this._startCtxTime - this.getAudioOutputLatencySeconds()) * this.playbackRate);
 			}
 			return this.pauseTime || 0;
 		}
@@ -11482,6 +11926,7 @@
 				: null;
 
 			this.isHit = false;
+			this.isAudioHit = false;
 			this.isPlayHit = false;
 			this.isBad = false;
 			this.isTailHit = false; // 长按尾部命中标记
@@ -11640,9 +12085,10 @@
 			// 处理命中状态
 			if (canEmitHit && (!isHold || headScale > 0) && !this.isHit && !this.isPlayHit && tick >= this.info.time) {
 				this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, this.isBad, this.info.time, this.emissionIndex * 2);
-				if (!this.isBad) {
+				if (!this.isBad && !this.isAudioHit) {
 					this.player.playHitSound(this.info.type);
 				}
+				this.isAudioHit = true;
 				this.isPlayHit = true;
 			}
 
