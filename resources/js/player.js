@@ -1,5 +1,4 @@
 /*@nomin*/
-// MediaWiki ResourceLoader minification can misparse this renderer.
 /**
  * RizPlayer - MediaWiki 谱面播放器
  * 参考 ch-rzl 项目移植 (https://github.com/CHCAT1320/ch-rzl)
@@ -139,7 +138,7 @@
 	const HOLD_STRIP_WORLD_WIDTH = 0.192;
 	const JUDGE_WORLD_Y = -2.4;
 	// 原版判定环：在高度 1600px、纵跨 10 世界单位的场景中，1 倍缩放时约宽 100px。
-	const JUDGE_RING_WORLD_DIAMETER = 0.625;
+	const JUDGE_RING_WORLD_DIAMETER = (532 / 100) * (15 / 128);
 	const MAX_PREVIEW_PIXELS = 1920 * 1080;
 	// 「填充」全屏按实测 CSS 视口比例绘制；
 	// 画布像素取整与 DPR、像素预算限额不改变这个比例。
@@ -201,21 +200,19 @@
 	// 贴图系统 (与模拟器保持一致)
 	// 加载游戏贴图以实现精确渲染
 	// ============================================================
-	// Version only the replaced textures so old CDN and browser entries cannot shadow them.
-	const TEXTURE_VERSIONS = Object.freeze({
-		HoldLine512px: 'b89fb274b1c6',
-		NoteBackground: 'c7909f9b3871',
-		Ring_40px: 'd9ada4a4bb47',
-		cross: '4bbe50dfdbd2',
-		project_tl_drag: 'c5da2343531c',
-		side: 'ac2cbae42735',
-	});
-
 	const TEX_NAMES = [
 		'NoteBackground','Circle','CircleSplit','project_tl_drag',
 		'Ring_40px','side','cross','Soft','Border100','Border110','BorderAP',
 		'HoldLine512px','Square'
 	];
+	const TEX_VERSIONS = {
+		HoldLine512px: 'b89fb274',
+		NoteBackground: 'c7909f9b',
+		Ring_40px: 'd9ada4a4',
+		cross: '4bbe50df',
+		project_tl_drag: 'c5da2343',
+		side: 'ac2cbae4'
+	};
 
 	// 原始 HitFx 动画以 60 FPS 播放 HitFX_00001..HitFX_00040。
 	const HITFX_ATLAS_FRAME_SIZE = 256;
@@ -988,10 +985,49 @@
 		return { tpl, vIdx, nVerts };
 	}
 
+	let _hwWebGLProbeCache = null;
+	function _probeHardwareWebGLSupported() {
+		if (typeof window !== 'undefined') {
+			if (window.__RIZ_FORCE_2D === true) return false;
+			if (window.__RIZ_FORCE_WEBGL === true) return true;
+		}
+		if (_hwWebGLProbeCache !== null) return _hwWebGLProbeCache;
+		let probeCanvas = null, gl = null, ok = false;
+		try {
+			if (typeof OffscreenCanvas !== 'undefined') {
+				probeCanvas = new OffscreenCanvas(1, 1);
+			} else if (typeof document !== 'undefined') {
+				probeCanvas = document.createElement('canvas');
+				probeCanvas.width = 1;
+				probeCanvas.height = 1;
+			}
+			if (probeCanvas) {
+				const pAttrs = { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' };
+				gl = probeCanvas.getContext('webgl2', pAttrs) || probeCanvas.getContext('webgl', pAttrs);
+				if (gl) {
+					let rendererStr = '';
+					try {
+						const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+						rendererStr = String((dbg && gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '');
+					} catch (_) {}
+					ok = !/SwiftShader|llvmpipe|Software|Basic Render/i.test(rendererStr);
+				}
+			}
+		} catch (_) {
+			ok = false;
+		} finally {
+			try { gl?.getExtension('WEBGL_lose_context')?.loseContext(); } catch (_) {}
+			if (probeCanvas) { try { probeCanvas.width = 0; probeCanvas.height = 0; } catch (_) {} }
+		}
+		_hwWebGLProbeCache = ok;
+		return ok;
+	}
+
 	function createNativeSceneGL(canvas, opts = null) {
+		if (!canvas || !_probeHardwareWebGLSupported()) return null;
 		const attrs = {
 			alpha: false,
-			antialias: true,
+			antialias: false,
 			depth: false,
 			stencil: false,
 			preserveDrawingBuffer: !!(opts && opts.preserveDrawingBuffer),
@@ -1002,16 +1038,8 @@
 			gl = canvas.getContext('webgl2', attrs);
 			if (gl) isWebGL2 = true;
 			else gl = canvas.getContext('webgl', attrs);
-		} catch {}
+		} catch (_) {}
 		if (!gl) return null;
-		if (typeof window !== 'undefined' && window.__RIZ_FORCE_WEBGL !== true) {
-			if (window.__RIZ_FORCE_2D === true) return null;
-			try {
-				const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-				const rendererStr = String((dbg && gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '');
-				if (/SwiftShader|llvmpipe|Software|Basic Render/i.test(rendererStr)) return null;
-			} catch {}
-		}
 
 		const vsSrc = [
 			'attribute vec2 a_pos;',
@@ -1161,7 +1189,7 @@
 			return true;
 		}
 
-		if (!initGpuResources()) return null;
+		if (!initGpuResources()) { try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch (_) {} return null; }
 
 		canvas.addEventListener?.('webglcontextlost', e => {
 			e.preventDefault();
@@ -1247,7 +1275,7 @@
 			gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
 			try {
 				gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
-			} catch {
+			} catch (_) {
 				gl.deleteTexture(tex);
 				if (tmpCanvas) tmpCanvas.width = tmpCanvas.height = 0;
 				return null;
@@ -1688,7 +1716,7 @@
 					if (vbo) gl.deleteBuffer(vbo);
 					if (prog) gl.deleteProgram(prog);
 					if (progMasked) gl.deleteProgram(progMasked);
-					try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch {}
+					try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch (_) {}
 				}
 				spriteTextures.clear();
 				lost = true;
@@ -2668,25 +2696,40 @@
 
 	const CUSTOM_RATIO_MIN = 1 / 4, CUSTOM_RATIO_MAX = 4;
 
-	function getSongProgressRailGeometry(width, height) {
-		// 原版 HUD：按实际游戏区域换算 1080×1920 设计单位，并限制宽度。
-		const frame = Math.min(width, height * 9 / 14);
-		const unit = Math.min(width / 1080, height / 1920);
-		const railWidth = frame - 118 * unit;
+	const SONG_PROGRESS_OUTRO_FADE = 0.35;
+
+	function getSongProgressRailGeometry(width, height, pcMode = false) {
+		// APK 2.8.0 NormalModeInLevelController.safeAreaPanel (9/14 限宽) + CanvasScaleControl (9/16 分界 0 / 0.5 缩放)
+		const stageW = pcMode ? Math.min(width, height * 9 / 16) : width;
+		const stageX = (width - stageW) / 2;
+		const frame = Math.min(stageW, height * 9 / 14);
+		const unit = stageW / height < 0.5625
+			? stageW / 1080
+			: Math.sqrt((stageW * height) / (1080 * 1920));
+		const railWidth = Math.max(24, frame - 118 * unit);
 		return {
-			x: (width - railWidth) / 2, y: Math.max(height * .061, 85 * unit),
-			width: railWidth, height: 32 * unit, rim: 3 * unit, safeY: 85 * unit
+			x: stageX + (stageW - railWidth) / 2,
+			y: 85 * unit,
+			width: railWidth,
+			height: 32 * unit,
+			rim: 3 * unit,
+			safeY: 85 * unit,
+			unit
 		};
 	}
 
-	function songProgressEntry(time, reduceMotion = false) {
+	function songProgressEntry(time, reduceMotion = false, outroElapsed = null) {
+		if (Number.isFinite(outroElapsed) && outroElapsed >= 0) {
+			if (outroElapsed >= SONG_PROGRESS_OUTRO_FADE) return { alpha: 0, offset: -16 };
+			const p = outroElapsed / SONG_PROGRESS_OUTRO_FADE;
+			const ease = 1 - Math.pow(1 - p, 2);
+			return { alpha: 1 - ease, offset: reduceMotion ? 0 : -16 * ease };
+		}
 		const t = Number.isFinite(time) ? Math.max(0, time) : 1;
 		if (t >= 1) return { alpha: 1, offset: 0 };
 		const alpha = watchInOutSine(t);
 		if (reduceMotion || t >= .75) return { alpha, offset: 0 };
-		// 普通游玩 UI 的上场曲线为 .75s；网页只移动进度条，不平移整个 HUD。
 		const rise = watchBezier(t / .75, .00106382952, .5003091, 0, .999999644);
-		// 进度条本身的原版轻弹曲线：.25s 到峰值、.75s 回零，移动 9 个设计单位。
 		const bounce = t < .25
 			? watchBezier(t / .25, .32553190, .35031574, 0, .99909455)
 			: 1 - watchBezier((t - .25) / .5, .03138297, 0, .50212762, .99937141);
@@ -3071,7 +3114,7 @@
 	const portraitHudPainters = new WeakMap();
 
 	function getPortraitWatchHudGeometry(w, h, s = w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920))) {
-		return { s, bottom: Math.max(0, .218 * (.5*h - 480*s)),
+		return { s, bottom: Math.max(w > h ? 28 * s : 0, .218 * (.5*h - 480*s)),
 			left: 66.3183*s, right: 60.7493*s, titleWidth: Math.min(w*.46, 491.3633*s),
 			artistWidth: Math.min(w*.46, 341.23*s), copyrightWidth: Math.min(w*.33, 333.10168*s) };
 	}
@@ -3474,7 +3517,7 @@
 		const widthRight = Math.min(side ? Math.max(0, side - rightInset - 18*s) : w*.33, 333.10168*s);
 		const hudTitleSize = options.includeHud && widthLeft > 0 ?
 			fitWatchTitle(doc, metadata.title, widthLeft / s, 3) : 0;
-		const portraitHud = options.includeHud && !options.pcMode && w <= h
+		const portraitHud = options.includeHud && !options.pcMode
 			? createPortraitWatchHudPainter(doc, ctx, w, h, metadata, options.hudFonts) : null;
 		const fieldDesigner = metadata.designer;
 
@@ -3621,18 +3664,17 @@
 		constructor(container) {
 			this.container = container;
 			this.canvas = container.querySelector('.rizplayer-canvas');
-			// Keep the original canvas available to 2D until WebGL is fully initialized.
-			this._nativeGl = null;
-			if (typeof window === 'undefined' || window.__RIZ_FORCE_2D !== true) {
-				const glCanvas = this.canvas.cloneNode(false);
-				this._nativeGl = createNativeSceneGL(glCanvas);
-				if (this._nativeGl) {
-					this.canvas.replaceWith(glCanvas);
-					this.canvas = glCanvas;
-				}
-			}
 			this.mainCanvas = this.canvas;
-			this.ctx = this._nativeGl ? this._nativeGl.ctxStub : this.canvas.getContext('2d', { alpha: false });
+			this._nativeGl = createNativeSceneGL(this.canvas);
+			let ctx2d = this._nativeGl ? this._nativeGl.ctxStub : this.canvas?.getContext('2d', { alpha: false });
+			if (!ctx2d && this.canvas) {
+				const freshCanvas = this.canvas.cloneNode(false);
+				this.canvas.parentNode?.replaceChild(freshCanvas, this.canvas);
+				this.canvas = freshCanvas;
+				this.mainCanvas = freshCanvas;
+				ctx2d = freshCanvas.getContext('2d', { alpha: false });
+			}
+			this.ctx = ctx2d;
 			this.overlay = container.querySelector('.rizplayer-overlay');
 			this.stage = container.querySelector('.rizplayer-stage');
 			this.playBtn = container.querySelector('.rizplayer-play-btn');
@@ -4481,7 +4523,7 @@
 			const edge = view?.offsetLeft || 0, rightEdge = edge + (view?.width || window.innerWidth);
 			const left = Math.max(x, stage.left, edge + Math.max(24, safeLeft));
 			const right = Math.min(x + w, stage.right, rightEdge - Math.max(24, safeRight));
-			const rail = getSongProgressRailGeometry(canvas.width, canvas.height);
+			const rail = getSongProgressRailGeometry(w, h, this.pcMode);
 			const railTop = Math.max(canvas.y + rail.y,
 				this.isOwnedFullscreen() ? this.container.getBoundingClientRect().top + safeTop + rail.safeY : -Infinity);
 			const top = Math.max(y + 20, stage.top, railTop + rail.height + 4);
@@ -4835,7 +4877,7 @@
 				source.pathname = source.pathname.replace('/d/chart/', '/p/chart/');
 				try {
 					return await this.readPreviewAsset(source.href, signal, response => response.json(), 8000);
-				} catch {
+				} catch (_) {
 					signal.throwIfAborted();
 				}
 			}
@@ -4857,13 +4899,13 @@
 				const buffer = await this.audioContext.decodeAudioData(bytes);
 				signal.throwIfAborted();
 				return { buffer, element: null, duration: buffer.duration };
-			} catch {
+			} catch (_) {
 				signal.throwIfAborted();
 			}
 			if (backup) {
 				try {
 					return await this.loadStreamingPreviewAudio(backup, signal);
-				} catch {
+				} catch (_) {
 					signal.throwIfAborted();
 				}
 			}
@@ -5986,44 +6028,66 @@
 		_drawPCWatermark(tick, gameX, gameW) {
 			const ctx = this.ctx;
 			const cvs = this.canvas;
-			const panelW = gameX; // 单侧面板宽度
-			if (panelW < 50) return; // 侧栏太窄
+			const panelW = gameX;
+			if (panelW < 50) return;
 
 			const effectColor = this.getThemeColor(tick, 2);
 			const effectColorStr = getRGBAString(effectColor);
-			const fontFamily = 'rizline, sans-serif';
-			const scale = cvs.height / 1080;
-			const padding = 60 * scale;
+			const fonts = this._exportSongInfoFonts || WATCH_HUD_FONTS;
+			const s = cvs.height / 1080;
+			const padding = 60 * s;
 			const bottomY = cvs.height - padding;
+			const maxLeftW = Math.max(0, panelW - padding - 18 * s);
+			const maxRightW = Math.max(0, panelW - padding - 18 * s);
+			if (!(maxLeftW > 0)) return;
 
 			ctx.save();
 			ctx.setTransform(1, 0, 0, 1, 0, 0);
 			ctx.globalCompositeOperation = 'source-over';
+			ctx.globalAlpha = 1;
+			if ('fontKerning' in ctx) ctx.fontKerning = 'none';
 
-			// 左侧面板：艺术家和曲名 (左下)
 			const artistName = this.exportArtistName || '';
-			ctx.globalAlpha = 0.8;
 			if (artistName) {
-				ctx.font = `300 ${36 * scale}px ${fontFamily}`;
+				ctx.save();
+				ctx.beginPath();
+				ctx.rect(padding, 0, Math.min(maxLeftW, 341.23 * s), cvs.height);
+				ctx.clip();
+				ctx.font = '400 ' + (24 * s) + 'px ' + fonts;
 				ctx.fillStyle = effectColorStr;
 				ctx.textAlign = 'left';
 				ctx.textBaseline = 'bottom';
-				ctx.fillText(artistName, padding, bottomY - 60 * scale);
+				ctx.fillText(artistName, padding, bottomY - 65 * s);
+				ctx.restore();
 			}
-			ctx.font = `500 ${52 * scale}px ${fontFamily}`;
+
+			const songText = this.songName || 'Untitled';
+			const titleBoxW = Math.min(maxLeftW, 491.3633 * s);
+			const titlePt = fitWatchTitle(this.container?.ownerDocument || document, songText, titleBoxW / s, 3, false, fonts);
+			ctx.save();
+			ctx.beginPath();
+			ctx.rect(padding, 0, titleBoxW, cvs.height);
+			ctx.clip();
+			ctx.font = '400 ' + (titlePt * s) + 'px ' + fonts;
 			ctx.fillStyle = effectColorStr;
 			ctx.textAlign = 'left';
 			ctx.textBaseline = 'bottom';
-			const songText = this.songName || 'Untitled';
-			const maxTextW = panelW - padding * 2;
-			ctx.fillText(songText, padding, bottomY, maxTextW);
+			ctx.fillText(songText, padding, bottomY);
+			ctx.restore();
 
-			// 右侧面板：版权信息 (右下)
-			ctx.font = `300 ${28 * scale}px ${fontFamily}`;
-			ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
-			ctx.textAlign = 'right';
-			ctx.textBaseline = 'bottom';
-			ctx.fillText(`©${new Date().getFullYear()} Pigeon Games`, cvs.width - padding, bottomY);
+			if (maxRightW > 0) {
+				const copyW = Math.min(maxRightW, 333.10168 * s);
+				ctx.save();
+				ctx.beginPath();
+				ctx.rect(cvs.width - padding - copyW, 0, copyW, cvs.height);
+				ctx.clip();
+				ctx.font = '400 ' + (24 * s) + 'px ' + fonts;
+				ctx.fillStyle = 'rgba(0,0,0,.2980392)';
+				ctx.textAlign = 'right';
+				ctx.textBaseline = 'bottom';
+				ctx.fillText(`©${new Date().getFullYear()} Pigeon Games`, cvs.width - padding, bottomY);
+				ctx.restore();
+			}
 
 			ctx.restore();
 		}
@@ -6534,7 +6598,7 @@
 			const cvs = this.canvas;
 			const width = cvs.width;
 			const height = cvs.height;
-			if (width <= height) {
+			if (width > 0 && height > 0) {
 				const title = this.songName || 'Untitled', artist = this.exportArtistName || '';
 				const copyright = `©${new Date().getFullYear()} Pigeon Games`;
 				const fonts = this._exportSongInfoFonts || WATCH_HUD_FONTS;
@@ -6599,7 +6663,9 @@
 
 		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick, sprayTime) {
 			if (this._watchPhase && !this.exportMode) return;
-			const time = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
+			const frameTime = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
+			const exactTime = sprayTime ?? tickToSeconds(sprayTick, this.chart.bpmShifts, this.chart.bPM);
+			const time = Number.isFinite(exactTime) && frameTime >= exactTime && frameTime - exactTime <= 0.05 ? exactTime : frameTime;
 			this.hitEffects.push(new HitEffect(this, x, time, tick, isBad, judgementTick, emissionKey, sprayTick, sprayTime));
 		}
 
@@ -6621,12 +6687,13 @@
 
 		loadTextures() {
 			const basePath = this.assetsPath + '/textures';
+			const useVer = typeof location === 'undefined' || location.protocol !== 'file:';
 			this.selectHitFxSource(normalizeHitFxQuality(this.hitFxQuality));
 			for (const name of TEX_NAMES) {
 				const img = new Image();
 				this.textures[name] = img;
-				const v = TEXTURE_VERSIONS[name];
-				this._loadTexture(img, basePath + '/' + name + '.png' + (v ? '?v=' + v : ''));
+				const ver = useVer && TEX_VERSIONS[name] ? '?v=' + TEX_VERSIONS[name] : '';
+				this._loadTexture(img, basePath + '/' + name + '.png' + ver);
 			}
 			this.texturesLoaded = true;
 			// 观赏动效关闭时也提前异步加载，第一场挑战不必等到命中才开始请求。
@@ -7482,6 +7549,9 @@
 
 		paintWatchDisplay() {
 			const phase = this._watchScrubVisual || this._watchPhase;
+			if (phase && this._songProgressEnabled) {
+				this.updateSongProgress(phase.type === 'intro' ? 0 : this.audioDuration);
+			}
 			const revealStart = WATCH_INTRO - WATCH_HUD_REVEAL_LEAD;
 			const showHud = this.watchOption('hud') && (this.isPlaying || this.isPaused) &&
 				(!phase || phase.type === 'outro' || phase.elapsed >= revealStart);
@@ -8486,11 +8556,11 @@
 			track.setAttribute('aria-valuemax', '100');
 			track.style.cssText =
 				'position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:hidden;' +
-				'z-index:1;pointer-events:none;border:1px solid #fff;border-radius:999px;' +
-				'background:#DCDAE5;box-shadow:0 0 0 1px rgba(42,41,73,.45);';
+				'z-index:1;pointer-events:none;border:1.5px solid #fff;border-radius:999px;' +
+				'background:#E4E3EE;box-shadow:0 1px 3px rgba(0,0,0,.14);';
 			fill.style.cssText =
-				'position:absolute;inset:0;pointer-events:none;border-radius:inherit;' +
-				'background:#35346E;transform:translateX(-100%);will-change:transform;';
+				'position:absolute;left:0;top:0;bottom:0;width:0%;pointer-events:none;border-radius:999px;' +
+				'background:#35346E;will-change:width;';
 			track.appendChild(fill);
 			// 进度条属于游戏画面，也要随舞台一起裁剪。
 			const host = this.stage || this.container;
@@ -8581,44 +8651,59 @@
 
 		layoutSongProgress() {
 			const track = this._songProgressTrack;
-			const canvas = (this.mainCanvas || this.canvas).getBoundingClientRect();
-			if (!(canvas.width > 0 && canvas.height > 0)) return;
+			const cvsEl = this.mainCanvas || this.canvas;
+			if (!track || !cvsEl) return;
+			const box = this.getFullscreenContentBox(cvsEl);
+			if (!(box.width > 0 && box.height > 0)) return;
+			let cw = box.width, ch = box.height, cx = box.x, cy = box.y;
+			if (cvsEl.width > 0 && cvsEl.height > 0) {
+				const aspect = cvsEl.width / cvsEl.height;
+				const fitW = Math.min(cw, ch * aspect), fitH = Math.min(ch, cw / aspect);
+				cx += (cw - fitW) / 2;
+				cy += (ch - fitH) / 2;
+				cw = fitW;
+				ch = fitH;
+			}
 			const host = this._songProgressHost || this.container;
-			const bounds = host.getBoundingClientRect();
-			const originX = bounds.left + host.clientLeft - host.scrollLeft;
-			const originY = bounds.top + host.clientTop - host.scrollTop;
-			const left = canvas.left - originX;
-			const top = canvas.top - originY;
-			const rail = getSongProgressRailGeometry(canvas.width, canvas.height);
-			this._songProgressDesignScale = rail.height / 32;
-			this.paintSongProgressEntry(this._songProgressTime);
+			const anchor = this.getFullscreenContentBox(host);
+			const left = cx - anchor.x + (anchor.left || 0) + (Number(host.scrollLeft) || 0);
+			const top = cy - anchor.y + (anchor.top || 0) + (Number(host.scrollTop) || 0);
+			const rail = getSongProgressRailGeometry(cw, ch, this.pcMode);
+			this._songProgressDesignScale = rail.unit;
+			this.paintSongProgressEntry(this._songProgressEntryClock ?? this._songProgressTime, this._songProgressOutroElapsed);
 			const full = this.isOwnedFullscreen();
-			const safeOffset = full && host !== this.container
-				? this.container.getBoundingClientRect().top + this.container.clientTop - this.container.scrollTop - originY
-				: 0;
+			const containerBox = full && host !== this.container ? this.getFullscreenContentBox(this.container) : null;
+			const safeOffset = containerBox
+				? containerBox.y - anchor.y + (anchor.top || 0) + (Number(host.scrollTop) || 0)
+				: top;
 			const px = n => Math.round(n * 100) / 100 + 'px';
-			const rim = px(Math.max(.75, Math.min(1.5, rail.rim)));
+			const rimNum = Math.max(0.75, rail.rim);
+			const rim = px(rimNum);
+			const shadowY = px(Math.max(0.5, rail.unit * 1.2));
+			const shadowBlur = px(Math.max(1.5, rail.unit * 4.5));
 			const rules = {
-				left: px(left + rail.x), width: px(rail.width),
+				left: px(left + rail.x),
+				width: px(rail.width),
 				top: full
 					? 'max(' + px(top + rail.y) + ', calc(env(safe-area-inset-top, 0px) + ' + px(safeOffset + rail.safeY) + '))'
 					: px(top + rail.y),
-				height: px(Math.max(5, Math.min(15, rail.height))),
+				height: px(Math.max(4, rail.height)),
 				'border-width': rim,
-				'box-shadow': '0 0 0 ' + rim + ' rgba(0, 0, 0, .20)'
+				'box-shadow': '0 ' + shadowY + ' ' + shadowBlur + ' rgba(0, 0, 0, .14)'
 			};
 			for (const [property, value] of Object.entries(rules)) {
 				if (track.style.getPropertyValue(property) !== value) track.style.setProperty(property, value);
 			}
 		}
 
-		paintSongProgressEntry(time) {
+		paintSongProgressEntry(entryClock, outroElapsed = null) {
 			const track = this._songProgressTrack;
-			const reduced = time < 1 && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
-			const { alpha, offset } = songProgressEntry(time, reduced);
+			if (!track) return;
+			const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+			const { alpha, offset } = songProgressEntry(entryClock, reduced, outroElapsed);
 			const shift = Math.round(offset * (this._songProgressDesignScale || 0) * 100) / 100;
 			const transform = shift ? 'translateY(' + shift + 'px)' : '';
-			const opacity = alpha < 1 ? String(alpha) : '';
+			const opacity = alpha < 1 ? String(Math.max(0, Math.round(alpha * 10000) / 10000)) : '';
 			if (track.style.transform !== transform) track.style.transform = transform;
 			if (track.style.opacity !== opacity) track.style.opacity = opacity;
 		}
@@ -8628,47 +8713,59 @@
 			if (!track) return;
 			this._songProgressTime = time;
 			if (!this._songProgressEnabled) return;
-			// The top rail is part of the song HUD, not of either transition or its scrub preview.
-			if (this._watchPhase || this._watchScrubVisual || this._watchFinished ||
-				!Number.isFinite(time) || !Number.isFinite(this.audioDuration) || !(this.audioDuration > 0)) {
+			const phase = this._watchScrubVisual || this._watchPhase;
+			const introRevealStart = WATCH_INTRO - WATCH_HUD_REVEAL_LEAD;
+			if (this._watchFinished || !(this.audioDuration > 0) ||
+				(phase && (
+					(phase.type === 'intro' && !(phase.elapsed >= introRevealStart)) ||
+					(phase.type === 'outro' && phase.elapsed >= SONG_PROGRESS_OUTRO_FADE)
+				)) ||
+				(!phase && !Number.isFinite(time))) {
 				this.hideSongProgress();
 				return;
 			}
-			// 按歌曲时间重放；暂停、拖动、循环和逐帧导出都用同一时间轴。
-			this.paintSongProgressEntry(time);
-			const fraction = Math.max(0, Math.min(1, time / this.audioDuration));
-			const ticks = Math.round(fraction * 10000);
+			const effectiveTime = phase?.type === 'intro' ? 0 : (phase?.type === 'outro' ? this.audioDuration : time);
+			const entryClock = phase?.type === 'intro'
+				? phase.elapsed - introRevealStart
+				: (this._progressScrub || (this.isPaused && !(effectiveTime > 0)))
+					? 1
+					: Math.max(0, effectiveTime) + (this.watchOption('intro') ? WATCH_HUD_REVEAL_LEAD : 0);
+			const outroElapsed = phase?.type === 'outro' ? phase.elapsed : null;
+			this._songProgressEntryClock = entryClock;
+			this._songProgressOutroElapsed = outroElapsed;
+			this.paintSongProgressEntry(entryClock, outroElapsed);
+
+			const fraction = Math.max(0, Math.min(1, effectiveTime / this.audioDuration));
+			const widthKey = Math.round(fraction * 100000);
 			const initial = this._songProgressTicks == null;
 			const percent = Math.floor(fraction * 100);
-			// 用合成层变换推进裁剪框内的圆头填充条。
-			// 每帧不读取几何、不改布局宽度，也不开单独的定时器。
-			if (ticks !== this._songProgressTicks) {
-				this._songProgressTicks = ticks;
-				this._songProgressBar.style.transform = 'translateX(' + ((ticks - 10000) / 100) + '%)';
+			if (widthKey !== this._songProgressTicks) {
+				this._songProgressTicks = widthKey;
+				this._songProgressBar.style.width = (widthKey / 1000).toFixed(3) + '%';
 			}
 			if (percent !== this._songProgressPct) {
 				this._songProgressPct = percent;
 				track.setAttribute('aria-valuenow', String(percent));
 			}
 			if (initial) {
+				const tickAt = phase?.type === 'intro' ? 0 : (Number.isFinite(this.currentTick) ? this.currentTick : 0);
+				this.updateSongProgressTheme(tickAt);
 				track.style.display = 'block';
-				this.scheduleSongProgressLayout();
+				this.layoutSongProgress();
 			}
 		}
 
 		getSongProgressRailColors(tick) {
-			// 原版关卡 UI 取主题里下标为 2 的颜色；网页进度条和导出共用这套配色。
+			// APK 2.8.0 NormalModeInLevelController.SetUiColor: 直接使用 Theme[2] 原色，不施加亮度压暗
 			const color = this.chart?.themes?.length ? this.getThemeColor(tick, 2) : SONG_PROGRESS_THEME_FALLBACK;
-			const { r, g, b } = Number.isFinite(color?.r) && Number.isFinite(color?.g) &&
-				Number.isFinite(color?.b) ? color : SONG_PROGRESS_THEME_FALLBACK;
+			const r = Number.isFinite(color?.r) ? Math.round(color.r) : SONG_PROGRESS_THEME_FALLBACK.r;
+			const g = Number.isFinite(color?.g) ? Math.round(color.g) : SONG_PROGRESS_THEME_FALLBACK.g;
+			const b = Number.isFinite(color?.b) ? Math.round(color.b) : SONG_PROGRESS_THEME_FALLBACK.b;
 			const key = ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
 			if (this._songProgressRailColors?.key === key) return this._songProgressRailColors;
-			const luma = .2126 * r + .7152 * g + .0722 * b;
-			const contrast = luma > 145 ? 145 / luma : 1;
-			const tones = [r, g, b].map(value => Math.round(value * contrast));
-			const pale = tones.map(value => Math.round((value * 46 + 255 * 209) / 255));
+			const pale = [r, g, b].map(value => Math.round((value * 46 + 255 * 209) / 255));
 			return this._songProgressRailColors = {
-				key, fill: 'rgb(' + tones.join(',') + ')', track: 'rgb(' + pale.join(',') + ')'
+				key, fill: 'rgb(' + r + ',' + g + ',' + b + ')', track: 'rgb(' + pale.join(',') + ')'
 			};
 		}
 
@@ -8744,29 +8841,35 @@
 			});
 		}
 
-		createExportSongProgressPainter(ctx, width, height) {
-			const { x, y, width: w, height: h, rim } = getSongProgressRailGeometry(width, height);
-			const stripX = Math.floor(x - rim) - 1, stripY = Math.floor(y - rim) - 1;
+		createExportSongProgressPainter(ctx, width, height, options = {}) {
+			const isPc = options.pcMode !== undefined ? !!options.pcMode : !!this.pcMode;
+			const hasIntro = !!options.hasIntro;
+			const { x, y, width: w, height: h, rim, unit } = getSongProgressRailGeometry(width, height, isPc);
+			const pad = Math.ceil(Math.max(rim, unit * 8)) + 2;
+			const stripX = Math.floor(x) - pad, stripY = Math.floor(y) - pad;
 			let strip, stripCtx;
 			const draw = (target, px, py, progress) => {
-				const colors = this.getSongProgressRailColors(this.currentTick);
+				const colors = this.getSongProgressRailColors(this.currentTick || 0);
 				target.save();
 				try {
 					target.globalAlpha = 1;
 					target.globalCompositeOperation = 'source-over';
-					songProgressPill(target, px - rim, py - rim, w + 2 * rim, h + 2 * rim);
-					target.fillStyle = 'rgba(0, 0, 0, .20)';
-					target.fill();
+					target.save();
+					target.shadowColor = 'rgba(0, 0, 0, .14)';
+					target.shadowOffsetX = 0;
+					target.shadowOffsetY = Math.max(0.5, unit * 1.2);
+					target.shadowBlur = Math.max(1.5, unit * 4.5);
 					songProgressPill(target, px, py, w, h);
 					target.fillStyle = '#fff';
 					target.fill();
+					target.restore();
 					const ix = px + rim, iy = py + rim, iw = w - 2 * rim, ih = h - 2 * rim;
 					songProgressPill(target, ix, iy, iw, ih);
 					target.fillStyle = colors.track;
 					target.fill();
-					if (progress > 0) {
+					if (progress > 0 && iw > 0 && ih > 0) {
 						target.clip();
-						songProgressPill(target, ix - (1 - progress) * iw, iy, iw, ih);
+						songProgressPill(target, ix, iy, Math.max(0.01, progress * iw), ih);
 						target.fillStyle = colors.fill;
 						target.fill();
 					}
@@ -8774,19 +8877,19 @@
 					target.restore();
 				}
 			};
-			return (fraction, songTime) => {
-				const { alpha, offset } = songProgressEntry(songTime);
+			return (fraction, songTime, outroElapsed = null) => {
+				const entryClock = (Number.isFinite(songTime) ? Math.max(0, songTime) : 0) + (hasIntro ? WATCH_HUD_REVEAL_LEAD : 0);
+				const { alpha, offset } = songProgressEntry(entryClock, false, outroElapsed);
 				if (alpha <= 0) return;
 				const progress = Math.max(0, Math.min(1, fraction));
-				const dy = offset * h / 32;
+				const dy = offset * unit;
 				ctx.save();
 				try {
 					ctx.setTransform(1, 0, 0, 1, 0, 0);
 					if (alpha < 1) {
-						// 先在窄画布合成边框和填充，再整体淡入，避免重叠区域叠加透明度。
 						if (!strip) {
-							const sw = Math.ceil(x + w + rim) - stripX + 1;
-							const sh = Math.ceil(y + h + rim) - stripY + 1;
+							const sw = Math.ceil(x + w) + pad - stripX;
+							const sh = Math.ceil(y + h) + pad - stripY;
 							if (typeof OffscreenCanvas !== 'undefined') strip = new OffscreenCanvas(sw, sh);
 							else {
 								strip = document.createElement('canvas');
@@ -8800,7 +8903,7 @@
 						ctx.globalAlpha = alpha;
 						ctx.globalCompositeOperation = 'source-over';
 						ctx.drawImage(strip, stripX, stripY + dy);
-					} else draw(ctx, x, y, progress);
+					} else draw(ctx, x, y + dy, progress);
 				} finally {
 					ctx.restore();
 				}
@@ -10124,7 +10227,7 @@
 			const right = Math.min(output.width, Math.ceil(fieldX + (left + 256 * scale) * fieldScale));
 			const bottom = Math.min(output.height, Math.ceil((tileTop + 256 * scale) * fieldScale));
 			stage.getImageData(x, y, right - x, bottom - y);
-		} catch {
+		} catch (_) {
 			// Preview still works if an offscreen drawing context or readback is unavailable.
 		} finally {
 			for (const canvas of canvases) canvas.width = 0;
@@ -10608,7 +10711,7 @@
 			const a = seg.x2 - seg.x1, b = seg.y2 - seg.y1;
 			const c = next.x2 - next.x1, d = next.y2 - next.y1;
 			if (!((a && !b && !c && d) || (!a && b && c && !d))) return false;
-			if ((Math.abs(a+c) + radius*4) * (Math.abs(b+d) + radius*4) > 40000) return false;
+			if ((Math.abs(a+c) + radius*4) * (Math.abs(b+d) + radius*4) > 262144) return false;
 			const cvs0 = this.player.canvas, hw0 = cvs0.width / 2;
 			const top0 = -cvs0.height / 2 - this.player.getJudgeLineOffset(), bot0 = top0 + cvs0.height;
 			const cullPad = radius * 4 + 4;
@@ -10657,11 +10760,11 @@
 			mesh.anglePhaseX=mesh.anglePhaseY=0;
 			if (!this.player.exportMode && tr?.a===1 && tr.d===1 && tr.b===0 && tr.c===0) {
 				const px=seg.x1+tr.e, py=seg.y1+tr.f;
-				const sx=Math.round(px*4)/4, sy=Math.round(py*4)/4;
+				const sx=Math.round(px*16)/16, sy=Math.round(py*16)/16;
 				const ix=Math.floor(sx), iy=Math.floor(sy);
 				mesh.anglePhaseX=sx-ix; mesh.anglePhaseY=sy-iy;
 				ox=ix-tr.e; oy=iy-tr.f;
-				cache=['qaAngle',mesh.key,mesh.anglePhaseX,mesh.anglePhaseY,color.r,color.g,color.b].join('/');
+				cache=['qaAngle16',mesh.key,mesh.anglePhaseX,mesh.anglePhaseY,color.r,color.g,color.b].join('/');
 			}
 			const painted=paintGuideArc(ctx,cvs,mesh,color,color,cache,ox,oy,true);
 			ctx.restore();
@@ -10670,8 +10773,12 @@
 
 		drawNativeJoinedGuide(ctx, group, seg, color, halfWidth, top, bottom) {
 			const speed = this.player.nativeCurveFrame?.speed;
-			const xUnit = seg.joinUnitX, floorUnit = seg.joinFloorUnit;
-			if (!(speed > 0 && xUnit > 0 && floorUnit > 0) || !Number.isFinite(speed + xUnit + floorUnit)) return false;
+			const cvs = this.player.canvas;
+			const scale = seg.scale;
+			const xUnit = seg.joinUnitX ?? (scale * getPlayfieldWidth(cvs) / GAME_SCENE_WIDTH);
+			const floorUnit = seg.joinFloorUnit ?? (cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale);
+			const camUnit = cvs.height / CAMERA_HEIGHT;
+			if (!(speed > 0 && xUnit > 0 && floorUnit > 0 && camUnit > 0) || !Number.isFinite(speed + xUnit + floorUnit + camUnit)) return false;
 			if (color.a === 0) return true;
 			let geometry = group.nativeGeometry;
 			if (!geometry || geometry.speed !== speed) {
@@ -10690,40 +10797,51 @@
 				group.nativeGeometry = geometry = { speed, mesh, path, left, right, low, high };
 			}
 
-			// 当前可见段不一定是组首段。仍用组首的画布位置和完整顶点序列，
-			// 不让裁剪改变接缝、局部原点或圆角法线。
 			const anchor = this.points[group.first];
 			const x = seg.x1 + (anchor.xPosition - seg.point.xPosition) * (xUnit * GAME_SCENE_WIDTH);
 			const y = seg.y1 - (anchor.fp - seg.point.fp) * floorUnit;
 			const yUnit = floorUnit / speed;
 			if (!Number.isFinite(x + y + yUnit)) return false;
-			const fullWidth = getGuideLineWidth(this.player.canvas);
+			const fullWidth = getGuideLineWidth(cvs);
 			const widthScale = fullWidth / (GAME_LINE_WIDTH * xUnit);
-			// 保留离线测过的合并窄屏轮廓；不是曲面 UV 的逐像素等同实现。
-			const adaptation = geometry.path && color.a === 255 && geometry.mesh.xs.length <= 1800
-				? Math.max(0, Math.min(1, (GAME_REFERENCE_ASPECT - getSceneAspect(this.player.canvas)) / .04)) : 0;
 			const pad = 1.5 * fullWidth * Math.max(1, yUnit / xUnit) + 1;
 			if (x + geometry.right * xUnit + pad < -halfWidth || x + geometry.left * xUnit - pad > halfWidth
 				|| y + geometry.high * yUnit + pad < top || y + geometry.low * yUnit - pad > bottom) return true;
 
-			if (group.nativeCircUV) {
-				if (color.a !== 255) return false;
-				// 局部网格按画布尺度复用；只在尺寸或变焦改变时重建。
+			if (color.a === 255 && geometry.mesh.xs.length <= 2400) {
+				const sxScale = xUnit / camUnit, syScale = yUnit / camUnit;
 				let mesh = geometry.textured;
-				if (!mesh || mesh.xUnit !== xUnit || mesh.yUnit !== yUnit || mesh.widthScale !== widthScale) {
-					const m = geometry.mesh, num = m.xs.length;
-					const key = 'staticCircUV|' + [speed, xUnit, yUnit, widthScale, ...m.xs, ...m.ys].join('/');
-					mesh = geometry.textured = { key, num, xUnit, yUnit, widthScale, radius: fullWidth / 2,
-						xs: m.xs.map(v => v * xUnit), ys: m.ys.map(v => v * yUnit),
-						nxs: m.nxs.map(v => v * xUnit * widthScale), nys: m.nys.map(v => v * yUnit * widthScale),
-						edges: m.xs.map((v, i) => i / (num - 1)) };
+				if (!mesh || mesh.sxScale !== sxScale || mesh.syScale !== syScale || mesh.camUnit !== camUnit) {
+					const m = geometry.mesh, nRaw = m.xs.length;
+					const wxs = new Float64Array(nRaw), wys = new Float64Array(nRaw);
+					for (let k = 0; k < nRaw; k++) { wxs[k] = m.xs[k] * sxScale; wys[k] = m.ys[k] * syScale; }
+					const sec = nativeStaticGuideSections(wxs, wys);
+					const keep = [0];
+					for (let j = 1; j + 1 < nRaw; j++) {
+						const k = keep[keep.length - 1], l = j + 1;
+						const ux = wxs[j] - wxs[k], uy = wys[j] - wys[k], vx = wxs[l] - wxs[j], vy = wys[l] - wys[j];
+						if (sec.nxs[k] !== sec.nxs[j] || sec.nxs[j] !== sec.nxs[l] ||
+							sec.nys[k] !== sec.nys[j] || sec.nys[j] !== sec.nys[l] ||
+							ux * vx + uy * vy <= 0 ||
+							Math.abs(ux * vy - uy * vx) > 1e-11 * (ux * ux + uy * uy + vx * vx + vy * vy)) {
+							keep.push(j);
+						}
+					}
+					keep.push(nRaw - 1);
+					const num = keep.length;
+					const key = (group.nativeCircUV ? 'staticCircUV|' : '') + [speed, sxScale, syScale, camUnit, group.order].join('/');
+					mesh = geometry.textured = { key, num, sxScale, syScale, camUnit, radius: fullWidth / 2,
+						xs: keep.map(idx => wxs[idx] * camUnit), ys: keep.map(idx => wys[idx] * camUnit),
+						nxs: keep.map(idx => sec.nxs[idx] * camUnit), nys: keep.map(idx => sec.nys[idx] * camUnit),
+						edges: keep.map((_, idx) => idx / Math.max(1, num - 1)) };
 				}
-				const tintedKey = mesh.key + '/' + color.r + '/' + color.g + '/' + color.b;
+				const tintedKey = group.nativeCircUV ? (mesh.key + '/' + color.r + '/' + color.g + '/' + color.b) : null;
 				ctx.save();
 				ctx.globalAlpha = 1;
-				const painted = paintGuideArc(ctx, this.player.canvas, mesh, color, color, tintedKey, x, y, false);
+				const compact = !this.player.exportMode && !group.nativeCircUV;
+				const painted = paintGuideArc(ctx, cvs, mesh, color, color, tintedKey, x, y, compact);
 				ctx.restore();
-				return painted;
+				if (painted) return true;
 			}
 
 			ctx.save();
@@ -10731,25 +10849,7 @@
 			ctx.fillStyle = getRGBAString(color);
 			ctx.translate(x, y);
 			ctx.scale(xUnit, yUnit);
-			if (adaptation) {
-				// All three contours use the same centerline and uninterrupted original joins.
-				// The aspect affects width only, never playfield placement, tick, notes or rings.
-				const radius = widthScale;
-				if (geometry.portraitEdge?.radius !== radius) {
-					const outer = new Path2D(), middle = new Path2D(), core = new Path2D();
-					appendNativeStaticGuide(outer, geometry.mesh, radius);
-					appendNativeStaticGuide(middle, geometry.mesh, radius * .91685);
-					appendNativeStaticGuide(core, geometry.mesh, radius * .85556);
-					geometry.portraitEdge = { radius, outer, middle, core };
-				}
-				const { outer, middle, core } = geometry.portraitEdge;
-				ctx.globalAlpha = 1 - (213 / 255) * adaptation;
-				ctx.fill(outer);
-				ctx.globalAlpha = 90 / 213;
-				ctx.fill(middle);
-				ctx.globalAlpha = 1;
-				ctx.fill(core);
-			} else if (geometry.path) {
+			if (geometry.path) {
 				if (widthScale === 1) ctx.fill(geometry.path);
 				else {
 					if (geometry.widthAdjusted?.radius !== widthScale) {
@@ -10771,8 +10871,10 @@
 
 		drawGlStaticJoinedGroup(glr, group, seg, color, halfWidth, top, bottom) {
 			const speed = this.player.nativeCurveFrame?.speed;
-			const xUnit = seg.joinUnitX, floorUnit = seg.joinFloorUnit;
 			const cvs = this.player.canvas;
+			const scale = seg.scale;
+			const xUnit = seg.joinUnitX ?? (scale * getPlayfieldWidth(cvs) / GAME_SCENE_WIDTH);
+			const floorUnit = seg.joinFloorUnit ?? (cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale);
 			const unit = cvs.height / CAMERA_HEIGHT;
 			if (!(speed > 0 && xUnit > 0 && floorUnit > 0 && unit > 0) || !Number.isFinite(speed + xUnit + floorUnit + unit)) return false;
 			if (color.a === 0) return true;
@@ -10950,7 +11052,7 @@
 							}
 						}
 					}
-					if (group?.nativeJoin) {
+					if (group && group.first < group.last) {
 						if (nativeDrawnGroup === group) continue;
 						if (meshOpen) {
 							this.finishJudgedLineMesh(ctx, mesh, lastIndex === lastGroup.last);
@@ -11668,7 +11770,7 @@
 				if (part === NOTE_DRAG) {
 					const r = DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5;
 					const dTex = pl.texReady('project_tl_drag') ? glr.getSpriteTex(pl.textures.project_tl_drag, 'project_tl_drag', true) : null;
-					if (dTex) glr.emitQuadCentered(dTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
+					if (dTex) glr.emitQuadCentered(dTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(253 * alpha)));
 					else {
 						glr.emitDiskCentered(x, y, r * (278 / 512), glPackRGBA(0, 0, 0, Math.round(255 * alpha)));
 						glr.emitDiskCentered(x, y, r * (196 / 512), glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
@@ -11830,7 +11932,10 @@
 			if (noteType === 1) {
 				const fullWidth = DRAG_SPRITE_WORLD_DIAMETER * unit;
 				if (this.player.texReady('project_tl_drag')) {
+					const prevAlpha = ctx.globalAlpha;
+					ctx.globalAlpha = prevAlpha * (253 / 255);
 					ctx.drawImage(this.player.textures.project_tl_drag, x - fullWidth/2, y - fullWidth/2, fullWidth, fullWidth);
+					ctx.globalAlpha = prevAlpha;
 				} else {
 					// 透明留边不是黑色外圈；匹配原版可见的圆直径，
 					// 不要把 512px 的整张贴图当成有效直径。

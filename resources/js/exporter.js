@@ -1,3 +1,4 @@
+/*@nomin*/
 /**
  * RizPlayer 视频导出器
  * 使用 WebCodecs 与 mp4-muxer 在浏览器中编码并封装视频。
@@ -2185,7 +2186,10 @@
 			const useHwGl = dialog.querySelector('.rizplayer-export-hw-accel')?.checked === true && this.supportsHardwareRender();
 			this._exportVisualOptions = visualOptions;
 			this._exportProgressPainter = includeProgress
-				? this.player.createExportSongProgressPainter(exportCtx, width, height) : null;
+				? this.player.createExportSongProgressPainter(exportCtx, width, height, {
+					pcMode: exportRatio === 'pc',
+					hasIntro: !!(watchTimeline.active && watchTimeline.intro > 0)
+				}) : null;
 
 				// 暂时换用导出画布和绘图上下文。
 				this.player.canvas = exportCanvas;
@@ -2219,7 +2223,7 @@
 				this.player.exportMode = true;
 				this.artistName = artistName;
 				this.player.exportArtistName = artistName;
-				if (visualOptions.songInfo && !this.player.pcMode && width <= height) {
+				if (visualOptions.songInfo && !this.player.pcMode) {
 					const signal = this.abortController.signal;
 					this.player._exportSongInfoFonts = await this.player.prepareExportSongInfo?.(artistName, signal);
 					if (signal.aborted) throw new Error('Export cancelled');
@@ -2473,6 +2477,9 @@
 				}
 			}
 			if (phase) {
+				if (phase === 'outro' && this._exportProgressPainter && elapsed < 0.35) {
+					this._exportProgressPainter(1, songTime, elapsed);
+				}
 				this._exportWatchPainter(phase, elapsed);
 			} else if (this._exportProgressPainter) {
 				// 不录入片头片尾进度条；正片仍按裁剪区间填满。
