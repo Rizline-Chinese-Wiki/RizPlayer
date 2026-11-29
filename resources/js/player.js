@@ -137,6 +137,8 @@
 	// Hold 条身中间 .192 世界单位，两道独立黑边分别为中段宽度的 1/4。
 	const HOLD_STRIP_WORLD_WIDTH = 0.192;
 	const JUDGE_WORLD_Y = -2.4;
+	// Steam 25977441 InLevel.NoteJudgeControl.GameViewEdge = 3.3125f (2.3125 + 1.0 LeftSide/RightSide opaque edge)
+	const GAME_VIEW_EDGE = 3.3125;
 	// 原版判定环：在高度 1600px、纵跨 10 世界单位的场景中，1 倍缩放时约宽 100px。
 	const JUDGE_RING_WORLD_DIAMETER = (532 / 100) * (15 / 128);
 	const MAX_PREVIEW_PIXELS = 2560 * 1440;
@@ -6752,7 +6754,10 @@
 		 * 正交相机高 10 wu，左右两侧 (-8.0, -2.84)*gmScale 发射 [30°, 90°] 散景圆粒子（无状态确定性求值）。
 		 */
 		drawPCSideParticles(time, tick, outW, outH) {
-			if (!this.pcMode || this._pcParticlesEnabled === false) return;
+			const pcParticlesOn = this.exportMode
+				? (this._exportPcParticles ?? (this._pcParticlesEnabled !== false))
+				: (this._pcParticlesEnabled !== false);
+			if (!this.pcMode || !pcParticlesOn) return;
 			if (!(outW > 0 && outH > 0)) return;
 			const gmScale = computePcGmScale(outW, outH);
 			if (outW <= outH * GAME_MAX_ASPECT * gmScale + 4) return;
@@ -7529,6 +7534,7 @@
 
 		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick, sprayTime) {
 			if (this._watchPhase && !this.exportMode) return;
+			if (!Number.isFinite(x) || (this.canvas && Math.abs(x) >= GAME_VIEW_EDGE * getSceneUnit(this.canvas) * (this.scale || 1))) return;
 			const frameTime = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			const exactTime = sprayTime ?? tickToSeconds(sprayTick, this.chart.bpmShifts, this.chart.bPM);
 			const time = Number.isFinite(exactTime) && frameTime >= exactTime && frameTime - exactTime <= 0.05 ? exactTime : frameTime;
@@ -7590,6 +7596,7 @@
 
 		async prepareExportHitFx(signal, quality = this.hitFxQuality, timeline = null) {
 			// 导出在打开保存窗口前选定画质，从第一帧到末帧固定来源。
+			if (this._exportPcParticles === undefined) this._exportPcParticles = this._pcParticlesEnabled !== false;
 			quality = normalizeHitFxQuality(quality);
 			if (signal?.aborted) throw new Error('Export cancelled');
 			const previewQuality = normalizeHitFxQuality(this.hitFxQuality);
@@ -7620,6 +7627,7 @@
 		clearExportHitFx() {
 			this._exportHitFxSource = undefined;
 			this._exportPerfectCircle = undefined;
+			this._exportPcParticles = undefined;
 		}
 
 		/**
@@ -9822,7 +9830,7 @@
 			if (this._pcParticlesEnabled === next) return;
 			this._pcParticlesEnabled = next;
 			if (this._pcParticlesSwitch) this._pcParticlesSwitch.checked = next;
-			if (this.pcMode && this.chart && (!this.isPlaying || this.isPaused)) {
+			if (!this.exportMode && this.pcMode && this.chart && (!this.isPlaying || this.isPaused)) {
 				const t = this._progressScrub?.time ?? (this.isPaused ? this.pauseTime : 0);
 				this.render(Math.max(0, Number(t) || 0));
 			}

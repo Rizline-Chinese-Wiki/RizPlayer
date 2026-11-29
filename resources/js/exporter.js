@@ -2145,6 +2145,7 @@
 
 			// 预览尺寸观察和手势不能改动导出画布。
 			this.player.exportMode = true;
+			this.player._exportPcParticles = this.player._pcParticlesEnabled !== false;
 			this.player._exportPreviewLayoutDeferred = false;
 
 			// 应用本次导出设置。
@@ -2368,6 +2369,7 @@
 				this._activeExportFrameSource = null;
 				this.player.exportMode = false;
 				this.player.clearExportHitFx?.();
+				this.player._exportPcParticles = undefined;
 				this.player.exportArtistName = '';
 				this.player._exportSongInfoFonts = undefined;
 
