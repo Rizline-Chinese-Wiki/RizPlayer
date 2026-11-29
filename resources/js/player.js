@@ -206,6 +206,8 @@
 		'HoldLine512px','Square'
 	];
 	const TEX_VERSIONS = {
+		Circle: '577da261',
+		CircleSplit: '577da261',
 		HoldLine512px: 'b89fb274',
 		NoteBackground: 'c7909f9b',
 		Ring_40px: 'd9ada4a4',
@@ -873,10 +875,11 @@
 
 	const _glActiveInstances = new Set();
 	const _glDynColU32 = new Uint32Array(512);
-	const _UNIT_CIRCLE_COS = new Float32Array(25);
-	const _UNIT_CIRCLE_SIN = new Float32Array(25);
-	for (let i = 0; i <= 24; i++) {
-		const ang = (i / 24) * Math.PI * 2;
+	const _UNIT_CIRCLE_SEGS = 40;
+	const _UNIT_CIRCLE_COS = new Float32Array(_UNIT_CIRCLE_SEGS + 1);
+	const _UNIT_CIRCLE_SIN = new Float32Array(_UNIT_CIRCLE_SEGS + 1);
+	for (let i = 0; i <= _UNIT_CIRCLE_SEGS; i++) {
+		const ang = (i / _UNIT_CIRCLE_SEGS) * Math.PI * 2;
 		_UNIT_CIRCLE_COS[i] = Math.cos(ang);
 		_UNIT_CIRCLE_SIN[i] = Math.sin(ang);
 	}
@@ -1401,46 +1404,132 @@
 		}
 		
 
-		function emitDiskCentered(cx, cy, radius, rgba) {
-			if (!(radius > 0)) return;
-			ensureVerts(24 * 3);
-			const r = selectRun(texWhite);
-			const pcx = cx * trScale + trOX, pcy = cy * trScale + trOY, pr = radius * trScale;
+		function emitCenterFan(r, pcx, pcy, rad, colCenter, colEdge) {
 			let o = vertCount * 5;
-			for (let i = 0; i < 24; i++) {
-				const x0 = pcx + _UNIT_CIRCLE_COS[i] * pr, y0 = pcy + _UNIT_CIRCLE_SIN[i] * pr;
-				const x1 = pcx + _UNIT_CIRCLE_COS[i + 1] * pr, y1 = pcy + _UNIT_CIRCLE_SIN[i + 1] * pr;
-				f32[o]=pcx; f32[o+1]=pcy; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba;
-				f32[o+5]=x0; f32[o+6]=y0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgba;
-				f32[o+10]=x1; f32[o+11]=y1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgba;
+			for (let i = 0; i < _UNIT_CIRCLE_SEGS; i++) {
+				const x0 = pcx + _UNIT_CIRCLE_COS[i] * rad, y0 = pcy + _UNIT_CIRCLE_SIN[i] * rad;
+				const x1 = pcx + _UNIT_CIRCLE_COS[i + 1] * rad, y1 = pcy + _UNIT_CIRCLE_SIN[i + 1] * rad;
+				f32[o]=pcx; f32[o+1]=pcy; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=colCenter;
+				f32[o+5]=x0; f32[o+6]=y0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=colEdge;
+				f32[o+10]=x1; f32[o+11]=y1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=colEdge;
 				o += 15;
 			}
-			vertCount += 72;
-			r.count += 72;
+			const n = _UNIT_CIRCLE_SEGS * 3;
+			vertCount += n;
+			r.count += n;
 		}
 
-		function emitRingStrokeCentered(cx, cy, radius, lineW, rgba) {
-			if (!(radius > 0 && lineW > 0)) return;
-			ensureVerts(24 * 6);
-			const r = selectRun(texWhite);
-			const pcx = cx * trScale + trOX, pcy = cy * trScale + trOY;
-			const rIn = Math.max(0, (radius - lineW * 0.5) * trScale), rOut = (radius + lineW * 0.5) * trScale;
+		function emitAnnulusBand(r, pcx, pcy, rIn, rOut, colIn, colOut) {
 			let o = vertCount * 5;
-			for (let i = 0; i < 24; i++) {
+			for (let i = 0; i < _UNIT_CIRCLE_SEGS; i++) {
 				const c0 = _UNIT_CIRCLE_COS[i], s0 = _UNIT_CIRCLE_SIN[i];
 				const c1 = _UNIT_CIRCLE_COS[i + 1], s1 = _UNIT_CIRCLE_SIN[i + 1];
 				const ix0 = pcx + c0 * rIn, iy0 = pcy + s0 * rIn, ox0 = pcx + c0 * rOut, oy0 = pcy + s0 * rOut;
 				const ix1 = pcx + c1 * rIn, iy1 = pcy + s1 * rIn, ox1 = pcx + c1 * rOut, oy1 = pcy + s1 * rOut;
-				f32[o]=ix0; f32[o+1]=iy0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba;
-				f32[o+5]=ox0; f32[o+6]=oy0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgba;
-				f32[o+10]=ox1; f32[o+11]=oy1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgba;
-				f32[o+15]=ix0; f32[o+16]=iy0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgba;
-				f32[o+20]=ox1; f32[o+21]=oy1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=rgba;
-				f32[o+25]=ix1; f32[o+26]=iy1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgba;
+				f32[o]=ix0; f32[o+1]=iy0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=colIn;
+				f32[o+5]=ox0; f32[o+6]=oy0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=colOut;
+				f32[o+10]=ox1; f32[o+11]=oy1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=colOut;
+				f32[o+15]=ix0; f32[o+16]=iy0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=colIn;
+				f32[o+20]=ox1; f32[o+21]=oy1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=colOut;
+				f32[o+25]=ix1; f32[o+26]=iy1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=colIn;
 				o += 30;
 			}
-			vertCount += 144;
-			r.count += 144;
+			const n = _UNIT_CIRCLE_SEGS * 6;
+			vertCount += n;
+			r.count += n;
+		}
+
+		function emitDiskCentered(cx, cy, radius, rgba) {
+			const pr = radius * trScale;
+			if (!(pr > 0)) return;
+			const baseA = (rgba >>> 24) & 255;
+			if (baseA === 0) return;
+			const pcx = cx * trScale + trOX, pcy = cy * trScale + trOY;
+			const colZero = (rgba & 0x00ffffff) >>> 0;
+			if (pr <= 0.5) {
+				const scaledA = Math.max(1, Math.round(baseA * pr * 2));
+				const colC = ((rgba & 0x00ffffff) | (scaledA << 24)) >>> 0;
+				ensureVerts(_UNIT_CIRCLE_SEGS * 3);
+				const r = selectRun(texWhite);
+				emitCenterFan(r, pcx, pcy, pr + 0.5, colC, colZero);
+				return;
+			}
+			ensureVerts(_UNIT_CIRCLE_SEGS * 9);
+			const r = selectRun(texWhite);
+			emitCenterFan(r, pcx, pcy, pr - 0.5, rgba, rgba);
+			emitAnnulusBand(r, pcx, pcy, pr - 0.5, pr + 0.5, rgba, colZero);
+		}
+
+		function emitNoteBackgroundCentered(cx, cy, radiusBg, alpha01) {
+			const prBg = radiusBg * trScale;
+			if (!(prBg > 0 && alpha01 > 0)) return;
+			const aBlk = Math.round(255 * alpha01);
+			if (aBlk <= 0) return;
+			const cBlk = glPackRGBA(0, 0, 0, aBlk);
+			if (prBg <= 1.5) {
+				emitDiskCentered(cx, cy, radiusBg, cBlk);
+				return;
+			}
+			const pcx = cx * trScale + trOX, pcy = cy * trScale + trOY;
+			const cHalo = glPackRGBA(0, 0, 0, Math.round(102 * alpha01));
+			const prBlk = prBg * (464 / 512);
+			const r0 = Math.max(0, prBlk - 0.5);
+			const r1 = Math.min(prBg, prBlk + 0.5);
+			const r2 = Math.max(r1, prBg - 0.5);
+			const r3 = prBg + 0.5;
+			ensureVerts(_UNIT_CIRCLE_SEGS * 21);
+			const r = selectRun(texWhite);
+			if (r0 > 0) emitCenterFan(r, pcx, pcy, r0, cBlk, cBlk);
+			if (r1 > r0) {
+				if (r0 === 0) emitCenterFan(r, pcx, pcy, r1, cBlk, cHalo);
+				else emitAnnulusBand(r, pcx, pcy, r0, r1, cBlk, cHalo);
+			}
+			if (r2 > r1) emitAnnulusBand(r, pcx, pcy, r1, r2, cHalo, cHalo);
+			emitAnnulusBand(r, pcx, pcy, r2, r3, cHalo, 0);
+		}
+
+		function emitDragNoteCentered(cx, cy, fullRadius, alpha01) {
+			const prFull = fullRadius * trScale;
+			if (!(prFull > 0 && alpha01 > 0)) return;
+			const aDrag = Math.round(253 * alpha01);
+			if (aDrag <= 0) return;
+			const prB = prFull * (278 / 512), prW = prFull * (196 / 512);
+			if (prB <= 1.2) {
+				emitDiskCentered(cx, cy, fullRadius * (278 / 512), glPackRGBA(140, 140, 140, aDrag));
+				return;
+			}
+			const pcx = cx * trScale + trOX, pcy = cy * trScale + trOY;
+			const cW = glPackRGBA(255, 255, 255, aDrag), cB = glPackRGBA(0, 0, 0, aDrag);
+			const r0 = Math.max(0, prW - 0.5);
+			const r1 = Math.min(prB, prW + 0.5);
+			const r2 = Math.max(r1, prB - 0.5);
+			const r3 = prB + 0.5;
+			ensureVerts(_UNIT_CIRCLE_SEGS * 21);
+			const r = selectRun(texWhite);
+			if (r0 > 0) emitCenterFan(r, pcx, pcy, r0, cW, cW);
+			if (r1 > r0) {
+				if (r0 === 0) emitCenterFan(r, pcx, pcy, r1, cW, cB);
+				else emitAnnulusBand(r, pcx, pcy, r0, r1, cW, cB);
+			}
+			if (r2 > r1) emitAnnulusBand(r, pcx, pcy, r1, r2, cB, cB);
+			emitAnnulusBand(r, pcx, pcy, r2, r3, cB, 0);
+		}
+
+		function emitRingStrokeCentered(cx, cy, radius, lineW, rgba) {
+			if (!(radius > 0 && lineW > 0)) return;
+			const baseA = (rgba >>> 24) & 255;
+			if (baseA === 0) return;
+			const pcx = cx * trScale + trOX, pcy = cy * trScale + trOY;
+			const halfW = lineW * 0.5 * trScale, pr = radius * trScale;
+			const rIn = Math.max(0, pr - halfW), rOut = pr + halfW;
+			const colZero = (rgba & 0x00ffffff) >>> 0;
+			const r0 = Math.max(0, rIn - 0.5), r1 = Math.min(rOut, rIn + 0.5);
+			const r2 = Math.max(r1, rOut - 0.5), r3 = rOut + 0.5;
+			ensureVerts(_UNIT_CIRCLE_SEGS * 18);
+			const r = selectRun(texWhite);
+			if (r1 > r0) emitAnnulusBand(r, pcx, pcy, r0, r1, colZero, rgba);
+			if (r2 > r1) emitAnnulusBand(r, pcx, pcy, r1, r2, rgba, rgba);
+			emitAnnulusBand(r, pcx, pcy, r2, r3, rgba, colZero);
 		}
 
 		// LineRenderer primitives (using texLine, where u=0.5, v=transverse 0..1)
@@ -1710,6 +1799,8 @@
 			emitQuadCentered,
 			emitQuadTopLeftUV,
 			emitDiskCentered,
+			emitNoteBackgroundCentered,
+			emitDragNoteCentered,
 			emitRingStrokeCentered,
 			emitLineDot,
 			emitLineStraight,
@@ -5555,10 +5646,7 @@
 			if (this._nativeGl && !this._nativeGl.isLost()) {
 				const glr = this._nativeGl;
 				if (this.texReady('side')) glr.getSpriteTex(this.textures.side, 'side', false);
-				if (this.texReady('NoteBackground')) glr.getSpriteTex(this.textures.NoteBackground, 'NoteBackground', true);
-				if (this.texReady('Circle')) glr.getSpriteTex(this.textures.Circle, 'Circle', true);
-				if (this.texReady('project_tl_drag')) glr.getSpriteTex(this.textures.project_tl_drag, 'project_tl_drag', true);
-				if (this.texReady('Ring_40px')) glr.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', true);
+				if (this.texReady('Ring_40px')) glr.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', false);
 				if (this.texReady('HoldLine512px') && this.textures.HoldLine512px.naturalWidth >= HOLD_STRIP_SOURCE_W && this.textures.HoldLine512px.naturalHeight >= HOLD_STRIP_SOURCE_H) {
 					glr.getSpriteTex(this.textures.HoldLine512px, 'HoldLine512x64', false, HOLD_STRIP_SOURCE_W, HOLD_STRIP_SOURCE_H);
 				}
@@ -5567,7 +5655,7 @@
 				else if (hfx?.image) glr.getSpriteTex(hfx.image, 'hitfx_std', true);
 				else if (this.texReady('HitFX')) glr.getSpriteTex(this.textures.HitFX, 'hitfx_std', true);
 				const pImg = usablePerfectCircle(this._perfectCircleSource?.image);
-				if (pImg) glr.getSpriteTex(pImg, 'perfectCircle', true, 512, 512);
+				if (pImg) glr.getSpriteTex(pImg, 'perfectCircle', false, 512, 512);
 				return;
 			}
 			if (!this.chart?.themes?.length) return;
@@ -6015,10 +6103,7 @@
 			if (!glInst) return null;
 			this._exportGl = glInst;
 			if (this.texReady('side')) glInst.getSpriteTex(this.textures.side, 'side', false);
-			if (this.texReady('NoteBackground')) glInst.getSpriteTex(this.textures.NoteBackground, 'NoteBackground', true);
-			if (this.texReady('Circle')) glInst.getSpriteTex(this.textures.Circle, 'Circle', true);
-			if (this.texReady('project_tl_drag')) glInst.getSpriteTex(this.textures.project_tl_drag, 'project_tl_drag', true);
-			if (this.texReady('Ring_40px')) glInst.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', true);
+			if (this.texReady('Ring_40px')) glInst.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', false);
 			if (this.texReady('HoldLine512px') && this.textures.HoldLine512px.naturalWidth >= HOLD_STRIP_SOURCE_W && this.textures.HoldLine512px.naturalHeight >= HOLD_STRIP_SOURCE_H) {
 				glInst.getSpriteTex(this.textures.HoldLine512px, 'HoldLine512x64', false, HOLD_STRIP_SOURCE_W, HOLD_STRIP_SOURCE_H);
 			}
@@ -6027,7 +6112,7 @@
 			else if (hfx?.image) glInst.getSpriteTex(hfx.image, 'hitfx_std', true);
 			else if (this.texReady('HitFX')) glInst.getSpriteTex(this.textures.HitFX, 'hitfx_std', true);
 			const pImg = this._exportPerfectCircle !== undefined ? this._exportPerfectCircle : usablePerfectCircle(this._perfectCircleSource?.image);
-			if (pImg) glInst.getSpriteTex(pImg, 'perfectCircle', true, 512, 512);
+			if (pImg) glInst.getSpriteTex(pImg, 'perfectCircle', false, 512, 512);
 			return glCanvas;
 		}
 
@@ -12198,7 +12283,7 @@
 				if (!ringColor || ringColor.a === 0) return;
 				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
 				const rgba = glPackColorAlpha(ringColor, this.nowAlpha);
-				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
+				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', false) : null;
 				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
 				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), rgba);
 				return;
@@ -12258,7 +12343,7 @@
 				if (alpha <= 0) return;
 				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
 				const x = x1 + progress * (x2 - x1);
-				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
+				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', false) : null;
 				const rgba = glPackColorAlpha(ringColor, alpha * this.nowAlpha);
 				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
 				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), rgba);
@@ -12562,20 +12647,12 @@
 					const unit = getSceneUnit(cvs) * zoom * this.frameNativeHoldHeadScale;
 					if (!(unit > 0) || !Number.isFinite(unit)) return;
 					if (part === NOTE_HOLD_BACK) {
-						const r = HOLD_HEAD_BACKGROUND_DIAMETER * unit * 0.5;
-						const bgTex = pl.texReady('NoteBackground') ? glr.getSpriteTex(pl.textures.NoteBackground, 'NoteBackground', true) : null;
-						if (bgTex) glr.emitQuadCentered(bgTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
-						else {
-							glr.emitDiskCentered(x, y, r, glPackRGBA(0, 0, 0, Math.round(102 * alpha)));
-							glr.emitDiskCentered(x, y, r * (464 / 512), glPackRGBA(0, 0, 0, Math.round(255 * alpha)));
-						}
+						glr.emitNoteBackgroundCentered(x, y, HOLD_HEAD_BACKGROUND_DIAMETER * unit * 0.5, alpha);
 					} else {
 						const isBlack = part === NOTE_HOLD_BLACK;
 						const r = (isBlack ? HOLD_HEAD_BLACK_DIAMETER : HOLD_HEAD_WHITE_DIAMETER) * unit * 0.5;
 						const rgba = isBlack ? glPackRGBA(0, 0, 0, Math.round(255 * alpha)) : glPackRGBA(255, 255, 255, Math.round(255 * alpha));
-						const cTex = pl.texReady('Circle') ? glr.getSpriteTex(pl.textures.Circle, 'Circle', true) : null;
-						if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, rgba);
-						else glr.emitDiskCentered(x, y, r, rgba);
+						glr.emitDiskCentered(x, y, r, rgba);
 					}
 					return;
 				}
@@ -12613,32 +12690,18 @@
 				const unit = getSceneUnit(cvs) * zoom;
 				if (!(unit > 0) || !Number.isFinite(unit)) return;
 				if (part === NOTE_DRAG) {
-					const r = DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5;
-					const dTex = pl.texReady('project_tl_drag') ? glr.getSpriteTex(pl.textures.project_tl_drag, 'project_tl_drag', true) : null;
-					if (dTex) glr.emitQuadCentered(dTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(253 * alpha)));
-					else {
-						glr.emitDiskCentered(x, y, r * (278 / 512), glPackRGBA(0, 0, 0, Math.round(255 * alpha)));
-						glr.emitDiskCentered(x, y, r * (196 / 512), glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
-					}
+					glr.emitDragNoteCentered(x, y, DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5, alpha);
 					return;
 				}
 				if (part === NOTE_TAP_BACK) {
-					const r = TAP_BACKGROUND_WORLD_DIAMETER * unit * 0.5;
-					const bgTex = pl.texReady('NoteBackground') ? glr.getSpriteTex(pl.textures.NoteBackground, 'NoteBackground', true) : null;
-					if (bgTex) glr.emitQuadCentered(bgTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
-					else {
-						glr.emitDiskCentered(x, y, r, glPackRGBA(0, 0, 0, Math.round(102 * alpha)));
-						glr.emitDiskCentered(x, y, r * (464 / 512), glPackRGBA(0, 0, 0, Math.round(255 * alpha)));
-					}
+					glr.emitNoteBackgroundCentered(x, y, TAP_BACKGROUND_WORLD_DIAMETER * unit * 0.5, alpha);
 					return;
 				}
 				const color = part === NOTE_TAP_IN ? material.inside : part === NOTE_TAP_OUT ? material.outside : material.single;
 				const r = TAP_CORE_WORLD_DIAMETER * unit * 0.5;
-				const cTex = pl.texReady('Circle') ? glr.getSpriteTex(pl.textures.Circle, 'Circle', true) : null;
 				const tapRgba = glPackColorAlpha(color, alpha);
 				const drawTapCore = () => {
-					if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, tapRgba);
-					else glr.emitDiskCentered(x, y, r, tapRgba);
+					glr.emitDiskCentered(x, y, r, tapRgba);
 				};
 				if (material.region && part === NOTE_TAP_IN) pl._clipToRiztimeMask(null, material.region, drawTapCore);
 				else if (material.region && part === NOTE_TAP_OUT) pl._clipOutsideRiztimeMask(null, material.region, drawTapCore);
@@ -12728,32 +12791,29 @@
 			const unit = getSceneUnit(canvas) * cameraZoom * headScale;
 			if (!(unit > 0) || !Number.isFinite(unit) || !(fadeAlpha > 0)) return;
 
-			const player = this.player;
 			ctx.save();
 			ctx.globalAlpha = fadeAlpha;
 			if (part === 'all' || part === 'background') {
-				const backgroundWidth = HOLD_HEAD_BACKGROUND_DIAMETER * unit;
-				const background = player.texReady('NoteBackground') ? player.textures.NoteBackground : null;
-				if (background && canReadHoldHeadTexture(background)) {
-					ctx.drawImage(background, x - backgroundWidth/2, y - backgroundWidth/2, backgroundWidth, backgroundWidth);
+				const rBg = HOLD_HEAD_BACKGROUND_DIAMETER * unit * 0.5;
+				const rBlk = rBg * (464 / 512);
+				if (fadeAlpha >= 0.999) {
+					this.fillHoldHeadCircle(ctx, x, y, rBg * 2, 'rgba(0,0,0,0.4)');
+					this.fillHoldHeadCircle(ctx, x, y, rBlk * 2, 'black');
 				} else {
-					this.fillHoldHeadCircle(ctx, x, y, backgroundWidth, "rgba(0,0,0,0.4)");
-					this.fillHoldHeadCircle(ctx, x, y, backgroundWidth * (464 / 512), 'black');
+					ctx.beginPath();
+					ctx.arc(x, y, rBg, 0, Math.PI * 2);
+					ctx.arc(x, y, rBlk, 0, Math.PI * 2, true);
+					ctx.fillStyle = 'rgba(0,0,0,0.4)';
+					ctx.fill('evenodd');
+					this.fillHoldHeadCircle(ctx, x, y, rBlk * 2, 'black');
 				}
 			}
 			if (part !== 'background') {
-				const circle = player.texReady('Circle') ? player.textures.Circle : null;
-				const white = circle && canReadHoldHeadTexture(circle) ? circle : null;
 				if (part !== 'white') {
-					const d = HOLD_HEAD_BLACK_DIAMETER * unit;
-					const black = white && getHoldHeadBlackCircle(white);
-					if (black) ctx.drawImage(black, x - d/2, y - d/2, d, d);
-					else this.fillHoldHeadCircle(ctx, x, y, d, 'black');
+					this.fillHoldHeadCircle(ctx, x, y, HOLD_HEAD_BLACK_DIAMETER * unit, 'black');
 				}
 				if (part !== 'black') {
-					const d = HOLD_HEAD_WHITE_DIAMETER * unit;
-					if (white) ctx.drawImage(white, x - d/2, y - d/2, d, d);
-					else this.fillHoldHeadCircle(ctx, x, y, d, 'white');
+					this.fillHoldHeadCircle(ctx, x, y, HOLD_HEAD_WHITE_DIAMETER * unit, 'white');
 				}
 			}
 			ctx.restore();
@@ -12768,48 +12828,52 @@
 
 		drawNativeTapDragHead(ctx, canvas, noteType, x, y, cameraZoom, noteColor, part = 'all') {
 			const unit = getSceneUnit(canvas) * cameraZoom;
+			if (!(unit > 0) || !Number.isFinite(unit)) return;
 			const disk = (r, fill) => {
+				if (!(r > 0)) return;
 				ctx.beginPath();
 				ctx.arc(x, y, r, 0, Math.PI * 2);
 				ctx.fillStyle = fill;
 				ctx.fill();
 			};
 			if (noteType === 1) {
-				const fullWidth = DRAG_SPRITE_WORLD_DIAMETER * unit;
-				if (this.player.texReady('project_tl_drag')) {
-					const prevAlpha = ctx.globalAlpha;
-					ctx.globalAlpha = prevAlpha * (253 / 255);
-					ctx.drawImage(this.player.textures.project_tl_drag, x - fullWidth/2, y - fullWidth/2, fullWidth, fullWidth);
-					ctx.globalAlpha = prevAlpha;
+				const fullRadius = DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5;
+				const rB = fullRadius * (278 / 512), rW = fullRadius * (196 / 512);
+				const prevAlpha = ctx.globalAlpha;
+				ctx.globalAlpha = prevAlpha * (253 / 255);
+				if (prevAlpha >= 0.999) {
+					disk(rB, 'black');
+					ctx.globalAlpha = 1;
+					disk(rW, 'white');
 				} else {
-					// 透明留边不是黑色外圈；匹配原版可见的圆直径，
-					// 不要把 512px 的整张贴图当成有效直径。
-					disk(fullWidth * (278 / 512) / 2, 'black');
-					disk(fullWidth * (196 / 512) / 2, 'white');
+					ctx.beginPath();
+					ctx.arc(x, y, rB, 0, Math.PI * 2);
+					ctx.arc(x, y, rW, 0, Math.PI * 2, true);
+					ctx.fillStyle = 'black';
+					ctx.fill('evenodd');
+					disk(rW, 'white');
 				}
+				ctx.globalAlpha = prevAlpha;
 				return;
 			}
-			const backgroundWidth = TAP_BACKGROUND_WORLD_DIAMETER * unit;
-			const coreWidth = TAP_CORE_WORLD_DIAMETER * unit;
+			const rBg = TAP_BACKGROUND_WORLD_DIAMETER * unit * 0.5;
+			const rBlk = rBg * (464 / 512);
+			const rCore = TAP_CORE_WORLD_DIAMETER * unit * 0.5;
 			if (part !== 'core') {
-				if (this.player.texReady('NoteBackground')) {
-					// Tap 贴图本身已带半透明外缘，
-					// 原版并不会在外面再另外画一圈。
-					ctx.drawImage(this.player.textures.NoteBackground, x - backgroundWidth/2, y - backgroundWidth/2, backgroundWidth, backgroundWidth);
+				if (ctx.globalAlpha >= 0.999) {
+					disk(rBg, 'rgba(0,0,0,0.4)');
+					disk(rBlk, 'black');
 				} else {
-					disk(backgroundWidth / 2, 'rgba(0,0,0,0.4)');
-					disk(backgroundWidth * (464 / 512) / 2, 'black');
+					ctx.beginPath();
+					ctx.arc(x, y, rBg, 0, Math.PI * 2);
+					ctx.arc(x, y, rBlk, 0, Math.PI * 2, true);
+					ctx.fillStyle = 'rgba(0,0,0,0.4)';
+					ctx.fill('evenodd');
+					disk(rBlk, 'black');
 				}
 			}
 			if (part === 'background') return;
-			if (this.player.texReady('Circle')) {
-				const tex = this.player.textures.Circle;
-				const tintSize = Math.min(tex.naturalWidth || 512, Math.max(64, Math.ceil(coreWidth * 1.5)));
-				const tinted = tintImgCached(tex, noteColor, tintSize, tintSize);
-				ctx.drawImage(tinted, x - coreWidth/2, y - coreWidth/2, coreWidth, coreWidth);
-			} else {
-				disk(coreWidth / 2, getRGBAString(noteColor));
-			}
+			disk(rCore, getRGBAString(noteColor));
 		}
 
 		getHoldBodyGeometry(cvs, y, scale, tick) {
@@ -13291,7 +13355,6 @@
 				const themeAlpha = (color.a ?? 255) / 255;
 				if (themeAlpha <= 0) return;
 				const unit = (cvs.height / CAMERA_HEIGHT) * HITFX_PREFAB_SCALE * scale;
-				const cTex = this.player.texReady('Circle') ? glr.getSpriteTex(this.player.textures.Circle, 'Circle', true) : null;
 				for (const particle of this.baseParticles) {
 					const age = elapsed - particle.delay;
 					if (age < -HITFX_PARTICLE_TIME_EPSILON || age >= HITFX_PARTICLE_LIFETIME - HITFX_PARTICLE_TIME_EPSILON) continue;
@@ -13303,9 +13366,7 @@
 					if (!(r > 0)) continue;
 					const a01 = themeAlpha * Math.min(1, (1 - progress) / (1 - HITFX_PARTICLE_FADE_HOLD));
 					if (a01 <= 0) continue;
-					const rgba = glPackRgbWithAlpha(color, a01);
-					if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, rgba);
-					else glr.emitDiskCentered(x, y, r, rgba);
+					glr.emitDiskCentered(x, y, r, glPackRgbWithAlpha(color, a01));
 				}
 				return;
 			}
@@ -13365,12 +13426,7 @@
 					const y = particle.yDirection * distance;
 					const radius = size * particle.diameter * pixelsPerUnit * 0.5;
 					if (!(radius > 0)) continue;
-					const pRgba = glPackColorAlpha(color, alpha);
-					if (pTex) {
-						glr.emitQuadCentered(pTex.tex, x - radius, y - radius, x + radius, y + radius, 0, 0, 1, 1, pRgba);
-					} else {
-						glr.emitDiskCentered(x, y, radius, pRgba);
-					}
+					glr.emitDiskCentered(x, y, radius, glPackColorAlpha(color, alpha));
 				}
 				return;
 			}
