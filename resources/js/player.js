@@ -139,7 +139,7 @@
 	const JUDGE_WORLD_Y = -2.4;
 	// 原版判定环：在高度 1600px、纵跨 10 世界单位的场景中，1 倍缩放时约宽 100px。
 	const JUDGE_RING_WORLD_DIAMETER = (532 / 100) * (15 / 128);
-	const MAX_PREVIEW_PIXELS = 1920 * 1080;
+	const MAX_PREVIEW_PIXELS = 2560 * 1440;
 	// 「填充」全屏按实测 CSS 视口比例绘制；
 	// 画布像素取整与 DPR、像素预算限额不改变这个比例。
 	const nativeFullscreenAspect = new WeakMap();
@@ -1070,7 +1070,7 @@
 		}
 		const attrs = {
 			alpha: false,
-			antialias: false,
+			antialias: true,
 			depth: false,
 			stencil: false,
 			preserveDrawingBuffer: !!(opts && opts.preserveDrawingBuffer),
@@ -1079,8 +1079,12 @@
 		let gl = null, isWebGL2 = false;
 		try {
 			gl = canvas.getContext('webgl2', attrs);
+			if (!gl) gl = canvas.getContext('webgl2', Object.assign({}, attrs, { antialias: false }));
 			if (gl) isWebGL2 = true;
-			else gl = canvas.getContext('webgl', attrs);
+			else {
+				gl = canvas.getContext('webgl', attrs);
+				if (!gl) gl = canvas.getContext('webgl', Object.assign({}, attrs, { antialias: false }));
+			}
 		} catch (_) {}
 		if (!gl) {
 			opts?.onFail?.('context-failed', '无法为画布创建 WebGL 上下文（可能上下文数已达上限或被浏览器拦截），已自动回退到 Canvas 2D。');
@@ -1520,29 +1524,32 @@
 
 		function emitScaledLineTemplate(px1, py1, nx, ny, mLen, scale, ox, oy, rgba) {
 			if (mLen < 2) return;
-			const nVerts = (mLen - 1) * 6;
-			ensureVerts(nVerts);
+			const bodyVerts = (mLen - 1) * 6;
+			ensureVerts(bodyVerts + 24);
 			const r = selectRun(texLine);
 			const s = trScale, pMul = scale * s, baseX = ox * s + trOX, baseY = oy * s + trOY;
 			let o = vertCount * 5;
-			let x0 = px1[0] * pMul + baseX, y0 = py1[0] * pMul + baseY;
-			let nx0 = nx[0] * s, ny0 = ny[0] * s;
-			let ax = x0 + nx0, ay = y0 + ny0, bx = x0 - nx0, by = y0 - ny0;
+			const xStart = px1[0] * pMul + baseX, yStart = py1[0] * pMul + baseY;
+			const nxStart = nx[0] * s, nyStart = ny[0] * s;
+			let ax = xStart + nxStart, ay = yStart + nyStart, bx = xStart - nxStart, by = yStart - nyStart;
+			let xEnd = xStart, yEnd = yStart, nxEnd = nxStart, nyEnd = nyStart;
 			for (let i = 1; i < mLen; i++) {
-				const x1 = px1[i] * pMul + baseX, y1 = py1[i] * pMul + baseY;
-				const nx1 = nx[i] * s, ny1 = ny[i] * s;
-				const cx = x1 + nx1, cy = y1 + ny1, dx = x1 - nx1, dy = y1 - ny1;
-				f32[o] = ax; f32[o+1] = ay; f32[o+2] = 0.5; f32[o+3] = 0; u32[o+4] = rgba;
-				f32[o+5] = bx; f32[o+6] = by; f32[o+7] = 0.5; f32[o+8] = 1; u32[o+9] = rgba;
-				f32[o+10] = cx; f32[o+11] = cy; f32[o+12] = 0.5; f32[o+13] = 0; u32[o+14] = rgba;
-				f32[o+15] = cx; f32[o+16] = cy; f32[o+17] = 0.5; f32[o+18] = 0; u32[o+19] = rgba;
-				f32[o+20] = bx; f32[o+21] = by; f32[o+22] = 0.5; f32[o+23] = 1; u32[o+24] = rgba;
-				f32[o+25] = dx; f32[o+26] = dy; f32[o+27] = 0.5; f32[o+28] = 1; u32[o+29] = rgba;
+				xEnd = px1[i] * pMul + baseX; yEnd = py1[i] * pMul + baseY;
+				nxEnd = nx[i] * s; nyEnd = ny[i] * s;
+				const cx = xEnd + nxEnd, cy = yEnd + nyEnd, dx = xEnd - nxEnd, dy = yEnd - nyEnd;
+				f32[o] = ax; f32[o+1] = ay; f32[o+2] = 0.5; f32[o+3] = 1; u32[o+4] = rgba;
+				f32[o+5] = cx; f32[o+6] = cy; f32[o+7] = 0.5; f32[o+8] = 1; u32[o+9] = rgba;
+				f32[o+10] = dx; f32[o+11] = dy; f32[o+12] = 0.5; f32[o+13] = 0; u32[o+14] = rgba;
+				f32[o+15] = ax; f32[o+16] = ay; f32[o+17] = 0.5; f32[o+18] = 1; u32[o+19] = rgba;
+				f32[o+20] = dx; f32[o+21] = dy; f32[o+22] = 0.5; f32[o+23] = 0; u32[o+24] = rgba;
+				f32[o+25] = bx; f32[o+26] = by; f32[o+27] = 0.5; f32[o+28] = 0; u32[o+29] = rgba;
 				o += 30;
 				ax = cx; ay = cy; bx = dx; by = dy;
 			}
-			vertCount += nVerts;
-			r.count += nVerts;
+			vertCount += bodyVerts;
+			r.count += bodyVerts;
+			pushLineCap(r, xStart, yStart, nxStart, nyStart, -1, rgba);
+			pushLineCap(r, xEnd, yEnd, nxEnd, nyEnd, 1, rgba);
 		}
 
 		function emitLineArcMesh(mesh, ox, oy, color0, color1, isStatic, fadeAlpha = 1) {
@@ -3299,8 +3306,9 @@
 			if (parent) parent.appendChild(n);
 			return n;
 		};
+		ensureWatchShadowlessStyles(container.ownerDocument);
 		const svg = el('svg', { 'aria-hidden': 'true', focusable: 'false', class: 'riz-watch-overlay' }, container);
-		Object.assign(svg.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', pointerEvents: 'none', overflow: 'hidden', display: 'none' });
+		Object.assign(svg.style, { position: 'absolute', inset: '0', width: '100%', height: '100%', zIndex: '3', pointerEvents: 'none', overflow: 'hidden', display: 'none' });
 		const unique = 'riz-watch-mask-' + (++makeWatchOverlay.serial);
 		const defs = el('defs', {}, svg);
 		const positive = el('mask', { id: unique, maskUnits: 'objectBoundingBox', maskContentUnits: 'objectBoundingBox',
@@ -3419,6 +3427,30 @@
 		return { node: svg, paint, destroy: () => svg.remove() };
 	}
 	makeWatchOverlay.serial = 0;
+	const _watchStyledDocs = new WeakSet();
+	function ensureWatchShadowlessStyles(doc) {
+		if (!doc || _watchStyledDocs.has(doc)) return;
+		_watchStyledDocs.add(doc);
+		const style = doc.createElement('style');
+		style.setAttribute('data-riz-watch-shadowless', '1');
+		style.textContent = [
+			'.rizplayer-container .riz-watch-overlay { z-index: 3; }',
+			'.rizplayer-container[data-watch-active="1"] .rizplayer-overlay.hidden { opacity: 0 !important; transition: none !important; }',
+			'.rizplayer-container[data-watch-sheet="light"] .rizplayer-controls-wrapper { background: none !important; }',
+			'.rizplayer-container[data-watch-sheet="light"] .rizplayer-controls-wrapper .rizplayer-btn:not(.rizplayer-export-btn) { color: #757a84; }',
+			'.rizplayer-container[data-watch-sheet="light"] .rizplayer-controls-wrapper .rizplayer-btn:not(.rizplayer-export-btn):hover { color: #9ea4b0; background: rgba(117, 122, 132, 0.14); }',
+			'.rizplayer-container[data-watch-sheet="light"] .rizplayer-time { color: #757a84; }',
+			'.rizplayer-container[data-watch-sheet="light"] .rizplayer-progress-slider { background: rgba(117, 122, 132, 0.36); }',
+			'.rizplayer-container[data-watch-sheet="light"] .rizplayer-progress-slider::-webkit-slider-thumb { background: #646973; border: 1.5px solid #ffffff; box-sizing: border-box; }',
+			'.rizplayer-container[data-watch-sheet="light"] .rizplayer-progress-slider::-moz-range-thumb { background: #646973; border: 1.5px solid #ffffff; box-sizing: border-box; }',
+			'.rizplayer-preplay-settings:not(.playing, .paused, .locked) .rizplayer-controls-wrapper .rizplayer-btn:not(.rizplayer-drawer-btn) { visibility: hidden !important; transition: none !important; }',
+			'.rizplayer-container[data-watch-sheet="light"].rizplayer-preplay-settings:not(.playing, .paused, .locked) .rizplayer-drawer-btn { color: #757a84; }',
+			'.rizplayer-container[data-watch-end-card="1"] .rizplayer-overlay { background: transparent !important; }',
+			'.rizplayer-container[data-watch-end-card="1"] .rizplayer-play-btn { background: rgba(56, 60, 68, 0.44); border-color: rgba(255, 255, 255, 0.55); }',
+			'.rizplayer-container[data-watch-end-card="1"] .rizplayer-play-btn:hover { background: rgba(56, 60, 68, 0.58); }'
+		].join(' ');
+		(doc.head || doc.documentElement)?.appendChild(style);
+	}
 
 	// Native-style credits HUD. Uses existing site fonts or platform CJK fallback.
 	function makeWatchHud(container) {
@@ -3852,7 +3884,7 @@
 			this.html5Audio = null;
 			this.audioDuration = 0;
 			this.progressSlider = null;
-			this.maxRenderPixelRatio = 2;
+			this.maxRenderPixelRatio = 3;
 			this._wasFullscreen = false;
 			this._fullscreenResizeFrame = null;
 			this._fullscreenFollowupFrame = null;
@@ -4983,20 +5015,62 @@
 			}
 		}
 
-		async readPreviewAsset(url, signal, read, connectTimeout = 12000, bodyTimeout = 60000) {
+		async _readResponseBytesIdle(response, controller, idleTimeout = 20000) {
+			if (!response.body || typeof response.body.getReader !== 'function') {
+				const fallbackTimer = setTimeout(() => controller.abort(new Error('Read timeout')), Math.max(60000, idleTimeout * 3));
+				try {
+					return await response.arrayBuffer();
+				} finally {
+					clearTimeout(fallbackTimer);
+				}
+			}
+			const reader = response.body.getReader();
+			const chunks = [];
+			let total = 0;
+			let idleTimer = null;
+			const armIdle = () => {
+				if (idleTimer != null) clearTimeout(idleTimer);
+				idleTimer = setTimeout(() => controller.abort(new Error('Read stall timeout')), idleTimeout);
+			};
+			try {
+				armIdle();
+				for (;;) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					if (value && value.byteLength > 0) {
+						chunks.push(value);
+						total += value.byteLength;
+						armIdle();
+					}
+				}
+			} finally {
+				if (idleTimer != null) clearTimeout(idleTimer);
+				try { reader.releaseLock(); } catch (_) {}
+			}
+			const merged = new Uint8Array(total);
+			let offset = 0;
+			for (let i = 0; i < chunks.length; i++) {
+				merged.set(chunks[i], offset);
+				offset += chunks[i].byteLength;
+			}
+			return merged.buffer;
+		}
+
+		async readPreviewAsset(url, signal, read, connectTimeout = 15000, idleTimeout = 20000) {
 			signal.throwIfAborted();
 			const controller = new AbortController();
 			const abort = () => controller.abort(signal.reason);
 			signal.addEventListener('abort', abort, { once: true });
+			// 预留充足连接时间以容纳网盘 302 签名解析及跳转目标二次 TLS 握手；绝不把正常 302 跳转判为失败
 			let timer = setTimeout(() => controller.abort(new Error('Connect timeout')), connectTimeout);
 			try {
-				const response = await fetch(url, { mode: 'cors', signal: controller.signal });
+				const response = await fetch(url, { mode: 'cors', redirect: 'follow', signal: controller.signal });
 				clearTimeout(timer);
+				timer = null;
 				if (!response.ok) throw new Error('HTTP ' + response.status);
-				timer = setTimeout(() => controller.abort(new Error('Read timeout')), bodyTimeout);
-				return await read(response);
+				return await read(response, controller, idleTimeout);
 			} finally {
-				clearTimeout(timer);
+				if (timer != null) clearTimeout(timer);
 				signal.removeEventListener('abort', abort);
 			}
 		}
@@ -5023,20 +5097,28 @@
 		}
 
 		async loadSingleChartUrl(url, signal) {
-			const parseResp = async response => this.parseRizChartJson(await response.text());
+			const parseResp = async (response, controller, idleTimeout) => {
+				const bytes = await this._readResponseBytesIdle(response, controller, idleTimeout);
+				const text = new TextDecoder('utf-8').decode(bytes);
+				const chart = this.parseRizChartJson(text);
+				if (!chart || typeof chart !== 'object' || !Array.isArray(chart.lines)) {
+					const code = Number(chart?.code);
+					const msg = String(chart?.message || '');
+					throw new Error((code === 404 || code === 400 || /not\s*found/i.test(msg)) ? 'HTTP 404' : 'Invalid chart JSON');
+				}
+				return chart;
+			};
 			const source = new URL(url, document.baseURI);
 			if (source.origin === 'https://pan.rizwiki.cn' && !source.search && source.pathname.startsWith('/d/chart/')) {
-				source.pathname = source.pathname.replace('/d/chart/', '/p/chart/');
+				const proxyUrl = new URL(source.href);
+				proxyUrl.pathname = proxyUrl.pathname.replace('/d/chart/', '/p/chart/');
 				try {
-					return await this.readPreviewAsset(source.href, signal, parseResp, 8000, 60000);
-				} catch (err) {
+					return await this.readPreviewAsset(proxyUrl.href, signal, parseResp, 15000, 20000);
+				} catch (_) {
 					signal.throwIfAborted();
-					if (String(err?.message || '') === 'HTTP 404') {
-						return await this.readPreviewAsset(url, signal, parseResp, 8000, 60000);
-					}
 				}
 			}
-			return this.readPreviewAsset(url, signal, parseResp, 12000, 60000);
+			return this.readPreviewAsset(url, signal, parseResp, 15000, 20000);
 		}
 
 		async loadPreviewChart(url, signal, diffStr) {
@@ -5045,56 +5127,138 @@
 			for (let i = 0; i < candidates.length; i++) {
 				try {
 					const chart = await this.loadSingleChartUrl(candidates[i], signal);
-					if (chart && typeof chart === 'object') return chart;
+					if (chart && Array.isArray(chart.lines)) return chart;
 					throw new Error('Invalid chart JSON');
 				} catch (err) {
 					signal.throwIfAborted();
 					lastErr = err;
-					if (!String(err?.message || '').includes('404')) break;
 				}
 			}
 			throw lastErr || new Error('Chart load failed');
 		}
 
+		async _tryDecodeAudioUrl(targetUrl, signal) {
+			const bytes = await this.readPreviewAsset(targetUrl, signal, async (response, controller, idleTimeout) => {
+				const ct = String(response.headers?.get('content-type') || '').toLowerCase();
+				if (ct.startsWith('application/json') || ct.startsWith('text/html')) {
+					throw new Error('Invalid audio content-type: ' + ct);
+				}
+				return this._readResponseBytesIdle(response, controller, idleTimeout);
+			}, 15000, 20000);
+			if (bytes.byteLength < 1000) throw new Error('Audio file is too small');
+			const buffer = await this.audioContext.decodeAudioData(bytes);
+			signal.throwIfAborted();
+			return { buffer, element: null, duration: buffer.duration };
+		}
+
 		async loadPreviewAudio(url, signal) {
 			const source = new URL(url, document.baseURI);
-			const audioKey = source.origin === 'https://pan.rizwiki.cn' && !source.search
-				? source.pathname.match(/^\/d\/song\/([^/]+)\.mp3$/)?.[1]
-				: null;
+			const isPanDirect = source.origin === 'https://pan.rizwiki.cn' && !source.search && /^\/d\/song\/([^/]+)\.mp3$/.test(source.pathname);
+			const audioKey = isPanDirect ? source.pathname.match(/^\/d\/song\/([^/]+)\.mp3$/)?.[1] : null;
 			const scriptPath = window.mw?.config?.get('wgScriptPath');
 			const backup = audioKey && typeof scriptPath === 'string'
 				? scriptPath + '/rest.php/rizplayer/v1/preview-audio/' + audioKey
 				: null;
-			// 优先完整解码为 WebAudio AudioBuffer（连接超时 12s，传输超时 60s），避免 4.8s 误杀回退到高延迟 HTML5 Audio
-			for (const targetUrl of backup ? [url, backup] : [url]) {
-				try {
-					const bytes = await this.readPreviewAsset(targetUrl, signal, response => response.arrayBuffer(), 12000, 60000);
-					if (bytes.byteLength < 1000) throw new Error('Audio file is too small');
-					const buffer = await this.audioContext.decodeAudioData(bytes);
-					signal.throwIfAborted();
-					return { buffer, element: null, duration: buffer.duration };
-				} catch (_) {
-					signal.throwIfAborted();
+
+			// 构造网盘直链候选（兼容 Track_mapping 大小写差异）与网盘 /p/ 同源代理候选，严格坚持“网盘优先、Wiki 兜底”
+			const panDirectUrls = [url];
+			if (audioKey && audioKey !== audioKey.toLowerCase()) {
+				const lowerDirect = 'https://pan.rizwiki.cn/d/song/' + audioKey.toLowerCase() + '.mp3';
+				if (!panDirectUrls.includes(lowerDirect)) panDirectUrls.push(lowerDirect);
+			}
+			const panProxyUrls = [];
+			if (audioKey) {
+				panProxyUrls.push('https://pan.rizwiki.cn/p/song/' + audioKey + '.mp3');
+				if (audioKey !== audioKey.toLowerCase()) {
+					panProxyUrls.push('https://pan.rizwiki.cn/p/song/' + audioKey.toLowerCase() + '.mp3');
 				}
 			}
+
+			// 第 1 层 & 第 2 层：优先走网盘 /d/song/（带一次 302 跳转）
+			// 注意：跨域 fetch({ mode: 'cors' }) 遇到 302 跳转到第三方存储域名时，浏览器规范会将 Origin 置为 null，
+			// 若存储节点未返回 Access-Control-Allow-Origin: *，fetch 会报 TypeError，但原生 <audio> 无需 CORS 即可正常跟随 302 直连网盘存储！
+			for (let i = 0; i < panDirectUrls.length; i++) {
+				const directUrl = panDirectUrls[i];
+				let fetchErr = null;
+				const skipCorsFetch = isPanDirect && RizPlayer._panDirectCorsBlockedUntil > Date.now();
+				if (!skipCorsFetch) {
+					try {
+						return await this._tryDecodeAudioUrl(directUrl, signal);
+					} catch (err) {
+						signal.throwIfAborted();
+						fetchErr = err;
+					}
+				}
+				const errMsg = String(fetchErr?.message || '');
+				// 只要不是网盘明确返回 404，立即用 <audio> 原生跟随网盘 302 跳转（零 Wiki 流量消耗）
+				if (errMsg !== 'HTTP 404') {
+					try {
+						const streamed = await this.loadStreamingPreviewAudio(directUrl, signal);
+						if (isPanDirect && fetchErr && !errMsg.startsWith('HTTP ')) {
+							// 记录网盘 302 目标未开放跨域 fetch（但 <audio> 跟随 302 正常），10 分钟内免除重复失败的预探测
+							RizPlayer._panDirectCorsBlockedUntil = Date.now() + 600000;
+						}
+						return streamed;
+					} catch (_) {
+						signal.throwIfAborted();
+					}
+				}
+			}
+
+			// 第 3 层：若网盘 /d/song/ 302 目标被客户端拦截，尝试网盘自身的 /p/song/ 端点（仍不消耗 Wiki 服务器资源）
+			for (let i = 0; i < panProxyUrls.length; i++) {
+				const proxyUrl = panProxyUrls[i];
+				try {
+					return await this._tryDecodeAudioUrl(proxyUrl, signal);
+				} catch (err) {
+					signal.throwIfAborted();
+					if (String(err?.message || '') !== 'HTTP 404') {
+						try {
+							return await this.loadStreamingPreviewAudio(proxyUrl, signal);
+						} catch (_) {
+							signal.throwIfAborted();
+						}
+					}
+				}
+			}
+
+			// 第 4 层（真正兜底）：仅当网盘所有直链 302 与代理均彻底不可用时，才回退到 Wiki 的 preview-audio 接口
 			if (backup) {
 				try {
-					return await this.loadStreamingPreviewAudio(backup, signal);
+					return await this._tryDecodeAudioUrl(backup, signal);
 				} catch (_) {
 					signal.throwIfAborted();
 				}
+				return await this.loadStreamingPreviewAudio(backup, signal);
 			}
-			return this.loadStreamingPreviewAudio(url, signal);
+			throw new Error('Audio load failed');
 		}
 
 		async loadStreamingPreviewAudio(url, signal) {
 			signal.throwIfAborted();
 			const element = new Audio();
+			element.preload = 'auto';
+			element.playsInline = true;
 			await new Promise((resolve, reject) => {
+				let settleTimer = null;
+				const checkBufferedEnough = () => {
+					try {
+						const buf = element.buffered;
+						if (buf && buf.length > 0) {
+							const end = buf.end(buf.length - 1);
+							const dur = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : Infinity;
+							if (end >= Math.min(2.5, dur * 0.5)) return true;
+						}
+					} catch (_) {}
+					return false;
+				};
 				const finish = error => {
 					clearTimeout(timer);
+					if (settleTimer != null) clearTimeout(settleTimer);
 					signal.removeEventListener('abort', onAbort);
 					element.oncanplay = null;
+					element.oncanplaythrough = null;
+					element.onprogress = null;
 					element.onerror = null;
 					if (error) {
 						element.removeAttribute('src');
@@ -5105,14 +5269,28 @@
 					}
 				};
 				const onAbort = () => finish(signal.reason);
-				const timer = setTimeout(() => finish(new Error('Audio timeout')), 15000);
+				// 预留 20s 容纳网盘冷启动 302 跳转及首段音频预缓冲
+				const timer = setTimeout(() => finish(new Error('Audio timeout')), 20000);
 				signal.addEventListener('abort', onAbort, { once: true });
-				element.oncanplay = () => finish();
+				element.oncanplaythrough = () => finish();
+				element.onprogress = () => {
+					if (element.readyState >= 3 && checkBufferedEnough()) finish();
+				};
+				element.oncanplay = () => {
+					if (checkBufferedEnough()) {
+						finish();
+						return;
+					}
+					if (settleTimer == null) {
+						settleTimer = setTimeout(() => finish(), 900);
+					}
+				};
 				element.onerror = () => finish(new Error('Audio playback failed'));
 				element.src = url;
 				element.load();
 			});
-			return { buffer: null, element, duration: element.duration || 180 };
+			const dur = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : 180;
+			return { buffer: null, element, duration: dur };
 		}
 
 		parseDiff(diffStr) {
@@ -5453,6 +5631,8 @@
 			if ((!this.exportMode && this.container.isConnected === false) || this._progressScrub || this._watchPhase) return;
 			if (this.watchUsesTimeline() && this.pauseTime >= this.audioDuration) return;
 			this._watchControlsAtEnd = false;
+			this._watchFinished = false;
+			this.syncWatchSheetAttributes(null, false);
 			const ticket = this._watchPlaybackTicket = { chart: this.chart };
 			this._watchLateEnd = null;
 			this.resetPreviewFrameClock();
@@ -5586,6 +5766,42 @@
 			this._previewNextPaintAt = null;
 			this._previewLastAudioTime = null;
 			this._smoothedOutLat = null;
+			this._html5SmoothTime = null;
+			this._html5SmoothWall = null;
+			this._html5LastRaw = null;
+		}
+
+		getSmoothedHtml5Time(nowMs = performance.now()) {
+			const el = this.html5Audio;
+			if (!el) return 0;
+			const raw = Number(el.currentTime) || 0;
+			if (el.paused || el.ended || el.seeking || this._isBuffering) {
+				this._html5SmoothTime = raw;
+				this._html5SmoothWall = nowMs;
+				this._html5LastRaw = raw;
+				return raw;
+			}
+			if (this._html5SmoothTime == null || this._html5SmoothWall == null || Math.abs(raw - (this._html5LastRaw ?? raw)) > 0.25) {
+				this._html5SmoothTime = raw;
+				this._html5SmoothWall = nowMs;
+				this._html5LastRaw = raw;
+				return raw;
+			}
+			const dt = Math.max(0, Math.min(0.1, (nowMs - this._html5SmoothWall) / 1000));
+			this._html5SmoothWall = nowMs;
+			this._html5LastRaw = raw;
+			let pred = this._html5SmoothTime + dt * (this.playbackRate || 1);
+			const drift = raw - pred;
+			if (Math.abs(drift) > 0.045) {
+				pred = raw;
+			} else {
+				pred += drift * 0.25;
+			}
+			if (pred < this._html5SmoothTime && raw >= this._html5SmoothTime - 0.008) {
+				pred = this._html5SmoothTime;
+			}
+			this._html5SmoothTime = Math.max(0, Math.min(this.audioDuration || Infinity, pred));
+			return this._html5SmoothTime;
 		}
 
 		getAudioOutputLatencySeconds() {
@@ -5704,7 +5920,10 @@
 
 			let currentTime;
 			if (this.useHtml5Audio && this.html5Audio) {
-				currentTime = this.html5Audio.currentTime;
+				const mediaTime = this.getSmoothedHtml5Time(timestamp);
+				const outLat = this.getAudioOutputLatencySeconds();
+				if (outLat > 0.002) this.advancePreviewAudioHits(mediaTime);
+				currentTime = Math.max(0, mediaTime - outLat * this.playbackRate);
 
 				// 前方缓冲不足 2 秒时，暂停并等待缓冲。
 				const buf = this.html5Audio.buffered;
@@ -6309,8 +6528,7 @@
 			const panelW = gameX;
 			if (panelW < 50) return;
 
-			const effectColor = this.getThemeColor(tick, 2);
-			const effectColorStr = getRGBAString(effectColor);
+			const effectColorStr = this.getStaticSongThemeColor();
 			const fonts = this._exportSongInfoFonts || WATCH_HUD_FONTS;
 			const s = cvs.height / 1080;
 			const padding = 60 * s;
@@ -6516,6 +6734,25 @@
 			const fromColor = this._getThemeColorByIndex(state.transition.fromThemeIndex, colorIndex);
 			const toColor = this._getThemeColorByIndex(state.transition.toThemeIndex, colorIndex);
 			return interpolateColor(fromColor, toColor, state.transition.colorProgress);
+		}
+
+		// APK 2.8.0 LevelSelectControl.PlayLevel (cutInColor) & NormalModeInLevelController.InitializeScoring (outSideUiImages):
+		// 片头/退场圆章与底部/PC侧栏曲目信息固定使用开局静态不透明歌曲主色，不随 Riztime 变色或继承特效半透明 alpha。
+		getStaticSongThemeColor() {
+			const c = this.chart?.themes?.length ? this._getThemeColorByIndex(0, 2) : SONG_PROGRESS_THEME_FALLBACK;
+			const r = Number.isFinite(c?.r) ? Math.round(c.r) : SONG_PROGRESS_THEME_FALLBACK.r;
+			const g = Number.isFinite(c?.g) ? Math.round(c.g) : SONG_PROGRESS_THEME_FALLBACK.g;
+			const b = Number.isFinite(c?.b) ? Math.round(c.b) : SONG_PROGRESS_THEME_FALLBACK.b;
+			return 'rgb(' + r + ',' + g + ',' + b + ')';
+		}
+
+		// APK 2.8.0 ChallengeTimeControl.<ChangeTheme>d__13 & NormalModeInLevelController.SetUiColor:
+		// 进入 Riztime 第 0 帧即切换顶部进度条为 challengeTheme[2]；退出期间圆向屏幕顶边 (0,+5) 收缩，
+		// 顶部进度条始终位于圆内，直至退出过渡完成才切回 baseTheme[2]。
+		getUiThemeColor(tick) {
+			const state = this._getRiztimeThemeState(tick);
+			const themeIdx = state.transition ? state.transition.insideThemeIndex : state.activeThemeIndex;
+			return this._getThemeColorByIndex(themeIdx, 2);
 		}
 
 		/**
@@ -6890,7 +7127,7 @@
 				ctx.save();
 				ctx.setTransform(1, 0, 0, 1, 0, 0);
 				ctx.globalCompositeOperation = 'source-over';
-				slot.paint(getRGBAString(this.getThemeColor(this.currentTick || 0, 2)), 1);
+				slot.paint(this.getStaticSongThemeColor(), 1);
 				ctx.restore();
 				return;
 			}
@@ -6905,10 +7142,8 @@
 
 			const fontFamily = 'rizline, sans-serif';
 
-			// 使用当前主题的特效颜色 (与 Tap 打击特效一致)
-			const tick = this.currentTick || 0;
-			const effectColor = this.getThemeColor(tick, 2);
-			const effectColorStr = getRGBAString(effectColor);
+			// 与原版 outSideUiImages 一致，使用固定不透明歌曲主色
+			const effectColorStr = this.getStaticSongThemeColor();
 
 			// 艺术家名称：左下小字 (曲名上方)
 			const artistName = this.exportArtistName || '';
@@ -7361,6 +7596,7 @@
 			if (reachedEnd && this._watchFinished) this.updateWatchPlaybackProgress(this.audioDuration, true);
 			else this.updateSongProgress(reachedEnd ? this.audioDuration : null);
 			if (!reachedEnd && this._watchMarkersGroup) this._watchMarkersGroup.hidden = true;
+			this.paintWatchDisplay();
 			this.overlay.classList.remove('hidden');
 			this.playBtn.disabled = false;
 			this.playBtn.style.display = '';
@@ -7845,14 +8081,51 @@
 			});
 		}
 
+		syncWatchSheetAttributes(phase, settledEndCard = false) {
+			const el = this.container;
+			if (!el) return;
+			const active = !!phase || settledEndCard;
+			if (active) {
+				if (el.dataset.watchActive !== '1') el.dataset.watchActive = '1';
+			} else if (el.dataset.watchActive) {
+				delete el.dataset.watchActive;
+			}
+			if (settledEndCard) {
+				if (el.dataset.watchEndCard !== '1') el.dataset.watchEndCard = '1';
+			} else if (el.dataset.watchEndCard) {
+				delete el.dataset.watchEndCard;
+			}
+			let sheetAlpha = settledEndCard ? 1 : 0;
+			if (phase) {
+				const sec = Math.max(0, Number(phase.elapsed) || 0);
+				if (phase.type === 'intro') {
+					const t = Math.max(0, sec - WATCH_INTRO_REVEAL);
+					sheetAlpha = 1 - Math.pow(watchClamp((t - 1.3) / 1.2), 4);
+				} else if (phase.type === 'outro') {
+					const ap = watchClamp(sec / 1.7);
+					sheetAlpha = 2 * ap - ap * ap;
+				}
+			}
+			if (sheetAlpha >= 0.4) {
+				if (el.dataset.watchSheet !== 'light') el.dataset.watchSheet = 'light';
+			} else if (el.dataset.watchSheet) {
+				delete el.dataset.watchSheet;
+			}
+		}
+
 		paintWatchDisplay() {
-			const phase = this._watchScrubVisual || this._watchPhase;
-			if (phase && this._songProgressEnabled) {
-				this.updateSongProgress(phase.type === 'intro' ? 0 : this.audioDuration);
+			const livePhase = this._watchScrubVisual || this._watchPhase;
+			const settledEndCard = !livePhase && !this.isPlaying && !this.isPaused &&
+				!!this._watchFinished && this.watchOption('outro');
+			const phase = livePhase || (settledEndCard ? { type: 'outro', elapsed: WATCH_OUTRO } : null);
+			ensureWatchShadowlessStyles(this.container?.ownerDocument);
+			this.syncWatchSheetAttributes(livePhase, settledEndCard);
+			if (livePhase && this._songProgressEnabled) {
+				this.updateSongProgress(livePhase.type === 'intro' ? 0 : this.audioDuration);
 			}
 			const revealStart = WATCH_INTRO - WATCH_HUD_REVEAL_LEAD;
 			const showHud = this.watchOption('hud') && (this.isPlaying || this.isPaused) &&
-				(!phase || phase.type === 'outro' || phase.elapsed >= revealStart);
+				(!livePhase || livePhase.type === 'outro' || livePhase.elapsed >= revealStart);
 			if (!phase && !showHud) {
 				this._watchOverlay?.paint('hidden', 0);
 				this._watchHud?.paint(false);
@@ -7861,7 +8134,7 @@
 			const stage = this.stage || this.container;
 			const cvs = this.mainCanvas || this.canvas;
 			const fsActive = (document.fullscreenElement || document.webkitFullscreenElement) === this.container ? 1 : 0;
-			const cacheKey = `${cvs.width}x${cvs.height}|${this.pcMode ? 1 : 0}|${this._mobileFillOverflowStyles ? 1 : 0}|${fsActive}`;
+			const cacheKey = `${cvs.width}x${cvs.height}|${cvs.clientWidth}x${cvs.clientHeight}|${stage.clientWidth}x${stage.clientHeight}|${this.pcMode ? 1 : 0}|${this._mobileFillOverflowStyles ? 1 : 0}|${fsActive}`;
 			let wl = this._watchLayoutCache;
 			if (!wl || wl.key !== cacheKey) {
 				const box = this.getFullscreenContentBox(cvs);
@@ -7915,9 +8188,7 @@
 			const cover = this._watchCoverEntry;
 			const displayMeta = { ...meta, coverUrl: cover?.state === 'ready' ? cover.url : '',
 				designer: meta?.chartDesigners?.[watchChartCreditKey(this.normalDiffs[this.currentDiffIndex])] };
-			const themeAt = phase?.type === 'intro' ? 0 : (this.currentTick || 0);
-			const theme = this.chart?.themes?.length ? this.getThemeColor(themeAt, 2) : null;
-			const accent = theme ? getRGBAString(theme) : undefined;
+			const accent = this.chart?.themes?.length ? this.getStaticSongThemeColor() : undefined;
 			if (showHud) {
 				if (!this._watchHud) {
 					this._watchHud = makeWatchHud(stage);
@@ -7977,8 +8248,8 @@
 				coverWaitUntil: !options.paused && options.primeAudio !== false && type === 'intro' && artwork?.state === 'pending' ?
 					performance.now() + 240 : 0 };
 			this.hideSongProgress();
-			// 预热 WebAudio 硬件输出管线，防止 3.1 秒静音片头期间移动端 AAudio/蓝牙输出休眠导致首拍滞后
-			if (type === 'intro' && !element && this.audioContext && options.primeAudio !== false) {
+			// 预热 WebAudio 硬件输出管线（即使背景乐走 HTML5 Audio 跟随 302，打击音仍走 WebAudio，同样需要保活防首拍滞后）
+			if (type === 'intro' && this.audioContext && options.primeAudio !== false) {
 				try {
 					if (this.audioContext.state === 'suspended' || this.audioContext.state === 'interrupted') {
 						this.audioContext.resume().catch(() => {});
@@ -8008,6 +8279,8 @@
 					}, () => {});
 				} catch (_) {}
 			}
+			ensureWatchShadowlessStyles(this.container?.ownerDocument);
+			this.syncWatchSheetAttributes(phase, false);
 			this.isPlaying = true;
 			this.isPaused = !!options.paused;
 			this.overlay.classList.add('hidden');
@@ -8015,6 +8288,7 @@
 			this.container.classList.toggle('paused', this.isPaused);
 			this.updatePauseButton();
 			if (options.showControls || this.isPaused) this.showControls();
+			else if (type === 'intro' && !this._openControlPopup) this.hideControls();
 			else this.carryWatchControls();
 			if (!nativeOutro) {
 				this.updateNoteStatesForSeek(time);
@@ -8108,6 +8382,7 @@
 				phase.primed.element.muted = phase.primed.muted;
 			}
 			this._watchOverlay?.paint('hidden', 0);
+			this.syncWatchSheetAttributes(null, false);
 			return phase;
 		}
 
@@ -9270,8 +9545,8 @@
 		}
 
 		getSongProgressRailColors(tick) {
-			// APK 2.8.0 NormalModeInLevelController.SetUiColor: 直接使用 Theme[2] 原色，不施加亮度压暗
-			const color = this.chart?.themes?.length ? this.getThemeColor(tick, 2) : SONG_PROGRESS_THEME_FALLBACK;
+			// APK 2.8.0 NormalModeInLevelController.SetUiColor: 顶部进度条按进入即切、退出收口再切的 UI 主题色更新
+			const color = this.chart?.themes?.length ? this.getUiThemeColor(tick) : SONG_PROGRESS_THEME_FALLBACK;
 			const r = Number.isFinite(color?.r) ? Math.round(color.r) : SONG_PROGRESS_THEME_FALLBACK.r;
 			const g = Number.isFinite(color?.g) ? Math.round(color.g) : SONG_PROGRESS_THEME_FALLBACK.g;
 			const b = Number.isFinite(color?.b) ? Math.round(color.b) : SONG_PROGRESS_THEME_FALLBACK.b;
@@ -9345,14 +9620,9 @@
 				artist: typeof options.artist === 'string' ? options.artist : meta.artist,
 				designer: meta.chartDesigners?.[key]
 			};
-			const getTheme = tick => this.chart === chart && chart?.themes?.length ?
-				this.getThemeColor(Number.isFinite(tick) ? tick : this.currentTick || 0, 2) : null;
 			return createExportWatchCanvas(doc, ctx, width, height, display, { circle, cover, autograph }, {
 				...options,
-				getAccent: tick => {
-					const theme = getTheme(tick);
-					return theme ? getRGBAString(theme) : undefined;
-				}
+				getAccent: () => this.chart === chart && chart?.themes?.length ? this.getStaticSongThemeColor() : undefined
 			});
 		}
 
@@ -9389,8 +9659,10 @@
 					target.restore();
 				}
 			};
-			return (fraction, songTime, outroElapsed = null) => {
-				const entryClock = (Number.isFinite(songTime) ? Math.max(0, songTime) : 0) + (hasIntro ? WATCH_HUD_REVEAL_LEAD : 0);
+			return (fraction, songTime, outroElapsed = null, introElapsed = null) => {
+				const entryClock = Number.isFinite(introElapsed)
+					? Math.max(0, introElapsed - (WATCH_INTRO - WATCH_HUD_REVEAL_LEAD))
+					: (Number.isFinite(songTime) ? Math.max(0, songTime) : 0) + (hasIntro ? WATCH_HUD_REVEAL_LEAD : 0);
 				const { alpha, offset } = songProgressEntry(entryClock, false, outroElapsed);
 				if (alpha <= 0) return;
 				const progress = Math.max(0, Math.min(1, fraction));
@@ -11322,7 +11594,7 @@
 
 			const spanW = (geometry.right - geometry.left) * xUnit + fullWidth * 2;
 			const spanH = (geometry.high - geometry.low) * yUnit + fullWidth * 2;
-			const allowRaster2D = color.a === 255 && (group.nativeCircUV || (geometry.mesh.xs.length <= 256 && spanW * spanH <= 327680));
+			const allowRaster2D = color.a === 255 && (group.nativeCircUV || (geometry.mesh.xs.length <= 384 && spanW * spanH <= 786432));
 			if (allowRaster2D) {
 				const sxScale = xUnit / camUnit, syScale = yUnit / camUnit;
 				let mesh = geometry.textured;
@@ -11360,24 +11632,40 @@
 			}
 
 			ctx.save();
-			ctx.globalAlpha = 1;
-			ctx.fillStyle = getRGBAString(color);
 			ctx.translate(x, y);
 			ctx.scale(xUnit, yUnit);
-			if (geometry.path) {
-				if (widthScale === 1) ctx.fill(geometry.path);
-				else {
-					if (geometry.widthAdjusted?.radius !== widthScale) {
+			if (color.a === 255 && geometry.path) {
+				if (geometry.transverseBand?.radius !== widthScale) {
+					const outer = new Path2D(), middle = new Path2D(), core = new Path2D();
+					appendNativeStaticGuide(outer, geometry.mesh, widthScale);
+					appendNativeStaticGuide(middle, geometry.mesh, widthScale * 0.8965);
+					appendNativeStaticGuide(core, geometry.mesh, widthScale * 0.845);
+					geometry.transverseBand = { radius: widthScale, outer, middle, core };
+				}
+				const tb = geometry.transverseBand;
+				ctx.fillStyle = 'rgb(' + color.r + ',' + color.g + ',' + color.b + ')';
+				ctx.globalAlpha = 42 / 255;
+				ctx.fill(tb.outer);
+				ctx.globalAlpha = 90 / 213;
+				ctx.fill(tb.middle);
+				ctx.globalAlpha = 1;
+				ctx.fill(tb.core);
+			} else {
+				const effScale = widthScale * 0.8965;
+				ctx.globalAlpha = (color.a ?? 255) / 255;
+				ctx.fillStyle = 'rgb(' + color.r + ',' + color.g + ',' + color.b + ')';
+				if (geometry.path) {
+					if (geometry.widthAdjusted?.radius !== effScale) {
 						const path = new Path2D();
-						appendNativeStaticGuide(path, geometry.mesh, widthScale);
-						geometry.widthAdjusted = { radius: widthScale, path };
+						appendNativeStaticGuide(path, geometry.mesh, effScale);
+						geometry.widthAdjusted = { radius: effScale, path };
 					}
 					ctx.fill(geometry.widthAdjusted.path);
+				} else {
+					ctx.beginPath();
+					appendNativeStaticGuide(ctx, geometry.mesh, effScale);
+					ctx.fill();
 				}
-			} else {
-				ctx.beginPath();
-				appendNativeStaticGuide(ctx, geometry.mesh, widthScale);
-				ctx.fill();
 			}
 			ctx.restore();
 			return true;
@@ -11472,7 +11760,43 @@
 			if (Math.abs(scale - 1) < 1e-6) {
 				glr.emitLineTemplate(uMesh.tpl, uMesh.nVerts, ox, oy, rgba);
 			} else {
-				glr.emitScaledLineTemplate(uMesh.pxs, uMesh.pys, uMesh.pnxs, uMesh.pnys, uMesh.mLen, scale, ox, oy, rgba);
+				const qScale = Math.max(0.05, Math.round(scale * 64) / 64);
+				let zNorm = uMesh.zoomedNormals;
+				if (!zNorm || zNorm.qScale !== qScale) {
+					const rxs = basePts.xs, rys = basePts.ys, nRaw = rxs.length;
+					const zxs = new Float64Array(nRaw), zys = new Float64Array(nRaw);
+					const zxMul = baseSx * qScale, zyMul = baseSy * qScale;
+					for (let k = 0; k < nRaw; k++) {
+						zxs[k] = rxs[k] * zxMul;
+						zys[k] = rys[k] * zyMul;
+					}
+					const zSec = nativeStaticGuideSections(zxs, zys);
+					const keep = [0];
+					for (let j = 1; j + 1 < nRaw; j++) {
+						const k = keep[keep.length - 1], l = j + 1;
+						const ux = zxs[j] - zxs[k], uy = zys[j] - zys[k];
+						const vx = zxs[l] - zxs[j], vy = zys[l] - zys[j];
+						if (zSec.nxs[k] !== zSec.nxs[j] || zSec.nxs[j] !== zSec.nxs[l] ||
+							zSec.nys[k] !== zSec.nys[j] || zSec.nys[j] !== zSec.nys[l] ||
+							ux * vx + uy * vy <= 0 ||
+							Math.abs(ux * vy - uy * vx) > 1e-11 * (ux * ux + uy * uy + vx * vx + vy * vy)) {
+							keep.push(j);
+						}
+					}
+					keep.push(nRaw - 1);
+					const zLen = keep.length;
+					const zpxs = new Float32Array(zLen), zpys = new Float32Array(zLen);
+					const zpnxs = new Float32Array(zLen), zpnys = new Float32Array(zLen);
+					for (let i = 0; i < zLen; i++) {
+						const idx = keep[i];
+						zpxs[i] = rxs[idx] * baseSx * unit;
+						zpys[i] = rys[idx] * baseSy * unit;
+						zpnxs[i] = zSec.nxs[idx] * unit;
+						zpnys[i] = zSec.nys[idx] * unit;
+					}
+					zNorm = uMesh.zoomedNormals = { qScale, zLen, zpxs, zpys, zpnxs, zpnys };
+				}
+				glr.emitScaledLineTemplate(zNorm.zpxs, zNorm.zpys, zNorm.zpnxs, zNorm.zpnys, zNorm.zLen, scale, ox, oy, rgba);
 			}
 			return true;
 		}
@@ -11705,7 +12029,7 @@
 					|| color1.a === 0 || color1.a !== color2.a || color1.r !== color2.r
 					|| color1.g !== color2.g || color1.b !== color2.b) return;
 
-				const radius = activeRadius ?? getGuideLineWidth(this.player.canvas) / 2;
+				const radius = (activeRadius ?? getGuideLineWidth(this.player.canvas) / 2) * 0.8965;
 				const diagonal = radius * Math.SQRT1_2;
 				if (activeRadius === undefined) {
 					ctx.save();
@@ -11732,7 +12056,7 @@
 			const dx = x2 - x1, easeType = point.easeType;
 			const table = easeTable[easeType] || easeTable[0];
 			const width = activeRadius ?? getGuideLineWidth(this.player.canvas) / 2;
-			if (!uniform && dx !== 0 && table !== easeTable[0] && easeType !== 13 && easeType !== 14 && nextPoint) {
+			if (dx !== 0 && table !== easeTable[0] && easeType !== 13 && easeType !== 14 && nextPoint) {
 				const cv = this.player.canvasInstances;
 				const input = guideArcEndpoints(point, nextPoint, this.player.nativeCurveFrame,
 					cv?.[point.canvasIndex], cv?.[nextPoint.canvasIndex]);
@@ -11843,22 +12167,22 @@
 					break;
 				}
 			}
+			const eff = 0.8965;
+			const enx = nx * eff, eny = ny * eff;
 			if (!folded) {
-				ctx.moveTo(xs[0] + nxs[0], ys[0] + nys[0]);
-				for (let i = 1; i < num; i++) ctx.lineTo(xs[i] + nxs[i], ys[i] + nys[i]);
-				if (endCap) appendJudgedLineCap(ctx, xs[end], ys[end], nx, ny, false);
-				else ctx.lineTo(xs[end] - nx, ys[end] - ny);
-				for (let i = end - 1; i >= 0; i--) ctx.lineTo(xs[i] - nxs[i], ys[i] - nys[i]);
-				if (mesh.beginCap) appendJudgedLineCap(ctx, xs[0], ys[0], -nxs[0], -nys[0], false);
+				ctx.moveTo(xs[0] + nxs[0] * eff, ys[0] + nys[0] * eff);
+				for (let i = 1; i < num; i++) ctx.lineTo(xs[i] + nxs[i] * eff, ys[i] + nys[i] * eff);
+				if (endCap) appendJudgedLineCap(ctx, xs[end], ys[end], enx, eny, false);
+				else ctx.lineTo(xs[end] - enx, ys[end] - eny);
+				for (let i = end - 1; i >= 0; i--) ctx.lineTo(xs[i] - nxs[i] * eff, ys[i] - nys[i] * eff);
+				if (mesh.beginCap) appendJudgedLineCap(ctx, xs[0], ys[0], -nxs[0] * eff, -nys[0] * eff, false);
 				ctx.closePath();
 			} else {
-				// In a reversal, keep consistent winding without a hole; normal
-				// monotonic strips take the single paired-contour fast path.
 				for (let i = 1; i < num; i++)
-					appendJudgedLineQuad(ctx, xs[i - 1], ys[i - 1], nxs[i - 1], nys[i - 1],
-						xs[i], ys[i], nxs[i], nys[i]);
-				if (mesh.beginCap) appendJudgedLineCap(ctx, xs[0], ys[0], -nxs[0], -nys[0]);
-				if (endCap) appendJudgedLineCap(ctx, xs[end], ys[end], nx, ny);
+					appendJudgedLineQuad(ctx, xs[i - 1], ys[i - 1], nxs[i - 1] * eff, nys[i - 1] * eff,
+						xs[i], ys[i], nxs[i] * eff, nys[i] * eff);
+				if (mesh.beginCap) appendJudgedLineCap(ctx, xs[0], ys[0], -nxs[0] * eff, -nys[0] * eff);
+				if (endCap) appendJudgedLineCap(ctx, xs[end], ys[end], enx, eny);
 			}
 			ctx.fill();
 		}
@@ -11876,7 +12200,7 @@
 				const rgba = glPackColorAlpha(ringColor, this.nowAlpha);
 				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
 				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
-				else glr.emitRingStrokeCentered(x, 0, ringRadius, 2 * getLineWidth(cvs, scale), rgba);
+				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), rgba);
 				return;
 			}
 			const cvs = this.player.canvas;
@@ -11912,8 +12236,8 @@
 			} else {
 				ctx.beginPath();
 				ctx.strokeStyle = getRGBAString(ringColor);
-				ctx.lineWidth = 2 * getLineWidth(cvs, scale);
-				ctx.arc(x, y, ringRadius, 0, Math.PI * 2);
+				ctx.lineWidth = ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
+				ctx.arc(x, y, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), 0, Math.PI * 2);
 				ctx.stroke();
 			}
 			ctx.restore();
@@ -11937,7 +12261,7 @@
 				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
 				const rgba = glPackColorAlpha(ringColor, alpha * this.nowAlpha);
 				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
-				else glr.emitRingStrokeCentered(x, 0, ringRadius, 2 * getLineWidth(cvs, scale), rgba);
+				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), rgba);
 				return;
 			}
 			const cvs = this.player.canvas;
@@ -11973,9 +12297,9 @@
 				ctx.drawImage(tinted, x - sz/2, y - sz/2, sz, sz);
 			} else {
 				ctx.strokeStyle = getRGBAString(ringColor);
-				ctx.lineWidth = 2 * getLineWidth(cvs, scale);
+				ctx.lineWidth = ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
 				ctx.beginPath();
-				ctx.arc(x, y, ringRadius, 0, Math.PI * 2);
+				ctx.arc(x, y, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), 0, Math.PI * 2);
 				ctx.stroke();
 			}
 			ctx.restore();

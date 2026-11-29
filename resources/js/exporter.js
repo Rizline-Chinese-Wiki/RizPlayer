@@ -2188,7 +2188,7 @@
 			this._exportProgressPainter = includeProgress
 				? this.player.createExportSongProgressPainter(exportCtx, width, height, {
 					pcMode: exportRatio === 'pc',
-					hasIntro: !!(watchTimeline.active && watchTimeline.intro > 0)
+					hasIntro: !!(watchTimeline.active && watchTimeline.headFrames > 0)
 				}) : null;
 
 				// 暂时换用导出画布和绘图上下文。
@@ -2216,7 +2216,7 @@
 					this.player.gameCtx.translate(gc.width / 2, gc.height / 2 + this.player.getJudgeLineOffset());
 				} else {
 					exportCtx.setTransform(1, 0, 0, 1, 0, 0);
-					exportCtx.translate(width / 2, height / 2 + 200 * (height / 640));
+					exportCtx.translate(width / 2, height / 2 + this.player.getJudgeLineOffset());
 				}
 
 				// 启用导出模式，以便记录打击音事件。
@@ -3480,9 +3480,44 @@
 					cached.numberOfChannels > 0 && cached.sampleRate === tempCtx.sampleRate) {
 					bgmBuffer = cached;
 				} else {
-					const response = await fetch(audioUrl, { signal });
-					if (!response.ok) throw new Error('无法下载音频文件');
-					bgmBuffer = await tempCtx.decodeAudioData(await response.arrayBuffer());
+					const cands = [audioUrl];
+					try {
+						const srcObj = new URL(audioUrl, document.baseURI);
+						const aKey = srcObj.origin === 'https://pan.rizwiki.cn' && !srcObj.search
+							? srcObj.pathname.match(/^\/d\/song\/([^/]+)\.mp3$/)?.[1]
+							: null;
+						if (aKey) {
+							if (aKey !== aKey.toLowerCase()) cands.push('https://pan.rizwiki.cn/d/song/' + aKey.toLowerCase() + '.mp3');
+							cands.push('https://pan.rizwiki.cn/p/song/' + aKey + '.mp3');
+							if (aKey !== aKey.toLowerCase()) cands.push('https://pan.rizwiki.cn/p/song/' + aKey.toLowerCase() + '.mp3');
+							const sp = window.mw?.config?.get('wgScriptPath');
+							if (typeof sp === 'string') cands.push(sp + '/rest.php/rizplayer/v1/preview-audio/' + aKey);
+						}
+					} catch (_) {}
+					let lastAudioErr = null;
+					for (let ci = 0; ci < cands.length; ci++) {
+						if (signal?.aborted) throw new Error('Export cancelled');
+						try {
+							const bytes = this.player?.readPreviewAsset
+								? await this.player.readPreviewAsset(cands[ci], signal || new AbortController().signal, (resp, ctrl, idle) => {
+									const ct = String(resp.headers?.get('content-type') || '').toLowerCase();
+									if (ct.startsWith('application/json') || ct.startsWith('text/html')) throw new Error('Invalid audio content-type');
+									return this.player._readResponseBytesIdle(resp, ctrl, idle);
+								}, 15000, 20000)
+								: await (async () => {
+									const response = await fetch(cands[ci], { mode: 'cors', redirect: 'follow', signal });
+									if (!response.ok) throw new Error('HTTP ' + response.status);
+									return response.arrayBuffer();
+								})();
+							if (!bytes || bytes.byteLength < 1000) throw new Error('Audio file is too small');
+							bgmBuffer = await tempCtx.decodeAudioData(bytes);
+							break;
+						} catch (err) {
+							if (signal?.aborted) throw new Error('Export cancelled');
+							lastAudioErr = err;
+						}
+					}
+					if (!bgmBuffer) throw lastAudioErr || new Error('无法下载音频文件');
 				}
 				if (signal?.aborted) throw new Error('Export cancelled');
 			} finally {
