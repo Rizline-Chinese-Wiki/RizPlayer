@@ -199,6 +199,16 @@
 	// 贴图系统 (与模拟器保持一致)
 	// 加载游戏贴图以实现精确渲染
 	// ============================================================
+	// Version only the replaced textures so old CDN and browser entries cannot shadow them.
+	const TEXTURE_VERSIONS = Object.freeze({
+		HoldLine512px: 'b89fb274b1c6',
+		NoteBackground: 'c7909f9b3871',
+		Ring_40px: 'd9ada4a4bb47',
+		cross: '4bbe50dfdbd2',
+		project_tl_drag: 'c5da2343531c',
+		side: 'ac2cbae42735',
+	});
+
 	const TEX_NAMES = [
 		'NoteBackground','Circle','CircleSplit','project_tl_drag',
 		'Ring_40px','side','cross','Soft','Border100','Border110','BorderAP',
@@ -6613,7 +6623,8 @@
 			for (const name of TEX_NAMES) {
 				const img = new Image();
 				this.textures[name] = img;
-				this._loadTexture(img, basePath + '/' + name + '.png');
+				const v = TEXTURE_VERSIONS[name];
+				this._loadTexture(img, basePath + '/' + name + '.png' + (v ? '?v=' + v : ''));
 			}
 			this.texturesLoaded = true;
 			// 观赏动效关闭时也提前异步加载，第一场挑战不必等到命中才开始请求。
