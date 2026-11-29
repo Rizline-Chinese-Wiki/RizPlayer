@@ -474,8 +474,7 @@
 			}
 			const high = await loadHitFxImage(base + HITFX_HQ_FILE, HITFX_HQ_WIDTH, HITFX_HQ_HEIGHT);
 			if (high) {
-				const tiles = await prepareHitFxTiles(high);
-				return (entry.current = { id: ++hitFxSourceId, image: tiles ? null : high, tiles, high: true });
+				return (entry.current = { id: ++hitFxSourceId, image: high, rawImage: high, tiles: null, high: true });
 			}
 			// 高清失败时共享标准资源：切换或同时存在多个播放器不会重复请求。
 			return (entry.current = await getHitFxSourceAt(base, 'standard').ready);
@@ -819,8 +818,6 @@
 			cache.set(key, mesh);
 		}
 		// 共用绘制临时数组，缓存项只保留顶点和渐变进度。
-		mesh.vertexColors = scratch.vertexColors ||= [];
-		mesh.arcTriangles = scratch.arcTriangles ||= [];
 		return mesh;
 	}
 
@@ -859,6 +856,836 @@
 
 	// 判定线柔边取自原版线纹理横向 Alpha，线帽沿用原画法。
 	const GUIDE_ARC_TRANSVERSE_ALPHA = [11, 25, 42, 61, 82, 103, 126, 149, 171, 191, 211, 228, 243, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 243, 228, 211, 192, 171, 149, 127, 104, 82, 61, 42, 25, 11];
+
+	const _glActiveInstances = new Set();
+	const _glDynColU32 = new Uint32Array(512);
+	const _UNIT_CIRCLE_COS = new Float32Array(25);
+	const _UNIT_CIRCLE_SIN = new Float32Array(25);
+	for (let i = 0; i <= 24; i++) {
+		const ang = (i / 24) * Math.PI * 2;
+		_UNIT_CIRCLE_COS[i] = Math.cos(ang);
+		_UNIT_CIRCLE_SIN[i] = Math.sin(ang);
+	}
+
+	function glPackRGBA(r, g, b, a) {
+		const cr = r <= 0 ? 0 : r >= 255 ? 255 : (r | 0);
+		const cg = g <= 0 ? 0 : g >= 255 ? 255 : (g | 0);
+		const cb = b <= 0 ? 0 : b >= 255 ? 255 : (b | 0);
+		const ca = a <= 0 ? 0 : a >= 255 ? 255 : (a | 0);
+		return ((ca << 24) | (cb << 16) | (cg << 8) | cr) >>> 0;
+	}
+
+	function glPackColorAlpha(c, alphaMul = 1) {
+		const a = Math.round((c.a ?? 255) * alphaMul);
+		return glPackRGBA(c.r || 0, c.g || 0, c.b || 0, a);
+	}
+
+	function glPackRgbWithAlpha(c, alpha01) {
+		return glPackRGBA(c.r || 0, c.g || 0, c.b || 0, Math.round(255 * alpha01));
+	}
+
+	const _glArcWxs = new Float64Array(EASE_SAMPLES + 1);
+	const _glArcWys = new Float64Array(EASE_SAMPLES + 1);
+	const _glArcCum = new Float32Array(EASE_SAMPLES + 1);
+
+	function buildGlGuideArcMesh(mesh, table, stride, x0, y0, x1, y1, radius, spans) {
+		const f = nativeF32, wx = x1 - x0, wy = y1 - y0;
+		const unitPx = radius / (GAME_LINE_WIDTH * 0.5);
+		if (!(unitPx > 0) || !Number.isFinite(wx + wy + unitPx)) return false;
+		const invUnit = 1 / unitPx;
+		let count = 0, total = 0, prevX = 0, prevY = 0;
+		for (let j = 0; ; j = Math.min(j + stride, EASE_SAMPLES)) {
+			const index = j / EASE_SAMPLES, v = f(index), u = table[j];
+			const nativeU = spans.dynamic ? u : Math.max(0, Math.min(1, u));
+			const x = f(f(f(f(nativeU * spans.dx) / spans.scene) / spans.camera) * spans.zoom);
+			const y = f(f(f(f(v * spans.dy) / spans.scene) / spans.camera) * spans.zoom);
+			if (j) total = f(total + nativeSpanLength(prevX, prevY, 0, x, y, 0));
+			prevX = x; prevY = y;
+			_glArcWxs[count] = (x0 + wx * nativeU) * invUnit;
+			_glArcWys[count] = (y0 + wy * index) * invUnit;
+			_glArcCum[count] = total;
+			count++;
+			if (j === EASE_SAMPLES) break;
+		}
+		if (count < 2 || !(total > 0) || !Number.isFinite(total)) return false;
+		const sec = nativeStaticGuideSections(_glArcWxs.subarray(0, count), _glArcWys.subarray(0, count));
+		const xs = mesh.xs, ys = mesh.ys, nxs = mesh.nxs, nys = mesh.nys;
+		const edges = mesh.edges ||= [];
+		const invTotal = f(1 / total);
+		for (let i = 0; i < count; i++) {
+			xs[i] = _glArcWxs[i] * unitPx;
+			ys[i] = _glArcWys[i] * unitPx;
+			nxs[i] = sec.nxs[i] * unitPx;
+			nys[i] = sec.nys[i] * unitPx;
+			edges[i] = Math.min(1, f(_glArcCum[i] * invTotal));
+		}
+		edges[count - 1] = 1;
+		mesh.num = count;
+		return true;
+	}
+
+	function getGlStaticGuideArc(player, table, ease, stride, dx, dy, radius, input) {
+		const key = [ease, stride, dx, dy, radius, input.dx, input.dy, input.zoom]
+			.map(value => Object.is(value, -0) ? '-0' : value).join('/');
+		const cache = player._glGuideArcGeometry ||= new Map();
+		let mesh = cache.get(key);
+		if (mesh) {
+			cache.delete(key);
+			cache.set(key, mesh);
+		} else {
+			mesh = { xs: [], ys: [], nxs: [], nys: [], edges: [] };
+			if (!buildGlGuideArcMesh(mesh, table, stride, 0, 0, dx, dy, radius, input)) return null;
+			if (cache.size >= 256) cache.delete(cache.keys().next().value);
+			cache.set(key, mesh);
+		}
+		return mesh;
+	}
+
+	function buildLocalGlTriTemplate(xs, ys, nxs, nys, num) {
+		const nVerts = (num - 1) * 6 + 24;
+		const tpl = new Float32Array(nVerts * 3);
+		const vIdx = new Uint16Array(nVerts);
+		let o = 0, vi = 0;
+		const put = (x, y, v, idx) => {
+			tpl[o] = x; tpl[o + 1] = y; tpl[o + 2] = v; o += 3;
+			vIdx[vi++] = idx;
+		};
+		for (let i = 1; i < num; i++) {
+			const j = i - 1;
+			const ax = xs[j], ay = ys[j], bx = xs[i], by = ys[i];
+			const an = nxs[j], aq = nys[j], bn = nxs[i], bq = nys[i];
+			put(ax + an, ay + aq, 1, j); put(bx + bn, by + bq, 1, i); put(bx - bn, by - bq, 0, i);
+			put(ax + an, ay + aq, 1, j); put(bx - bn, by - bq, 0, i); put(ax - an, ay - aq, 0, j);
+		}
+		const addCap = (i, sign) => {
+			const x = xs[i], y = ys[i], snx = sign * nxs[i], sny = sign * nys[i];
+			const tx = sny, ty = -snx, d = Math.SQRT1_2;
+			const ax = x + snx, ay = y + sny;
+			const bx = x + (snx + tx) * d, by = y + (sny + ty) * d;
+			const cx = x + tx, cy = y + ty;
+			const fx = x + (tx - snx) * d, fy = y + (ty - sny) * d;
+			const ex = x - snx, ey = y - sny;
+			const v0 = sign > 0 ? 1 : 0, v1 = 0.5 + 0.25 * sign, v3 = 0.5 - 0.25 * sign, v4 = 1 - v0;
+			put(x, y, 0.5, i); put(ax, ay, v0, i); put(bx, by, v1, i);
+			put(x, y, 0.5, i); put(bx, by, v1, i); put(cx, cy, 0.5, i);
+			put(x, y, 0.5, i); put(cx, cy, 0.5, i); put(fx, fy, v3, i);
+			put(x, y, 0.5, i); put(fx, fy, v3, i); put(ex, ey, v4, i);
+		};
+		addCap(0, -1);
+		addCap(num - 1, 1);
+		return { tpl, vIdx, nVerts };
+	}
+
+	function createNativeSceneGL(canvas, opts = null) {
+		const attrs = {
+			alpha: false,
+			antialias: true,
+			depth: false,
+			stencil: false,
+			preserveDrawingBuffer: !!(opts && opts.preserveDrawingBuffer),
+			powerPreference: 'high-performance'
+		};
+		let gl = null, isWebGL2 = false;
+		try {
+			gl = canvas.getContext('webgl2', attrs);
+			if (gl) isWebGL2 = true;
+			else gl = canvas.getContext('webgl', attrs);
+		} catch {}
+		if (!gl) return null;
+		if (typeof window !== 'undefined' && window.__RIZ_FORCE_WEBGL !== true) {
+			if (window.__RIZ_FORCE_2D === true) return null;
+			try {
+				const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+				const rendererStr = String((dbg && gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) || gl.getParameter(gl.RENDERER) || '');
+				if (/SwiftShader|llvmpipe|Software|Basic Render/i.test(rendererStr)) return null;
+			} catch {}
+		}
+
+		const vsSrc = [
+			'attribute vec2 a_pos;',
+			'attribute vec2 a_uv;',
+			'attribute vec4 a_color;',
+			'uniform vec2 u_invHalfSize;',
+			'varying vec2 v_uv;',
+			'varying vec4 v_color;',
+			'void main() {',
+			'  gl_Position = vec4(a_pos.x * u_invHalfSize.x - 1.0, 1.0 - a_pos.y * u_invHalfSize.y, 0.0, 1.0);',
+			'  v_uv = a_uv;',
+			'  v_color = a_color;',
+			'}'
+		].join('\n');
+
+		// Fast mobile TBDR shader: ZERO discard, ZERO branches, ZERO gl_FragCoord (exact Unity Sprites/Default)
+		const fsFastSrc = [
+			'precision mediump float;',
+			'uniform sampler2D u_tex;',
+			'varying vec2 v_uv;',
+			'varying vec4 v_color;',
+			'void main() {',
+			'  vec4 t = texture2D(u_tex, v_uv);',
+			'  float s = v_color.a;',
+			'  gl_FragColor = vec4(t.rgb * v_color.rgb * s, t.a * s);',
+			'}'
+		].join('\n');
+
+		// Masked shader only used during Riztime circle transitions or rare rear Y-clip inversions
+		const fsMaskedSrc = [
+			'precision highp float;',
+			'uniform sampler2D u_tex;',
+			'uniform float u_maskMode;',
+			'uniform vec3 u_maskCircle;',
+			'uniform vec2 u_clipY;',
+			'uniform float u_canvasHeight;',
+			'varying vec2 v_uv;',
+			'varying vec4 v_color;',
+			'void main() {',
+			'  float sy = u_canvasHeight - gl_FragCoord.y;',
+			'  if (sy < u_clipY.x || sy > u_clipY.y) discard;',
+			'  vec4 t = texture2D(u_tex, v_uv);',
+			'  float s = v_color.a;',
+			'  if (u_maskMode != 0.0) {',
+			'    float d = distance(vec2(gl_FragCoord.x, sy), u_maskCircle.xy) - u_maskCircle.z;',
+			'    float cov = clamp(0.5 - d, 0.0, 1.0);',
+			'    float m = u_maskMode > 0.0 ? cov : (1.0 - cov);',
+			'    if (m <= 0.0) discard;',
+			'    s *= m;',
+			'  }',
+			'  gl_FragColor = vec4(t.rgb * v_color.rgb * s, t.a * s);',
+			'}'
+		].join('\n');
+
+		let prog = null, progMasked = null, vbo = null, texWhite = null, texLine = null;
+		const spriteTextures = new Map();
+		let lost = false;
+
+		function compileShader(type, src) {
+			const s = gl.createShader(type);
+			gl.shaderSource(s, src);
+			gl.compileShader(s);
+			if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+				gl.deleteShader(s);
+				return null;
+			}
+			return s;
+		}
+
+		const aPos = 0, aUv = 1, aColor = 2;
+		let uInvHalfFast = null, uInvHalfMasked = null, uMaskMode = null, uMaskCircle = null, uClipY = null, uCanvasHeight = null;
+		let vboCapBytes = 0;
+
+		function buildProg(vsCode, fsCode) {
+			const vs = compileShader(gl.VERTEX_SHADER, vsCode);
+			const fs = compileShader(gl.FRAGMENT_SHADER, fsCode);
+			if (!vs || !fs) return null;
+			const p = gl.createProgram();
+			gl.bindAttribLocation(p, 0, 'a_pos');
+			gl.bindAttribLocation(p, 1, 'a_uv');
+			gl.bindAttribLocation(p, 2, 'a_color');
+			gl.attachShader(p, vs);
+			gl.attachShader(p, fs);
+			gl.linkProgram(p);
+			gl.deleteShader(vs);
+			gl.deleteShader(fs);
+			if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { gl.deleteProgram(p); return null; }
+			gl.useProgram(p);
+			gl.uniform1i(gl.getUniformLocation(p, 'u_tex'), 0);
+			return p;
+		}
+
+		function initGpuResources() {
+			prog = buildProg(vsSrc, fsFastSrc);
+			progMasked = buildProg(vsSrc, fsMaskedSrc);
+			if (!prog || !progMasked) return false;
+			uInvHalfFast = gl.getUniformLocation(prog, 'u_invHalfSize');
+			uInvHalfMasked = gl.getUniformLocation(progMasked, 'u_invHalfSize');
+			uMaskMode = gl.getUniformLocation(progMasked, 'u_maskMode');
+			uMaskCircle = gl.getUniformLocation(progMasked, 'u_maskCircle');
+			uClipY = gl.getUniformLocation(progMasked, 'u_clipY');
+			uCanvasHeight = gl.getUniformLocation(progMasked, 'u_canvasHeight');
+			gl.useProgram(prog);
+
+			// Slot White: 1x1 premultiplied opaque white
+			texWhite = gl.createTexture();
+			gl.activeTexture(gl.TEXTURE0);
+			gl.bindTexture(gl.TEXTURE_2D, texWhite);
+			gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+			gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+			// Line Transverse Profile: 1x127 (sampled along v, matching apk-line-fixture.json singleMip = 1)
+			texLine = gl.createTexture();
+			gl.bindTexture(gl.TEXTURE_2D, texLine);
+			const lineBytes = new Uint8Array(127 * 4);
+			for (let i = 0; i < 127; i++) {
+				const a = GUIDE_ARC_TRANSVERSE_ALPHA[i];
+				const o = i * 4;
+				lineBytes[o] = a; lineBytes[o + 1] = a; lineBytes[o + 2] = a; lineBytes[o + 3] = a;
+			}
+			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 127, 0, gl.RGBA, gl.UNSIGNED_BYTE, lineBytes);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+			vbo = gl.createBuffer();
+			gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+			vboCapBytes = 65536 * 20;
+			gl.bufferData(gl.ARRAY_BUFFER, vboCapBytes, gl.STREAM_DRAW);
+			gl.enableVertexAttribArray(aPos);
+			gl.enableVertexAttribArray(aUv);
+			gl.enableVertexAttribArray(aColor);
+			gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 20, 0);
+			gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 20, 8);
+			gl.vertexAttribPointer(aColor, 4, gl.UNSIGNED_BYTE, true, 20, 16);
+
+			gl.disable(gl.DEPTH_TEST);
+			gl.disable(gl.CULL_FACE);
+			gl.enable(gl.BLEND);
+			gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+			return true;
+		}
+
+		if (!initGpuResources()) return null;
+
+		canvas.addEventListener?.('webglcontextlost', e => {
+			e.preventDefault();
+			lost = true;
+			spriteTextures.clear();
+		});
+		canvas.addEventListener?.('webglcontextrestored', () => {
+			lost = false;
+			spriteTextures.clear();
+			initGpuResources();
+		});
+
+		let cap = 65536;
+		let rawBuf = new ArrayBuffer(cap * 20);
+		let f32 = new Float32Array(rawBuf);
+		let u32 = new Uint32Array(rawBuf);
+		let vertCount = 0;
+
+		const runs = [];
+		let runCount = 0;
+		let curTex = null, curScissor = 0, curMaskMode = 0, curClipY0 = -1e9, curClipY1 = 1e9;
+		let outW = 1, outH = 1;
+		let scX = 0, scW = 1;
+		let maskCX = 0, maskCY = 0, maskR = 0;
+		// Active coordinate transform from local playfield/centered coords -> output canvas pixel coords:
+		// px = x * trScale + trOX, py = y * trScale + trOY
+		let trScale = 1, trOX = 0, trOY = 0;
+		// Top-left playfield rect mapping: px = rx * pfScale + pfOX, py = ry * pfScale
+		let pfScale = 1, pfOX = 0;
+
+		function ensureVerts(add) {
+			const need = vertCount + add;
+			if (need <= cap) return;
+			while (cap < need) cap *= 2;
+			rawBuf = new ArrayBuffer(cap * 20);
+			const nf32 = new Float32Array(rawBuf);
+			nf32.set(f32.subarray(0, vertCount * 5));
+			f32 = nf32;
+			u32 = new Uint32Array(rawBuf);
+		}
+
+		function selectRun(tex) {
+			const prev = runCount > 0 ? runs[runCount - 1] : null;
+			if (prev && prev.tex === tex && prev.scissor === curScissor &&
+				prev.maskMode === curMaskMode && prev.clipY0 === curClipY0 && prev.clipY1 === curClipY1 &&
+				prev.start + prev.count === vertCount) {
+				return prev;
+			}
+			let r = runs[runCount];
+			if (!r) r = runs[runCount] = { tex: null, scissor: 0, maskMode: 0, clipY0: 0, clipY1: 0, start: 0, count: 0 };
+			r.tex = tex;
+			r.scissor = curScissor;
+			r.maskMode = curMaskMode;
+			r.clipY0 = curClipY0;
+			r.clipY1 = curClipY1;
+			r.start = vertCount;
+			r.count = 0;
+			runCount++;
+			return r;
+		}
+
+		function getSpriteTex(img, keyHint, useMipmap = true, cropW = 0, cropH = 0) {
+			if (!img) return null;
+			const key = keyHint || img;
+			let entry = spriteTextures.get(key);
+			if (entry) return entry;
+			const w = cropW || img.naturalWidth || img.width;
+			const h = cropH || img.naturalHeight || img.height;
+			if (!(w > 0 && h > 0)) return null;
+			let uploadSource = img;
+			let tmpCanvas = null;
+			if (cropW > 0 && cropH > 0) {
+				tmpCanvas = document.createElement('canvas');
+				tmpCanvas.width = cropW;
+				tmpCanvas.height = cropH;
+				const cctx = tmpCanvas.getContext('2d');
+				cctx.drawImage(img, 0, 0, cropW, cropH, 0, 0, cropW, cropH);
+				uploadSource = tmpCanvas;
+			}
+			const tex = gl.createTexture();
+			gl.activeTexture(gl.TEXTURE0);
+			gl.bindTexture(gl.TEXTURE_2D, tex);
+			gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+			try {
+				gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
+			} catch {
+				gl.deleteTexture(tex);
+				if (tmpCanvas) tmpCanvas.width = tmpCanvas.height = 0;
+				return null;
+			}
+			if (tmpCanvas) tmpCanvas.width = tmpCanvas.height = 0;
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+			const isPot = (w & (w - 1)) === 0 && (h & (h - 1)) === 0;
+			if (useMipmap && (isWebGL2 || isPot)) {
+				if (isWebGL2 && typeof key === 'string' && key.startsWith('hitfx_')) {
+					gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 1);
+				}
+				gl.generateMipmap(gl.TEXTURE_2D);
+				gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+			} else {
+				gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+			}
+			gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+			entry = { tex, w, h };
+			spriteTextures.set(key, entry);
+			return entry;
+		}
+
+		// Centered-coordinate quad (using trScale, trOX, trOY)
+		function emitQuadCentered(tex, x0, y0, x1, y1, u0, v0, u1, v1, rgba) {
+			ensureVerts(6);
+			const r = selectRun(tex);
+			const px0 = x0 * trScale + trOX, py0 = y0 * trScale + trOY;
+			const px1 = x1 * trScale + trOX, py1 = y1 * trScale + trOY;
+			let o = vertCount * 5;
+			f32[o]=px0; f32[o+1]=py0; f32[o+2]=u0; f32[o+3]=v0; u32[o+4]=rgba;
+			f32[o+5]=px1; f32[o+6]=py0; f32[o+7]=u1; f32[o+8]=v0; u32[o+9]=rgba;
+			f32[o+10]=px1; f32[o+11]=py1; f32[o+12]=u1; f32[o+13]=v1; u32[o+14]=rgba;
+			f32[o+15]=px0; f32[o+16]=py0; f32[o+17]=u0; f32[o+18]=v0; u32[o+19]=rgba;
+			f32[o+20]=px1; f32[o+21]=py1; f32[o+22]=u1; f32[o+23]=v1; u32[o+24]=rgba;
+			f32[o+25]=px0; f32[o+26]=py1; f32[o+27]=u0; f32[o+28]=v1; u32[o+29]=rgba;
+			vertCount += 6;
+			r.count += 6;
+		}
+
+		// Top-left playfield-coordinate quad (using pfScale, pfOX) with arbitrary 4-corner UVs & top/bottom colors
+		function emitQuadTopLeftUV(tex, rx0, ry0, rx1, ry1, ua, va, ub, vb, uc, vc, ud, vd, rgbaTop, rgbaBot) {
+			ensureVerts(6);
+			const r = selectRun(tex);
+			const px0 = rx0 * pfScale + pfOX, py0 = ry0 * pfScale;
+			const px1 = rx1 * pfScale + pfOX, py1 = ry1 * pfScale;
+			let o = vertCount * 5;
+			f32[o]=px0; f32[o+1]=py0; f32[o+2]=ua; f32[o+3]=va; u32[o+4]=rgbaTop;
+			f32[o+5]=px1; f32[o+6]=py0; f32[o+7]=ub; f32[o+8]=vb; u32[o+9]=rgbaTop;
+			f32[o+10]=px1; f32[o+11]=py1; f32[o+12]=uc; f32[o+13]=vc; u32[o+14]=rgbaBot;
+			f32[o+15]=px0; f32[o+16]=py0; f32[o+17]=ua; f32[o+18]=va; u32[o+19]=rgbaTop;
+			f32[o+20]=px1; f32[o+21]=py1; f32[o+22]=uc; f32[o+23]=vc; u32[o+24]=rgbaBot;
+			f32[o+25]=px0; f32[o+26]=py1; f32[o+27]=ud; f32[o+28]=vd; u32[o+29]=rgbaBot;
+			vertCount += 6;
+			r.count += 6;
+		}
+
+		// Screen-pixel fullscreen/arbitrary rect
+		function emitScreenRect(x0, y0, x1, y1, rgba) {
+			ensureVerts(6);
+			const r = selectRun(texWhite);
+			let o = vertCount * 5;
+			f32[o]=x0; f32[o+1]=y0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba;
+			f32[o+5]=x1; f32[o+6]=y0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgba;
+			f32[o+10]=x1; f32[o+11]=y1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgba;
+			f32[o+15]=x0; f32[o+16]=y0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgba;
+			f32[o+20]=x1; f32[o+21]=y1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=rgba;
+			f32[o+25]=x0; f32[o+26]=y1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgba;
+			vertCount += 6;
+			r.count += 6;
+		}
+		
+
+		function emitDiskCentered(cx, cy, radius, rgba) {
+			if (!(radius > 0)) return;
+			ensureVerts(24 * 3);
+			const r = selectRun(texWhite);
+			const pcx = cx * trScale + trOX, pcy = cy * trScale + trOY, pr = radius * trScale;
+			let o = vertCount * 5;
+			for (let i = 0; i < 24; i++) {
+				const x0 = pcx + _UNIT_CIRCLE_COS[i] * pr, y0 = pcy + _UNIT_CIRCLE_SIN[i] * pr;
+				const x1 = pcx + _UNIT_CIRCLE_COS[i + 1] * pr, y1 = pcy + _UNIT_CIRCLE_SIN[i + 1] * pr;
+				f32[o]=pcx; f32[o+1]=pcy; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba;
+				f32[o+5]=x0; f32[o+6]=y0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgba;
+				f32[o+10]=x1; f32[o+11]=y1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgba;
+				o += 15;
+			}
+			vertCount += 72;
+			r.count += 72;
+		}
+
+		function emitRingStrokeCentered(cx, cy, radius, lineW, rgba) {
+			if (!(radius > 0 && lineW > 0)) return;
+			ensureVerts(24 * 6);
+			const r = selectRun(texWhite);
+			const pcx = cx * trScale + trOX, pcy = cy * trScale + trOY;
+			const rIn = Math.max(0, (radius - lineW * 0.5) * trScale), rOut = (radius + lineW * 0.5) * trScale;
+			let o = vertCount * 5;
+			for (let i = 0; i < 24; i++) {
+				const c0 = _UNIT_CIRCLE_COS[i], s0 = _UNIT_CIRCLE_SIN[i];
+				const c1 = _UNIT_CIRCLE_COS[i + 1], s1 = _UNIT_CIRCLE_SIN[i + 1];
+				const ix0 = pcx + c0 * rIn, iy0 = pcy + s0 * rIn, ox0 = pcx + c0 * rOut, oy0 = pcy + s0 * rOut;
+				const ix1 = pcx + c1 * rIn, iy1 = pcy + s1 * rIn, ox1 = pcx + c1 * rOut, oy1 = pcy + s1 * rOut;
+				f32[o]=ix0; f32[o+1]=iy0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba;
+				f32[o+5]=ox0; f32[o+6]=oy0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgba;
+				f32[o+10]=ox1; f32[o+11]=oy1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgba;
+				f32[o+15]=ix0; f32[o+16]=iy0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgba;
+				f32[o+20]=ox1; f32[o+21]=oy1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=rgba;
+				f32[o+25]=ix1; f32[o+26]=iy1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgba;
+				o += 30;
+			}
+			vertCount += 144;
+			r.count += 144;
+		}
+
+		// LineRenderer primitives (using texLine, where u=0.5, v=transverse 0..1)
+		function pushLineCap(r, px, py, pnx, pny, sign, rgba) {
+			const snx = sign * pnx, sny = sign * pny;
+			const tx = sny, ty = -snx, d = Math.SQRT1_2;
+			const ax = px + snx, ay = py + sny;
+			const bx = px + (snx + tx) * d, by = py + (sny + ty) * d;
+			const cx = px + tx, cy = py + ty;
+			const fx = px + (tx - snx) * d, fy = py + (ty - sny) * d;
+			const ex = px - snx, ey = py - sny;
+			const v0 = sign > 0 ? 1 : 0, v1 = 0.5 + 0.25 * sign, v3 = 0.5 - 0.25 * sign, v4 = 1 - v0;
+			let o = vertCount * 5;
+			f32[o]=px; f32[o+1]=py; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba;
+			f32[o+5]=ax; f32[o+6]=ay; f32[o+7]=0.5; f32[o+8]=v0; u32[o+9]=rgba;
+			f32[o+10]=bx; f32[o+11]=by; f32[o+12]=0.5; f32[o+13]=v1; u32[o+14]=rgba;
+			f32[o+15]=px; f32[o+16]=py; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgba;
+			f32[o+20]=bx; f32[o+21]=by; f32[o+22]=0.5; f32[o+23]=v1; u32[o+24]=rgba;
+			f32[o+25]=cx; f32[o+26]=cy; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgba;
+			f32[o+30]=px; f32[o+31]=py; f32[o+32]=0.5; f32[o+33]=0.5; u32[o+34]=rgba;
+			f32[o+35]=cx; f32[o+36]=cy; f32[o+37]=0.5; f32[o+38]=0.5; u32[o+39]=rgba;
+			f32[o+40]=fx; f32[o+41]=fy; f32[o+42]=0.5; f32[o+43]=v3; u32[o+44]=rgba;
+			f32[o+45]=px; f32[o+46]=py; f32[o+47]=0.5; f32[o+48]=0.5; u32[o+49]=rgba;
+			f32[o+50]=fx; f32[o+51]=fy; f32[o+52]=0.5; f32[o+53]=v3; u32[o+54]=rgba;
+			f32[o+55]=ex; f32[o+56]=ey; f32[o+57]=0.5; f32[o+58]=v4; u32[o+59]=rgba;
+			vertCount += 12;
+			r.count += 12;
+		}
+
+		function emitLineDot(x, y, radius, color, fadeAlpha = 1) {
+			if (!(radius > 0) || !Number.isFinite(x + y + radius)) return;
+			ensureVerts(24);
+			const r = selectRun(texLine);
+			const rgba = glPackColorAlpha(color, fadeAlpha);
+			const px = x * trScale + trOX, py = y * trScale + trOY, pr = radius * trScale;
+			pushLineCap(r, px, py, 0, pr, -1, rgba);
+			pushLineCap(r, px, py, 0, pr, 1, rgba);
+		}
+
+		function emitLineStraight(x1, y1, x2, y2, radius, c1, c2, fadeAlpha = 1) {
+			const dx = x2 - x1, dy = y2 - y1;
+			const len = Math.hypot(dx, dy);
+			if (!(len > 0) || !Number.isFinite(len + radius)) return;
+			ensureVerts(30);
+			const r = selectRun(texLine);
+			const pnx = (-dy / len) * radius * trScale, pny = (dx / len) * radius * trScale;
+			const px1 = x1 * trScale + trOX, py1 = y1 * trScale + trOY;
+			const px2 = x2 * trScale + trOX, py2 = y2 * trScale + trOY;
+			const rgba1 = glPackColorAlpha(c1, fadeAlpha);
+			const rgba2 = c1 === c2 ? rgba1 : glPackColorAlpha(c2, fadeAlpha);
+			const ax0 = px1 + pnx, ay0 = py1 + pny, ax1 = px1 - pnx, ay1 = py1 - pny;
+			const bx0 = px2 + pnx, by0 = py2 + pny, bx1 = px2 - pnx, by1 = py2 - pny;
+			let o = vertCount * 5;
+			f32[o]=ax0; f32[o+1]=ay0; f32[o+2]=0.5; f32[o+3]=1; u32[o+4]=rgba1;
+			f32[o+5]=bx0; f32[o+6]=by0; f32[o+7]=0.5; f32[o+8]=1; u32[o+9]=rgba2;
+			f32[o+10]=bx1; f32[o+11]=by1; f32[o+12]=0.5; f32[o+13]=0; u32[o+14]=rgba2;
+			f32[o+15]=ax0; f32[o+16]=ay0; f32[o+17]=0.5; f32[o+18]=1; u32[o+19]=rgba1;
+			f32[o+20]=bx1; f32[o+21]=by1; f32[o+22]=0.5; f32[o+23]=0; u32[o+24]=rgba2;
+			f32[o+25]=ax1; f32[o+26]=ay1; f32[o+27]=0.5; f32[o+28]=0; u32[o+29]=rgba1;
+			vertCount += 6;
+			r.count += 6;
+			pushLineCap(r, px1, py1, pnx, pny, -1, rgba1);
+			pushLineCap(r, px2, py2, pnx, pny, 1, rgba2);
+		}
+
+		function emitLineTemplate(tpl, nVerts, ox, oy, rgba) {
+			ensureVerts(nVerts);
+			const r = selectRun(texLine);
+			const s = trScale, pox = ox * s + trOX, poy = oy * s + trOY;
+			let out = vertCount * 5;
+			for (let k = 0, tOff = 0; k < nVerts; k++, tOff += 3, out += 5) {
+				f32[out] = tpl[tOff] * s + pox;
+				f32[out + 1] = tpl[tOff + 1] * s + poy;
+				f32[out + 2] = 0.5;
+				f32[out + 3] = tpl[tOff + 2];
+				u32[out + 4] = rgba;
+			}
+			vertCount += nVerts;
+			r.count += nVerts;
+		}
+
+		function emitLineArcMesh(mesh, ox, oy, color0, color1, isStatic, fadeAlpha = 1) {
+			const { xs, ys, nxs, nys, edges, num } = mesh;
+			if (!(num >= 2)) return;
+			const uniform = color0.r === color1.r && color0.g === color1.g && color0.b === color1.b && color0.a === color1.a;
+			if (isStatic) {
+				let cached = mesh._glTemplate;
+				if (!cached) cached = mesh._glTemplate = buildLocalGlTriTemplate(xs, ys, nxs, nys, num);
+				if (uniform) {
+					emitLineTemplate(cached.tpl, cached.nVerts, ox, oy, glPackColorAlpha(color0, fadeAlpha));
+					return;
+				}
+				const { tpl, vIdx, nVerts } = cached;
+				const colSig = fadeAlpha + '|' + color0.r + ',' + color0.g + ',' + color0.b + ',' + color0.a + '|' + color1.r + ',' + color1.g + ',' + color1.b + ',' + color1.a;
+				let cols = mesh._glColU32;
+				if (!cols || mesh._glColSig !== colSig) {
+					cols = mesh._glColU32 = new Uint32Array(num);
+					const r0 = color0.r, g0 = color0.g, b0 = color0.b, a0 = color0.a;
+					const dr = color1.r - r0, dg = color1.g - g0, db = color1.b - b0, da = color1.a - a0;
+					for (let i = 0; i < num; i++) {
+						const p = edges[i];
+						cols[i] = glPackRGBA(
+							Math.round(r0 + dr * p),
+							Math.round(g0 + dg * p),
+							Math.round(b0 + db * p),
+							Math.round((a0 + da * p) * fadeAlpha)
+						);
+					}
+					mesh._glColSig = colSig;
+				}
+				ensureVerts(nVerts);
+				const r = selectRun(texLine);
+				const s = trScale, pox = ox * s + trOX, poy = oy * s + trOY;
+				let out = vertCount * 5;
+				for (let k = 0, tOff = 0; k < nVerts; k++, tOff += 3, out += 5) {
+					f32[out] = tpl[tOff] * s + pox;
+					f32[out + 1] = tpl[tOff + 1] * s + poy;
+					f32[out + 2] = 0.5;
+					f32[out + 3] = tpl[tOff + 2];
+					u32[out + 4] = cols[vIdx[k]];
+				}
+				vertCount += nVerts;
+				r.count += nVerts;
+				return;
+			}
+
+			const nVerts = (num - 1) * 6 + 24;
+			ensureVerts(nVerts);
+			const r = selectRun(texLine);
+			let cols = _glDynColU32;
+			if (cols.length < num) cols = new Uint32Array(num * 2);
+			if (uniform) {
+				cols.fill(glPackColorAlpha(color0, fadeAlpha), 0, num);
+			} else {
+				const r0 = color0.r, g0 = color0.g, b0 = color0.b, a0 = color0.a;
+				const dr = color1.r - r0, dg = color1.g - g0, db = color1.b - b0, da = color1.a - a0;
+				for (let i = 0; i < num; i++) {
+					const p = edges ? edges[i] : (i / (num - 1));
+					cols[i] = glPackRGBA(
+						Math.round(r0 + dr * p),
+						Math.round(g0 + dg * p),
+						Math.round(b0 + db * p),
+						Math.round((a0 + da * p) * fadeAlpha)
+					);
+				}
+			}
+			const s = trScale, pox = ox * s + trOX, poy = oy * s + trOY;
+			let o = vertCount * 5;
+			for (let i = 1; i < num; i++) {
+				const j = i - 1;
+				const ax = xs[j] * s + pox, ay = ys[j] * s + poy;
+				const bx = xs[i] * s + pox, by = ys[i] * s + poy;
+				const an = nxs[j] * s, aq = nys[j] * s, bn = nxs[i] * s, bq = nys[i] * s;
+				const cj = cols[j], ci = cols[i];
+				f32[o]=ax+an; f32[o+1]=ay+aq; f32[o+2]=0.5; f32[o+3]=1; u32[o+4]=cj;
+				f32[o+5]=bx+bn; f32[o+6]=by+bq; f32[o+7]=0.5; f32[o+8]=1; u32[o+9]=ci;
+				f32[o+10]=bx-bn; f32[o+11]=by-bq; f32[o+12]=0.5; f32[o+13]=0; u32[o+14]=ci;
+				f32[o+15]=ax+an; f32[o+16]=ay+aq; f32[o+17]=0.5; f32[o+18]=1; u32[o+19]=cj;
+				f32[o+20]=bx-bn; f32[o+21]=by-bq; f32[o+22]=0.5; f32[o+23]=0; u32[o+24]=ci;
+				f32[o+25]=ax-an; f32[o+26]=ay-aq; f32[o+27]=0.5; f32[o+28]=0; u32[o+29]=cj;
+				o += 30;
+			}
+			vertCount += (num - 1) * 6;
+			r.count += (num - 1) * 6;
+			pushLineCap(r, xs[0] * s + pox, ys[0] * s + poy, nxs[0] * s, nys[0] * s, -1, cols[0]);
+			pushLineCap(r, xs[num - 1] * s + pox, ys[num - 1] * s + poy, nxs[num - 1] * s, nys[num - 1] * s, 1, cols[num - 1]);
+		}
+
+		// Minimal 2D-compatible stub for external setRatio / translate calls on player.ctx
+		let stubMat = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+		const stubStack = [];
+		const ctxStub = {
+			canvas,
+			globalAlpha: 1,
+			globalCompositeOperation: 'source-over',
+			fillStyle: '#000',
+			strokeStyle: '#000',
+			lineWidth: 1,
+			imageSmoothingEnabled: true,
+			save() { stubStack.push({ ...stubMat }); },
+			restore() { if (stubStack.length) stubMat = stubStack.pop(); },
+			setTransform(a, b, c, d, e, f) { stubMat = { a, b, c, d, e, f }; },
+			translate(x, y) { stubMat.e += stubMat.a * x + stubMat.c * y; stubMat.f += stubMat.b * x + stubMat.d * y; },
+			scale(x, y) { stubMat.a *= x; stubMat.b *= x; stubMat.c *= y; stubMat.d *= y; },
+			rotate() {},
+			getTransform() { return { ...stubMat }; },
+			clearRect() {},
+			fillRect() {},
+			beginPath() {},
+			arc() {},
+			rect() {},
+			clip() {},
+			fill() {},
+			stroke() {},
+			closePath() {},
+			moveTo() {},
+			lineTo() {},
+			drawImage() {}
+		};
+
+		const api = {
+			canvas, gl, ctxStub,
+			get texWhite() { return texWhite; },
+			get texLine() { return texLine; },
+			isLost() { return lost || !!gl.isContextLost?.(); },
+			beginFrame(w, h, bgClearColor) {
+				outW = w; outH = h;
+				vertCount = 0;
+				runCount = 0;
+				curScissor = 0;
+				curMaskMode = 0;
+				curClipY0 = -1e9;
+				curClipY1 = 1e9;
+				gl.disable(gl.SCISSOR_TEST);
+				gl.viewport(0, 0, w, h);
+				gl.clearColor(bgClearColor.r / 255, bgClearColor.g / 255, bgClearColor.b / 255, 1);
+				gl.clear(gl.COLOR_BUFFER_BIT);
+			},
+			setPlayfieldTransform(scaleR, gameLeftX, centeredOriginX, centeredOriginY, scissorOn, scissorX, scissorW) {
+				pfScale = scaleR;
+				pfOX = gameLeftX;
+				trScale = scaleR;
+				trOX = centeredOriginX;
+				trOY = centeredOriginY;
+				curScissor = scissorOn ? 1 : 0;
+				if (scissorOn) { scX = scissorX; scW = scissorW; }
+			},
+			setScissor(on) { curScissor = on ? 1 : 0; },
+			setMaskCircle(cx, cy, r) { maskCX = cx; maskCY = cy; maskR = r; },
+			setMaskMode(mode) { curMaskMode = mode; },
+			getMaskMode() { return curMaskMode; },
+			setClipY(y0, y1) { curClipY0 = y0; curClipY1 = y1; },
+			clearClipY() { curClipY0 = -1e9; curClipY1 = 1e9; },
+			getSpriteTex,
+			emitScreenRect,
+			emitQuadCentered,
+			emitQuadTopLeftUV,
+			emitDiskCentered,
+			emitRingStrokeCentered,
+			emitLineDot,
+			emitLineStraight,
+			emitLineTemplate,
+			emitLineArcMesh,
+			endFrame() {
+				if (vertCount <= 0 || runCount <= 0) return;
+				gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+				const neededBytes = f32.byteLength;
+				if (neededBytes > vboCapBytes) {
+					gl.bufferData(gl.ARRAY_BUFFER, neededBytes, gl.STREAM_DRAW);
+					vboCapBytes = neededBytes;
+					gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 20, 0);
+					gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 20, 8);
+					gl.vertexAttribPointer(aColor, 4, gl.UNSIGNED_BYTE, true, 20, 16);
+				}
+				gl.bufferSubData(gl.ARRAY_BUFFER, 0, f32.subarray(0, vertCount * 5));
+				gl.viewport(0, 0, outW, outH);
+				gl.activeTexture(gl.TEXTURE0);
+
+				const invW = 2 / outW, invH = 2 / outH;
+				let activeProg = null, maskedInited = false;
+				let lastTex = null, lastScissor = -1, lastMask = 999, lastY0 = NaN, lastY1 = NaN;
+				for (let i = 0; i < runCount; i++) {
+					const r = runs[i];
+					if (r.count <= 0) continue;
+					const needsMask = r.maskMode !== 0 || r.clipY0 > -1e8 || r.clipY1 < 1e8;
+					const wantProg = needsMask ? progMasked : prog;
+					if (wantProg !== activeProg) {
+						activeProg = wantProg;
+						gl.useProgram(activeProg);
+						if (needsMask) {
+							if (!maskedInited) {
+								maskedInited = true;
+								gl.uniform2f(uInvHalfMasked, invW, invH);
+								gl.uniform1f(uCanvasHeight, outH);
+								gl.uniform3f(uMaskCircle, maskCX, maskCY, maskR);
+							}
+							lastMask = 999; lastY0 = NaN; lastY1 = NaN;
+						} else {
+							gl.uniform2f(uInvHalfFast, invW, invH);
+						}
+					}
+					if (r.scissor !== lastScissor) {
+						lastScissor = r.scissor;
+						if (r.scissor) {
+							gl.enable(gl.SCISSOR_TEST);
+							gl.scissor(scX, 0, scW, outH);
+						} else {
+							gl.disable(gl.SCISSOR_TEST);
+						}
+					}
+					if (r.tex !== lastTex) {
+						lastTex = r.tex;
+						gl.bindTexture(gl.TEXTURE_2D, r.tex);
+					}
+					if (needsMask) {
+						if (r.maskMode !== lastMask) {
+							lastMask = r.maskMode;
+							gl.uniform1f(uMaskMode, r.maskMode);
+						}
+						if (r.clipY0 !== lastY0 || r.clipY1 !== lastY1) {
+							lastY0 = r.clipY0; lastY1 = r.clipY1;
+							gl.uniform2f(uClipY, r.clipY0, r.clipY1);
+						}
+					}
+					gl.drawArrays(gl.TRIANGLES, r.start, r.count);
+				}
+				if (lastScissor === 1) gl.disable(gl.SCISSOR_TEST);
+			},
+			releaseSpriteTextures() {
+				if (!lost && !gl.isContextLost?.()) {
+					for (const entry of spriteTextures.values()) {
+						if (entry?.tex) gl.deleteTexture(entry.tex);
+					}
+				}
+				spriteTextures.clear();
+			},
+			destroy() {
+				_glActiveInstances.delete(api);
+				if (!lost && !gl.isContextLost?.()) {
+					for (const entry of spriteTextures.values()) {
+						if (entry?.tex) gl.deleteTexture(entry.tex);
+					}
+					if (texWhite) gl.deleteTexture(texWhite);
+					if (texLine) gl.deleteTexture(texLine);
+					if (vbo) gl.deleteBuffer(vbo);
+					if (prog) gl.deleteProgram(prog);
+					if (progMasked) gl.deleteProgram(progMasked);
+					try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch {}
+				}
+				spriteTextures.clear();
+				lost = true;
+			}
+		};
+		_glActiveInstances.add(api);
+		return api;
+	}
+
 	function guideArcFeather(v) {
 		const k = v * 127 - .5;
 		if (k >= 14 && k <= 111) return 1;
@@ -884,10 +1711,20 @@
 		const screenTop=tr.d===1?0:-canvas.height, screenBottom=tr.d===1?canvas.height:0;
 		const {xs, ys, nxs, nys, edges, num} = mesh;
 		const last = num - 1, pad = mesh.radius + 1;
-		let l = Infinity, r = -Infinity, t = Infinity, b = -Infinity;
-		for (let i = 0; i < num; i++) {
-			l = Math.min(l, xs[i] - Math.abs(nxs[i])); r = Math.max(r, xs[i] + Math.abs(nxs[i]));
-			t = Math.min(t, ys[i] - Math.abs(nys[i])); b = Math.max(b, ys[i] + Math.abs(nys[i]));
+		let l, r, t, b;
+		if (cacheKey && mesh._localBounds) {
+			const lb = mesh._localBounds;
+			l = lb[0]; r = lb[1]; t = lb[2]; b = lb[3];
+		} else {
+			l = Infinity; r = -Infinity; t = Infinity; b = -Infinity;
+			for (let i = 0; i < num; i++) {
+				const anx = Math.abs(nxs[i]), any = Math.abs(nys[i]);
+				if (xs[i] - anx < l) l = xs[i] - anx;
+				if (xs[i] + anx > r) r = xs[i] + anx;
+				if (ys[i] - any < t) t = ys[i] - any;
+				if (ys[i] + any > b) b = ys[i] + any;
+			}
+			if (cacheKey) mesh._localBounds = [l, r, t, b];
 		}
 		if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(b)) return false;
 		const tileBase = cacheKey;
@@ -904,68 +1741,96 @@
 		if (!(w > 0 && h > 0)) return true;
 		tiled ||= needsTile(w,h);
 		const layer = cacheKey ? document.createElement('canvas') : null;
-		const rgb = [color0.r, color0.g, color0.b, color0.a];
-		const delta = [color1.r-rgb[0], color1.g-rgb[1], color1.b-rgb[2], color1.a-rgb[3]];
+		const colorSig = tileBase ? (color0.r + ',' + color0.g + ',' + color0.b + ',' + color0.a + '|' + color1.r + ',' + color1.g + ',' + color1.b + ',' + color1.a) : null;
 		const colors = mesh.vertexColors ||= [];
-		for (let i = 0; i < num; i++) {
-			const p = edges[i], j = i * 4;
-			for (let k = 0; k < 4; k++) colors[j+k] = Math.round(rgb[k] + delta[k] * p);
+		if (!colorSig || mesh._colorSig !== colorSig) {
+			const r0 = color0.r, g0 = color0.g, b0 = color0.b, a0 = color0.a;
+			const dr = color1.r - r0, dg = color1.g - g0, db = color1.b - b0, da = color1.a - a0;
+			for (let i = 0; i < num; i++) {
+				const p = edges[i], j = i * 4;
+				colors[j] = Math.round(r0 + dr * p);
+				colors[j+1] = Math.round(g0 + dg * p);
+				colors[j+2] = Math.round(b0 + db * p);
+				colors[j+3] = Math.round(a0 + da * p);
+			}
+			if (colorSig) mesh._colorSig = colorSig;
 		}
 
-		const list = mesh.arcTriangles ||= [];
-		list.length = 0;
-		function triangle(...v) { list.push(v); }
-		for (let i = 1; i < num; i++) {
-			const j=i-1, ax=xs[j], ay=ys[j], bx=xs[i], by=ys[i], an=nxs[j], aq=nys[j], bn=nxs[i], bq=nys[i];
-			triangle(ax+an,ay+aq,j,bx+bn,by+bq,i,bx-bn,by-bq,i,1,1,0);
-			triangle(ax+an,ay+aq,j,bx-bn,by-bq,i,ax-an,ay-aq,j,1,0,0);
+		const neededFloats = ((num - 1) * 2 + 8) * 12;
+		let triBuf = mesh.arcTriBuf;
+		let triLen = mesh._triBuiltLen || 0;
+		if (!tileBase || !triBuf || !triLen) {
+			if (!triBuf || triBuf.length < neededFloats) {
+				triBuf = mesh.arcTriBuf = new Float64Array(tileBase ? neededFloats : Math.max(neededFloats, 256 * 12));
+				if (!tileBase && this?.guideArcMesh) this.guideArcMesh.arcTriBuf = triBuf;
+			}
+			triLen = 0;
+			const triangle = (x0,y0,i0,x1,y1,i1,x2,y2,i2,va,vb,vc) => {
+				triBuf[triLen]=x0; triBuf[triLen+1]=y0; triBuf[triLen+2]=i0;
+				triBuf[triLen+3]=x1; triBuf[triLen+4]=y1; triBuf[triLen+5]=i1;
+				triBuf[triLen+6]=x2; triBuf[triLen+7]=y2; triBuf[triLen+8]=i2;
+				triBuf[triLen+9]=va; triBuf[triLen+10]=vb; triBuf[triLen+11]=vc;
+				triLen += 12;
+			};
+			for (let i = 1; i < num; i++) {
+				const j=i-1, ax=xs[j], ay=ys[j], bx=xs[i], by=ys[i], an=nxs[j], aq=nys[j], bn=nxs[i], bq=nys[i];
+				triangle(ax+an,ay+aq,j,bx+bn,by+bq,i,bx-bn,by-bq,i,1,1,0);
+				triangle(ax+an,ay+aq,j,bx-bn,by-bq,i,ax-an,ay-aq,j,1,0,0);
+			}
+			const cap = (i, sign) => {
+				const x=xs[i], y=ys[i], nx=sign*nxs[i], ny=sign*nys[i], tx2=ny, ty2=-nx, d=Math.SQRT1_2;
+				const ax=x+nx, ay=y+ny, bx=x+(nx+tx2)*d, by=y+(ny+ty2)*d;
+				const cx=x+tx2, cy=y+ty2, fx=x+(tx2-nx)*d, fy=y+(ty2-ny)*d;
+				const v0=sign>0?1:0, v1=.5+.25*sign, v3=.5-.25*sign, v4=1-v0;
+				triangle(x,y,i,ax,ay,i,bx,by,i,.5,v0,v1);
+				triangle(x,y,i,bx,by,i,cx,cy,i,.5,v1,.5);
+				triangle(x,y,i,cx,cy,i,fx,fy,i,.5,.5,v3);
+				triangle(x,y,i,fx,fy,i,x-nx,y-ny,i,.5,v3,v4);
+			};
+			cap(0,-1); cap(last,1);
+			if (tileBase) mesh._triBuiltLen = triLen;
 		}
-		function cap(i, sign) {
-			const x=xs[i], y=ys[i], nx=sign*nxs[i], ny=sign*nys[i], tx=ny, ty=-nx, d=Math.SQRT1_2;
-			const ax=x+nx, ay=y+ny, bx=x+(nx+tx)*d, by=y+(ny+ty)*d;
-			const cx=x+tx, cy=y+ty, fx=x+(tx-nx)*d, fy=y+(ty-ny)*d;
-			// 原版线帽是中心扇形，边缘 UV 按步编号；沿用现有线身 V 方向避免接缝断层。
-			const v0=sign>0?1:0, v1=.5+.25*sign, v3=.5-.25*sign, v4=1-v0;
-			triangle(x,y,i,ax,ay,i,bx,by,i,.5,v0,v1);
-			triangle(x,y,i,bx,by,i,cx,cy,i,.5,v1,.5);
-			triangle(x,y,i,cx,cy,i,fx,fy,i,.5,.5,v3);
-			triangle(x,y,i,fx,fy,i,x-nx,y-ny,i,.5,v3,v4);
-		}
-		cap(0,-1); cap(last,1);
 		if (tiled) {
-			// 按目标像素网格分块。相邻块之间不重叠也不插值；只有触及块的三角形参与。
 			const step=GUIDE_ARC_TILE_EDGE;
 			const canCrop=compactTiles && ctx.globalCompositeOperation==='source-over' &&
 				(ctx.filter===undefined || ctx.filter==='none') &&
 				(ctx.shadowColor===undefined || ctx.shadowColor==='rgba(0, 0, 0, 0)');
+			const cols = Math.ceil(w / step);
+			const colBins = paintGuideArc._colBins ||= [];
+			while (colBins.length < cols) colBins.push([]);
 			for(let py=t;py<b;py+=step) {
-				const th=Math.min(step,b-py), bins=new Map();
-				for(const tri of list) {
-					const extent=guideArcTileExtent(tri,ty,py,py+th);
+				const th=Math.min(step,b-py);
+				for (let c = 0; c < cols; c++) colBins[c].length = 0;
+				let anyBin = false;
+				for(let ti=0;ti<triLen;ti+=12) {
+					const extent=guideArcTileExtent(triBuf,ti,ty,py,py+th);
 					if (!extent) continue;
 					const start=Math.max(0,Math.floor((extent[0]+tx-l-1)/step));
-					const end=Math.min(Math.ceil(w/step)-1,Math.floor((extent[1]+tx-l+1)/step));
+					const end=Math.min(cols-1,Math.floor((extent[1]+tx-l+1)/step));
 					for(let k=start;k<=end;k++){
-						let slot=bins.get(k); if(!slot) bins.set(k,slot=[]);
-						slot.push(tri);
+						colBins[k].push(ti);
+						anyBin = true;
 					}
 				}
-				for(const [k,tris] of bins) {
+				if (!anyBin) continue;
+				for(let k=0;k<cols;k++) {
+					const triIndices = colBins[k];
+					if (!triIndices.length) continue;
 					const px=l+k*step, tw=Math.min(step,r-px);
-					// 同形状、同像素相位才复用。连续平移的子像素变化不会误用旧色块。
 					const x=px-tx+ox,y=py-ty+oy;
 					const pack=tileBase && canCrop &&
 						x*tr.a+tr.e===px*tr.a && y*tr.d+tr.f===py*tr.d ? {x,y,tr,px,py} : null;
-					const key=tileBase && `${tileBase}|${tx-px}/${ty-py}/${tw}/${th}`;
+					const dtx = tx - px, dty = ty - py;
+					const reusablePhase = tileBase && ((dtx * 4) === Math.floor(dtx * 4) && (dty * 4) === Math.floor(dty * 4));
+					const key = reusablePhase ? (tileBase + '|' + dtx + '/' + dty + '/' + tw + '/' + th) : null;
 					let tile;
 					if(key && guideArcTileCache.has(key)) {
 						tile=guideArcTileCache.get(key);
 						guideArcTileCache.delete(key); guideArcTileCache.set(key,tile);
 					} else {
 						const stored=key ? document.createElement('canvas') : null;
-						tile=rasterize(tris,colors,tx-px,ty-py,tw,th,stored,true,pack,canCrop);
+						tile=rasterize(triBuf,triIndices,colors,dtx,dty,tw,th,stored,true,key?pack:null,canCrop);
 						if(tile===false)return false;
-						// 共享临时画布不存入缓存；空白块只占一个元数据项。
 						if(key)rememberGuideArcTile(key,tile);
 					}
 					if (tile) {
@@ -998,7 +1863,7 @@
 			}
 			return true;
 		}
-		const raster=rasterize(list,colors,tx-l,ty-t,w,h,layer,false);
+		const raster=rasterize(triBuf,triLen,colors,tx-l,ty-t,w,h,layer,false);
 		if (raster===false) return false;
 		if (!raster) return true;
 		const pixels=w*h;
@@ -1026,24 +1891,27 @@
 		guideArcTileCache.set(key,tile); guideArcTilePixels+=pixels;
 	}
 
-	function guideArcTileExtent(tri, offset, top, bottom) {
-		// 先在横带内计算真实 X 范围，避免长斜边把无关块全部列入。
-		const y0=tri[1]+offset, y1=tri[4]+offset, y2=tri[7]+offset;
-		if (Math.max(y0,y1,y2)<top || Math.min(y0,y1,y2)>bottom) return null;
+	const _tileExtentOut = [0, 0];
+	function guideArcTileExtent(tri, base, offset, top, bottom) {
+		const y0=tri[base+1]+offset, y1=tri[base+4]+offset, y2=tri[base+7]+offset;
+		const maxY = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+		if (maxY < top) return null;
+		const minY = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+		if (minY > bottom) return null;
+		const x0=tri[base], x1=tri[base+3], x2=tri[base+6];
 		let left=Infinity,right=-Infinity;
-		function point(x){left=Math.min(left,x);right=Math.max(right,x);}
-		function edge(x0,y0,x1,y1){
-			if(y0>=top && y0<=bottom)point(x0);
-			if(y0===y1)return;
-			const a=Math.min(y0,y1),b=Math.max(y0,y1),delta=(x1-x0)/(y1-y0);
-			if(a<top && top<b) point(x0+(top-y0)*delta);
-			if(a<bottom && bottom<b) point(x0+(bottom-y0)*delta);
-		}
-		edge(tri[0],y0,tri[3],y1);edge(tri[3],y1,tri[6],y2);edge(tri[6],y2,tri[0],y0);
-		return right>=left ? [left,right] : null;
+		if(y0>=top && y0<=bottom){if(x0<left)left=x0;if(x0>right)right=x0;}
+		if(y0!==y1){const a=y0<y1?y0:y1,b=y0<y1?y1:y0,d=(x1-x0)/(y1-y0);if(a<top&&top<b){const x=x0+(top-y0)*d;if(x<left)left=x;if(x>right)right=x;}if(a<bottom&&bottom<b){const x=x0+(bottom-y0)*d;if(x<left)left=x;if(x>right)right=x;}}
+		if(y1>=top && y1<=bottom){if(x1<left)left=x1;if(x1>right)right=x1;}
+		if(y1!==y2){const a=y1<y2?y1:y2,b=y1<y2?y2:y1,d=(x2-x1)/(y2-y1);if(a<top&&top<b){const x=x1+(top-y1)*d;if(x<left)left=x;if(x>right)right=x;}if(a<bottom&&bottom<b){const x=x1+(bottom-y1)*d;if(x<left)left=x;if(x>right)right=x;}}
+		if(y2>=top && y2<=bottom){if(x2<left)left=x2;if(x2>right)right=x2;}
+		if(y2!==y0){const a=y2<y0?y2:y0,b=y2<y0?y0:y2,d=(x0-x2)/(y0-y2);if(a<top&&top<b){const x=x2+(top-y2)*d;if(x<left)left=x;if(x>right)right=x;}if(a<bottom&&bottom<b){const x=x2+(bottom-y2)*d;if(x<left)left=x;if(x>right)right=x;}}
+		if (right < left) return null;
+		_tileExtentOut[0] = left; _tileExtentOut[1] = right;
+		return _tileExtentOut;
 	}
 
-	function rasterGuideArc(list,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
+	function rasterGuideArc(triBuf,triSpec,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
 		const pixels = w*h, sw=w*2, sh=h*2;
 		const stage = guideArcScratch ||= {
 			canvases: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
@@ -1137,7 +2005,11 @@
 				}
 			}
 		}
-		for (const v of list) triangle(...v);
+		if (typeof triSpec === 'number') {
+			for (let ti = 0; ti < triSpec; ti += 12) triangle(triBuf[ti],triBuf[ti+1],triBuf[ti+2],triBuf[ti+3],triBuf[ti+4],triBuf[ti+5],triBuf[ti+6],triBuf[ti+7],triBuf[ti+8],triBuf[ti+9],triBuf[ti+10],triBuf[ti+11]);
+		} else {
+			for (let k = 0; k < triSpec.length; k++) { const ti = triSpec[k]; triangle(triBuf[ti],triBuf[ti+1],triBuf[ti+2],triBuf[ti+3],triBuf[ti+4],triBuf[ti+5],triBuf[ti+6],triBuf[ti+7],triBuf[ti+8],triBuf[ti+9],triBuf[ti+10],triBuf[ti+11]); }
+		}
 		// 引导线通常只占包围盒里的很窄一带，扫描和清理实际命中的像素。
 		let left=w, right=-1, top=h, bottom=-1;
 		for (let y=0; y<h; y++) if (final[y]>=first[y]) {
@@ -1191,7 +2063,7 @@
 					samples[i] = samples[i+1] = samples[i+sw] = samples[i+sw+1] = 0;
 					const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
 					if (!a) { u32[idx] = 0; continue; }
-					const f = 255 / a;
+					const f = a === 1020 ? 0.25 : 255 / a;
 					data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
 					data[p+1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
 					data[p+2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
@@ -1213,7 +2085,7 @@
 	}
 
 	// Keep the original raster for exports and small previews. Hoist only loop-invariant work here.
-	function rasterGuideArcScanFast(list,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
+	function rasterGuideArcScanFast(triBuf,triSpec,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
 		const pixels = w*h, sw=w*2, sh=h*2;
 		const stage = guideArcScratch ||= {
 			canvases: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
@@ -1312,7 +2184,11 @@
 				}
 			}
 		}
-		for (const v of list) triangle(...v);
+		if (typeof triSpec === 'number') {
+			for (let ti = 0; ti < triSpec; ti += 12) triangle(triBuf[ti],triBuf[ti+1],triBuf[ti+2],triBuf[ti+3],triBuf[ti+4],triBuf[ti+5],triBuf[ti+6],triBuf[ti+7],triBuf[ti+8],triBuf[ti+9],triBuf[ti+10],triBuf[ti+11]);
+		} else {
+			for (let k = 0; k < triSpec.length; k++) { const ti = triSpec[k]; triangle(triBuf[ti],triBuf[ti+1],triBuf[ti+2],triBuf[ti+3],triBuf[ti+4],triBuf[ti+5],triBuf[ti+6],triBuf[ti+7],triBuf[ti+8],triBuf[ti+9],triBuf[ti+10],triBuf[ti+11]); }
+		}
 		// 引导线通常只占包围盒里的很窄一带，扫描和清理实际命中的像素。
 		let left=w, right=-1, top=h, bottom=-1;
 		for (let y=0; y<h; y++) if (final[y]>=first[y]) {
@@ -1366,7 +2242,7 @@
 					samples[i] = samples[i+1] = samples[i+sw] = samples[i+sw+1] = 0;
 					const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
 					if (!a) { u32[idx] = 0; continue; }
-					const f = 255 / a;
+					const f = a === 1020 ? 0.25 : 255 / a;
 					data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
 					data[p+1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
 					data[p+2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
@@ -2433,15 +3309,26 @@
 		Object.assign(title.style, { position: 'absolute', left: 0, bottom: 0, width: '100%',
 			fontKerning: 'none', textOverflow: 'clip' });
 		Object.assign(copyright.style, { position: 'absolute', width: '33%', color: 'rgba(0,0,0,.2980392)', textAlign: 'right' });
-		let last = null, lastColor = '';
+		let last = null, lastColor = '', lastOpacity = '', shown = false;
+		let fontReady = false, fontCheckAt = -Infinity;
+		const docFonts = container.ownerDocument?.fonts;
+		if (!docFonts) fontReady = true;
+		else {
+			docFonts.ready?.then?.(() => { fontCheckAt = -Infinity; });
+			docFonts.addEventListener?.('loadingdone', () => { fontCheckAt = -Infinity; });
+		}
 		function paint(show, elapsed, meta = {}, geometry = {}) {
-			if (!show) { node.style.display = 'none'; return; }
+			if (!show) {
+				if (shown) { node.style.display = 'none'; shown = false; }
+				return;
+			}
 			const w = geometry.width || container.clientWidth, h = geometry.height || container.clientHeight;
 			if (!(w > 0 && h > 0)) return;
 			const s = geometry.scale || (w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920)));
 			const p = elapsed === undefined ? 1 : Math.min(1, Math.max(0, (Number(elapsed) || 0) / WATCH_HUD_REVEAL_DURATION));
-			node.style.display = '';
-			node.style.opacity = String(watchInOutSine(p));
+			if (!shown) { node.style.display = ''; shown = true; }
+			const op = p >= 1 ? '1' : String(watchInOutSine(p));
+			if (op !== lastOpacity) { node.style.opacity = op; lastOpacity = op; }
 			const color = meta.hudColor || '#fff';
 			if (color !== lastColor) {
 				left.style.color = color;
@@ -2452,11 +3339,17 @@
 			const nativeHud = getPortraitWatchHudGeometry(w, h, s);
 			const leftInset = (sideWidth ? 60*s : nativeHud.left) + (clip?.left || 0);
 			const rightInset = (sideWidth ? 60*s : nativeHud.right) + (clip?.right || 0);
-			// 正片曲目信息固定在画面下方。保留实际裁切，不随播放器控件显隐抬高。
 			const baseline = (sideWidth ? 60*s : nativeHud.bottom) + (clip?.bottom || 0);
 			const leftRoom = sideWidth ? Math.max(0, sideWidth - leftInset - 18*s) : w*.46;
 			const rightRoom = sideWidth ? Math.max(0, sideWidth - rightInset - 18*s) : w*.33;
-			const ready = container.ownerDocument.fonts?.check('53px "rizline"') ?? true;
+			if (!fontReady) {
+				const nowMs = performance.now();
+				if (nowMs - fontCheckAt > 250) {
+					fontCheckAt = nowMs;
+					fontReady = docFonts.check('53px "rizline"');
+				}
+			}
+			const ready = fontReady;
 			const data = [String(meta.title || ''), String(meta.artist || ''), String(meta.copyright || ''),
 				w, h, s, ready, sideWidth, baseline, leftInset, rightInset];
 			if (last && data.every((v, i) => v === last[i])) return;
@@ -2716,8 +3609,18 @@
 		constructor(container) {
 			this.container = container;
 			this.canvas = container.querySelector('.rizplayer-canvas');
+			// Keep the original canvas available to 2D until WebGL is fully initialized.
+			this._nativeGl = null;
+			if (typeof window === 'undefined' || window.__RIZ_FORCE_2D !== true) {
+				const glCanvas = this.canvas.cloneNode(false);
+				this._nativeGl = createNativeSceneGL(glCanvas);
+				if (this._nativeGl) {
+					this.canvas.replaceWith(glCanvas);
+					this.canvas = glCanvas;
+				}
+			}
 			this.mainCanvas = this.canvas;
-			this.ctx = this.canvas.getContext('2d', { alpha: false });
+			this.ctx = this._nativeGl ? this._nativeGl.ctxStub : this.canvas.getContext('2d', { alpha: false });
 			this.overlay = container.querySelector('.rizplayer-overlay');
 			this.stage = container.querySelector('.rizplayer-stage');
 			this.playBtn = container.querySelector('.rizplayer-play-btn');
@@ -4158,7 +5061,7 @@
 		}
 
 		initRenderObjects() {
-			this.guideArcGeometry = null;
+			this.guideArcGeometry = null; this._glGuideArcGeometry = null;
 			this._nativeNoteDepthPrevious = null;
 			this._hasMovingNoteDepth = false;
 			this.canvasInstances = [];
@@ -4208,10 +5111,31 @@
 			// 正交相机沿 +Z 观察：远处先画；同一深度保留原来的谱面顺序。
 			this.judgedLineDepthPlan.sort((a, b) => b.depth - a.depth || a.order - b.order);
 			for (let i = 0; i < this.judgedLineDepthPlan.length; i++) this.judgedLineDepthPlan[i].depthOrder = i;
+			this._activePlanWords = new Uint32Array(Math.ceil((this.judgedLineDepthPlan.length || 1) / 32));
+			this._aliveNotes = this.noteInstances.slice();
+			this._lastNoteCompactTick = 0;
 			this._prewarmThemeAssets();
 		}
 
 		_prewarmThemeAssets() {
+			if (this._nativeGl && !this._nativeGl.isLost()) {
+				const glr = this._nativeGl;
+				if (this.texReady('side')) glr.getSpriteTex(this.textures.side, 'side', false);
+				if (this.texReady('NoteBackground')) glr.getSpriteTex(this.textures.NoteBackground, 'NoteBackground', true);
+				if (this.texReady('Circle')) glr.getSpriteTex(this.textures.Circle, 'Circle', true);
+				if (this.texReady('project_tl_drag')) glr.getSpriteTex(this.textures.project_tl_drag, 'project_tl_drag', true);
+				if (this.texReady('Ring_40px')) glr.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', true);
+				if (this.texReady('HoldLine512px') && this.textures.HoldLine512px.naturalWidth >= HOLD_STRIP_SOURCE_W && this.textures.HoldLine512px.naturalHeight >= HOLD_STRIP_SOURCE_H) {
+					glr.getSpriteTex(this.textures.HoldLine512px, 'HoldLine512x64', false, HOLD_STRIP_SOURCE_W, HOLD_STRIP_SOURCE_H);
+				}
+				const hfx = this._hitFxSource?.current;
+				if (hfx?.high && (hfx.rawImage || hfx.image)) glr.getSpriteTex(hfx.rawImage || hfx.image, 'hitfx_hq_' + hfx.id, true);
+				else if (hfx?.image) glr.getSpriteTex(hfx.image, 'hitfx_std', true);
+				else if (this.texReady('HitFX')) glr.getSpriteTex(this.textures.HitFX, 'hitfx_std', true);
+				const pImg = usablePerfectCircle(this._perfectCircleSource?.image);
+				if (pImg) glr.getSpriteTex(pImg, 'perfectCircle', true, 512, 512);
+				return;
+			}
 			if (!this.chart?.themes?.length) return;
 			const sideTex = this.texReady('side') ? this.textures.side : null;
 			const holdTex = this.texReady('HoldLine512px') ? this.textures.HoldLine512px : null;
@@ -4244,6 +5168,8 @@
 			// 清理视觉特效
 			this.hitEffects = [];
 
+			this._aliveNotes = this.noteInstances.slice();
+			this._lastNoteCompactTick = 0;
 			// 更新各音符的命中状态，同时丢弃之前一轮的动态 Hold 深度。
 			for (const note of this.noteInstances) {
 				note.nativeHoldLocalDepth = null;
@@ -4408,7 +5334,9 @@
 		advancePreviewJudgements(time) {
 			const tick = secondsToTick(time, this.chart.bpmShifts, this.chart.bPM);
 			const due = this._previewDueNotes ||= [];
-			for (const note of this.noteInstances) {
+			const notesList = this._aliveNotes || this.noteInstances;
+			for (let ni = 0; ni < notesList.length; ni++) {
+				const note = notesList[ni];
 				if (tick < note.activationTick) continue;
 				if ((!note.isHit && !note.isPlayHit && tick >= note.info.time) ||
 					(note.info.type === 2 && !note.isTailHit && note.isHoldTailDue(tick, time))) {
@@ -4532,14 +5460,62 @@
 			this.render(time, undefined, true, suppressJudgement);
 		}
 
+		canHardwareExport() {
+			if (typeof window !== 'undefined' && window.__RIZ_FORCE_2D === true) return false;
+			if (this._nativeGl && !this._nativeGl.isLost()) return true;
+			return typeof window !== 'undefined' && window.__RIZ_FORCE_WEBGL === true;
+		}
+
+		initExportWebGL(width, height) {
+			this.destroyExportWebGL();
+			if (!(width > 0 && height > 0)) return null;
+			let glCanvas;
+			if (typeof OffscreenCanvas !== 'undefined') {
+				glCanvas = new OffscreenCanvas(width, height);
+			} else {
+				glCanvas = document.createElement('canvas');
+				glCanvas.width = width;
+				glCanvas.height = height;
+			}
+			const glInst = createNativeSceneGL(glCanvas, { preserveDrawingBuffer: false });
+			if (!glInst) return null;
+			this._exportGl = glInst;
+			if (this.texReady('side')) glInst.getSpriteTex(this.textures.side, 'side', false);
+			if (this.texReady('NoteBackground')) glInst.getSpriteTex(this.textures.NoteBackground, 'NoteBackground', true);
+			if (this.texReady('Circle')) glInst.getSpriteTex(this.textures.Circle, 'Circle', true);
+			if (this.texReady('project_tl_drag')) glInst.getSpriteTex(this.textures.project_tl_drag, 'project_tl_drag', true);
+			if (this.texReady('Ring_40px')) glInst.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', true);
+			if (this.texReady('HoldLine512px') && this.textures.HoldLine512px.naturalWidth >= HOLD_STRIP_SOURCE_W && this.textures.HoldLine512px.naturalHeight >= HOLD_STRIP_SOURCE_H) {
+				glInst.getSpriteTex(this.textures.HoldLine512px, 'HoldLine512x64', false, HOLD_STRIP_SOURCE_W, HOLD_STRIP_SOURCE_H);
+			}
+			const hfx = this._exportHitFxSource !== undefined ? this._exportHitFxSource : this._hitFxSource?.current;
+			if (hfx?.high && (hfx.rawImage || hfx.image)) glInst.getSpriteTex(hfx.rawImage || hfx.image, 'hitfx_hq_' + hfx.id, true);
+			else if (hfx?.image) glInst.getSpriteTex(hfx.image, 'hitfx_std', true);
+			else if (this.texReady('HitFX')) glInst.getSpriteTex(this.textures.HitFX, 'hitfx_std', true);
+			const pImg = this._exportPerfectCircle !== undefined ? this._exportPerfectCircle : usablePerfectCircle(this._perfectCircleSource?.image);
+			if (pImg) glInst.getSpriteTex(pImg, 'perfectCircle', true, 512, 512);
+			return glCanvas;
+		}
+
+		destroyExportWebGL() {
+			if (this._exportGl) {
+				this._exportGl.destroy();
+				this._exportGl = null;
+			}
+		}
+
 		render(time, previewFrameDelta, deferExportWatermark = false, suppressJudgement = false) {
-			// PC 模式下切到离屏谱面画布渲染
+			const glr = this.exportMode
+				? (this._exportGl && !this._exportGl.isLost() ? this._exportGl : null)
+				: (this._nativeGl && this.canvas === this.mainCanvas && !this._nativeGl.isLost() ? this._nativeGl : null);
+			this._activeGl = glr;
+			// PC 模式下切到离屏谱面画布尺寸做投影
 			let mainCanvas, mainCtx;
 			if (this.pcMode && this.gameCanvas) {
 				mainCanvas = this.canvas;
 				mainCtx = this.ctx;
 				this.canvas = this.gameCanvas;
-				this.ctx = this.gameCtx;
+				if (!glr) this.ctx = this.gameCtx;
 			}
 
 			const cvs = this.canvas;
@@ -4553,16 +5529,41 @@
 
 			this.currentTick = tick;
 
-			// 清空画布
-			ctx.setTransform(1, 0, 0, 1, 0, 0);
-			ctx.clearRect(0, 0, cvs.width, cvs.height);
+			if (glr) {
+				const outCanvas = mainCanvas || cvs;
+				const outW = outCanvas.width, outH = outCanvas.height;
+				const bgState = this._getRiztimeThemeState(tick);
+				const bgBase = bgState.transition
+					? this._getThemeColorByIndex(bgState.transition.outsideThemeIndex, 0)
+					: this._getThemeColorByIndex(bgState.activeThemeIndex, 0);
+				glr.beginFrame(outW, outH, bgBase);
+				const scaleR = this.pcMode ? (outH / cvs.height) : 1;
+				const gameW = this.pcMode ? (cvs.width * scaleR) : outW;
+				const gameX = this.pcMode ? ((outW - gameW) / 2) : 0;
+				const trans = bgState.transition ? this.getTransitionInfo(tick) : null;
+				if (trans) {
+					glr.setMaskCircle(outW / 2, (trans.type === 'entering' ? outH : 0), trans.circleR * scaleR);
+					const bgIn = this._getThemeColorByIndex(bgState.transition.insideThemeIndex, 0);
+					if ((bgIn.r !== bgBase.r || bgIn.g !== bgBase.g || bgIn.b !== bgBase.b || bgIn.a !== bgBase.a) && trans.circleR > 0.01) {
+						glr.setMaskMode(trans.circleR >= trans.maxRadius - 0.01 ? 0 : 1);
+						glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgIn, 1));
+						glr.setMaskMode(0);
+					}
+				}
+				const scX = Math.round(gameX), scW = Math.max(1, Math.round(gameX + gameW) - scX);
+				glr.setPlayfieldTransform(scaleR, gameX, gameX + gameW / 2, outH / 2 + judgeOffset * scaleR, this.pcMode, scX, scW);
+			} else {
+				// 清空画布
+				ctx.setTransform(1, 0, 0, 1, 0, 0);
+				ctx.clearRect(0, 0, cvs.width, cvs.height);
 
-			// 将绘图原点重置到中心
-			ctx.setTransform(1, 0, 0, 1, 0, 0);
-			ctx.translate(cvs.width / 2, cvs.height / 2 + judgeOffset);
+				// 将绘图原点重置到中心
+				ctx.setTransform(1, 0, 0, 1, 0, 0);
+				ctx.translate(cvs.width / 2, cvs.height / 2 + judgeOffset);
 
-			// 绘制背景 (全屏，不裁剪)
-			this.drawBackground(tick);
+				// 绘制背景 (全屏，不裁剪)
+				this.drawBackground(tick);
+			}
 
 
 			// 原版判定线窗口使用谱面画布的 floor，不随视口、相机或播放倍速变化。
@@ -4580,7 +5581,10 @@
 
 			// 判定线的几何只更新一次。曲线与判定环共用同一套位置；
 			// 若为这两层各自重算每条判定线，工作量会翻倍。
+			const planWords = this._activePlanWords;
+			if (planWords) planWords.fill(0);
 			const lineFrame = this._lineProjectionFrame ||= {};
+			lineFrame.planWords = planWords;
 			lineFrame.height = cvs.height;
 			lineFrame.topCull = -cvs.height * 1.5;
 			lineFrame.fieldWidth = getPlayfieldWidth(cvs);
@@ -4593,7 +5597,27 @@
 				&& Number.isFinite(frameScale) && frameScale > 0;
 			const activeRingLines = this._activeRingLines ||= [];
 			activeRingLines.length = 0;
-			for (const lineObj of this.lineInstances) {
+			const fFrameTick = nativeF32(tick);
+			const cvsInsts = this.canvasInstances;
+			const linesArr = this.lineInstances;
+			for (let li = 0, lLen = linesArr.length; li < lLen; li++) {
+				const lineObj = linesArr[li];
+				const c0Idx = lineObj._fastC0;
+				if (c0Idx >= 0 && windowValid && lineObj.nowAlpha === lineObj.targetAlpha) {
+					const c0 = cvsInsts[c0Idx];
+					const cNIdx = lineObj._fastCN;
+					const cN = c0Idx === cNIdx ? c0 : cvsInsts[cNIdx];
+					const f0 = lineObj._fastF0, fN = lineObj._fastFN;
+					if ((f0 > c0.judgedLineMaxFloor && fN > cN.judgedLineMaxFloor ||
+						f0 < c0.judgedLineMinFloor && fN < cN.judgedLineMinFloor) &&
+						(tick < lineObj.ringMinTick && fFrameTick < lineObj.fRingMinTick ||
+						tick > lineObj.ringMaxTick && fFrameTick > lineObj.fRingMaxTick)) {
+						lineObj._hasVisibleRing = false;
+						lineObj.lastAlpha = lineObj.nowAlpha;
+						lineObj.activeSegmentCount = 0;
+						continue;
+					}
+				}
 				lineObj.update(tick, frameScale, lineFrame);
 				if (lineObj._hasVisibleRing) activeRingLines.push(lineObj);
 			}
@@ -4616,10 +5640,32 @@
 			}
 
 			// 导出可以在画面效果处理后再绘制未翻转的曲目信息。
-			if (!deferExportWatermark) this.drawWatermark();
+			if (!glr && !deferExportWatermark) this.drawWatermark();
 
-			// PC 模式下将谱面画布合成到主画布
-			if (this.pcMode && mainCanvas) {
+			if (glr) {
+				if (this.pcMode && mainCanvas) {
+					glr.setScissor(false);
+					this.drawHitEffects(time, tick);
+					this.canvas = mainCanvas;
+					this.ctx = mainCtx;
+				}
+				glr.endFrame();
+				this._activeGl = null;
+				if (this.exportMode && !deferExportWatermark && this.ctx && typeof this.ctx.drawImage === 'function' && this.canvas !== glr.canvas) {
+					this.ctx.save();
+					this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+					this.ctx.globalAlpha = 1;
+					this.ctx.globalCompositeOperation = 'copy';
+					this.ctx.drawImage(glr.canvas, 0, 0);
+					this.ctx.restore();
+					if (this.pcMode && this.gameCanvas) {
+						const fw = this.gameCanvas.width * (this.canvas.height / this.gameCanvas.height);
+						this._drawPCWatermark(tick, (this.canvas.width - fw) / 2, fw);
+					} else {
+						this.drawWatermark();
+					}
+				}
+			} else if (this.pcMode && mainCanvas) {
 				this.canvas = mainCanvas;
 				this.ctx = mainCtx;
 				this._compositePC(tick, time, deferExportWatermark);
@@ -4655,10 +5701,28 @@
 				cmd.cameraDepth = nativeF32(NOTE_CAMERA_Z - cmd.depth);
 				commands.push(cmd);
 			};
-			for (const note of this.noteInstances) {
-				const headScale = note.info.type === 2 ? note.getHoldHeadScale(tick, timeSeconds) : 1;
+			const alive = this._aliveNotes || this.noteInstances;
+			const canCompact = !suppressJudgement && alive === this._aliveNotes && (!this._lastNoteCompactTick || tick >= this._lastNoteCompactTick);
+			if (canCompact) this._lastNoteCompactTick = tick;
+			else if (this._lastNoteCompactTick && tick < this._lastNoteCompactTick) {
+				this._aliveNotes = this.noteInstances.slice();
+				this._lastNoteCompactTick = tick;
+			}
+			const activeList = this._aliveNotes || this.noteInstances;
+			let writeIdx = 0;
+			for (let ni = 0, nLen = activeList.length; ni < nLen; ni++) {
+				const note = activeList[ni];
+				const isHold = note.info.type === 2;
+				const headScale = isHold ? note.getHoldHeadScale(tick, timeSeconds) : 1;
 				note.rememberNativeHoldDepth(tick, scene, previous, headScale);
 				note.prepare(tick, zoom, headScale, suppressJudgement, timeSeconds);
+				if (canCompact) {
+					const dead = !isHold
+						? (note.isHit && note.isPlayHit && tick > note.info.time + 0.5)
+						: (note.isHit && note.isPlayHit && note.isTailHit && !(headScale > 0) &&
+							tick > note.otherInfo[0] + 1 && (note.shortHoldTailEffectLateTick === undefined || tick > note.shortHoldTailEffectLateTick + 1));
+					if (!dead) activeList[writeIdx++] = note;
+				}
 				if (!note.frameVisible) continue;
 				const owner = note.nativeNoteOwner;
 				const local = owner.moving ? (note.nativeHoldLocalDepth ?? nativeMovingNoteLocalDepth(note.info.type, scene, zoom))
@@ -4681,6 +5745,7 @@
 					push(note, NOTE_DRAG, base);
 				}
 			}
+			if (canCompact && writeIdx < activeList.length) activeList.length = writeIdx;
 			if (livePreview && this._hasMovingNoteDepth) this._nativeNoteDepthPrevious = { tick, zoom, scene };
 			commands.sort(compareNativeNoteParts);
 			if (lineFrame) this.drawRearDepthLayer(tick, fZoom, region, lineFrame, commands, materials);
@@ -4688,10 +5753,33 @@
 		}
 
 		drawJudgedLineRange(tick, start, end) {
+			if (start >= end) return;
 			const plan = this.judgedLineDepthPlan;
-			for (let i = start; i < end; i++) {
-				const group = plan[i], line = group.line;
-				if (group.frame === line.judgedlineFrame) line.draw(tick, false, group.begin, group.end);
+			const words = this._activePlanWords;
+			if (!words) {
+				for (let i = start; i < end; i++) {
+					const group = plan[i], line = group.line;
+					if (group.frame === line.judgedlineFrame) line.draw(tick, false, group.begin, group.end);
+				}
+				return;
+			}
+			let wIdx = start >>> 5;
+			const endWIdx = (end - 1) >>> 5;
+			for (; wIdx <= endWIdx; wIdx++) {
+				let w = words[wIdx];
+				if (w === 0) continue;
+				const base = wIdx << 5;
+				if (base < start) w &= (~0 << (start - base));
+				if (base + 32 > end) {
+					const keep = end - base;
+					if (keep < 32) w &= ((1 << keep) - 1);
+				}
+				while (w !== 0) {
+					const tz = 31 - Math.clz32(w & -w);
+					w &= w - 1;
+					const group = plan[base + tz], line = group.line;
+					if (group.frame === line.judgedlineFrame) line.draw(tick, false, group.begin, group.end);
+				}
 			}
 		}
 
@@ -4734,6 +5822,12 @@
 		}
 
 		saveRearFootprintClip(top, bottom) {
+			if (this._activeGl) {
+				const outH = (this.mainCanvas || this.canvas).height;
+				const s = this.pcMode ? (outH / this.canvas.height) : 1;
+				this._activeGl.setClipY(top * s, bottom * s);
+				return;
+			}
 			const { ctx, canvas } = this, t = ctx.getTransform();
 			ctx.save();
 			ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -4787,7 +5881,8 @@
 					this.saveRearFootprintClip(0, y);
 					this.drawJudgedLineRange(tick, 0, endLine);
 					this.drawNativeNoteRange(commands, materials, 0, endNote);
-					this.ctx.restore();
+					if (this._activeGl) this._activeGl.clearClipY();
+					else this.ctx.restore();
 				}
 				if (y >= bottom) return;
 				this.saveRearFootprintClip(y, bottom);
@@ -4807,7 +5902,7 @@
 			}
 			this.drawJudgedLineRange(tick, lastLineCut, endLine);
 			this.drawNativeNoteRange(commands, materials, lastNote, endNote);
-			if (inversion) this.ctx.restore();
+			if (inversion) { if (this._activeGl) this._activeGl.clearClipY(); else this.ctx.restore(); }
 		}
 
 		drawHitEffects(time, tick) {
@@ -5112,6 +6207,13 @@
 				drawInside();
 				return;
 			}
+			if (this._activeGl) {
+				const prev = this._activeGl.getMaskMode();
+				this._activeGl.setMaskMode(1);
+				drawInside();
+				this._activeGl.setMaskMode(prev);
+				return;
+			}
 
 			ctx.save();
 			const transform = ctx.getTransform();
@@ -5143,6 +6245,13 @@
 				return;
 			}
 			if (transitionInfo.circleR >= transitionInfo.maxRadius - 0.01) return;
+			if (this._activeGl) {
+				const prev = this._activeGl.getMaskMode();
+				this._activeGl.setMaskMode(-1);
+				drawOutside();
+				this._activeGl.setMaskMode(prev);
+				return;
+			}
 
 			ctx.save();
 			const transform = ctx.getTransform();
@@ -5259,6 +6368,34 @@
 		}
 
 		paintVerticalCovers(covers, color, sealOpaqueJoin = false) {
+			const glr = this._activeGl;
+			if (glr) {
+				const cvs = this.canvas;
+				const unit = getSceneUnit(cvs);
+				const originY = getSceneOriginY(cvs);
+				const alpha01 = (color.a ?? 255) / 255;
+				if (alpha01 <= 0) return;
+				const rgbaOpaque = glPackRgbWithAlpha(color, alpha01);
+				const rgbaClear = glPackRGBA(color.r || 0, color.g || 0, color.b || 0, 0);
+				const sideEntry = this.texReady('side') ? glr.getSpriteTex(this.textures.side, 'side', false) : null;
+				for (const cover of covers) {
+					const start = originY - cover.y * unit - unit / 2;
+					const end = start + unit;
+					if (cover.top) {
+						if (start > 0) glr.emitQuadTopLeftUV(glr.texWhite, 0, 0, cvs.width, start, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, rgbaOpaque, rgbaOpaque);
+					} else {
+						const join = sealOpaqueJoin && (color.a ?? 255) === 255 ? Math.floor(end) : end;
+						if (join < cvs.height) glr.emitQuadTopLeftUV(glr.texWhite, 0, join, cvs.width, cvs.height, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, rgbaOpaque, rgbaOpaque);
+					}
+					if (sideEntry) {
+						const vTop = cover.top ? 1 : 0, vBot = cover.top ? 0 : 1;
+						glr.emitQuadTopLeftUV(sideEntry.tex, 0, start, cvs.width, end, 0, vTop, 1, vTop, 1, vBot, 0, vBot, rgbaOpaque, rgbaOpaque);
+					} else {
+						glr.emitQuadTopLeftUV(glr.texWhite, 0, start, cvs.width, end, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, cover.top ? rgbaOpaque : rgbaClear, cover.top ? rgbaClear : rgbaOpaque);
+					}
+				}
+				return;
+			}
 			const { canvas: cvs, ctx } = this;
 			const unit = getSceneUnit(cvs);
 			const originY = getSceneOriginY(cvs);
@@ -5298,6 +6435,35 @@
 		}
 
 		drawSideCovers(tick) {
+			const glr = this._activeGl;
+			if (glr) {
+				const cvs = this.canvas;
+				const unit = getSceneUnit(cvs);
+				const left = cvs.width / 2 - 2.3125 * unit - unit / 2;
+				const right = cvs.width - left - unit;
+				const sideEntry = this.texReady('side') ? glr.getSpriteTex(this.textures.side, 'side', false) : null;
+				this._drawWithRiztimeColors(tick, 0, color => {
+					const alpha01 = (color.a ?? 255) / 255;
+					if (alpha01 <= 0) return;
+					const rgbaOpaque = glPackRgbWithAlpha(color, alpha01);
+					const rgbaClear = glPackRGBA(color.r || 0, color.g || 0, color.b || 0, 0);
+					if (left > 0) {
+						glr.emitQuadTopLeftUV(glr.texWhite, 0, 0, left, cvs.height, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, rgbaOpaque, rgbaOpaque);
+						glr.emitQuadTopLeftUV(glr.texWhite, right + unit, 0, right + unit + left, cvs.height, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, rgbaOpaque, rgbaOpaque);
+					}
+					if (sideEntry) {
+						// Left side: x=left is v=1 (opaque), x=left+unit is v=0 (transparent)
+						glr.emitQuadTopLeftUV(sideEntry.tex, left, 0, left + unit, cvs.height, 0, 1, 0, 0, 1, 0, 1, 1, rgbaOpaque, rgbaOpaque);
+						// Right side: x=right is v=0 (transparent), x=right+unit is v=1 (opaque)
+						glr.emitQuadTopLeftUV(sideEntry.tex, right, 0, right + unit, cvs.height, 1, 0, 1, 1, 0, 1, 0, 0, rgbaOpaque, rgbaOpaque);
+					} else {
+						// Horizontal fallback quads
+						glr.emitQuadTopLeftUV(glr.texWhite, left, 0, left + unit, cvs.height, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, rgbaOpaque, rgbaClear);
+						glr.emitQuadTopLeftUV(glr.texWhite, right, 0, right + unit, cvs.height, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, rgbaClear, rgbaOpaque);
+					}
+				});
+				return;
+			}
 			const { canvas: cvs, ctx } = this;
 			const unit = getSceneUnit(cvs);
 			// 第 5 场景的两侧贴图距中心各 2.3125 场景单位。
@@ -5740,7 +6906,9 @@
 
 		releaseChartMemory() {
 			this.chart = null;
-			this.guideArcGeometry = null;
+			this._aliveNotes = null;
+			this._activePlanWords = null;
+			this.guideArcGeometry = null; this._glGuideArcGeometry = null;
 			this._rearMaskTimeline = null;
 			this._riztimeThemeStateCache = null;
 			this._watchOutroNoteEnds = null;
@@ -8515,10 +9683,20 @@
 		}
 
 		speedToFP(timeSeconds) {
-			if (this.sK.length === 0) return 0;
-
-			// 找到当前时间或之前的最后一个关键帧，
-			// 避免旧版每帧重复遍历、换算全部事件。
+			const len = this.speedTimes.length;
+			if (len === 0) return 0;
+			const hint = this._speedCursor | 0;
+			if (hint >= 0 && hint < len && this.speedTimes[hint] <= timeSeconds) {
+				if (hint + 1 >= len || this.speedTimes[hint + 1] > timeSeconds) {
+					const cur = this.sK[hint];
+					return cur.fp + (timeSeconds - this.speedTimes[hint]) * cur.value;
+				}
+				if (hint + 2 >= len || this.speedTimes[hint + 2] > timeSeconds) {
+					this._speedCursor = hint + 1;
+					const cur = this.sK[hint + 1];
+					return cur.fp + (timeSeconds - this.speedTimes[hint + 1]) * cur.value;
+				}
+			}
 			let left = 0;
 			let right = this.speedTimes.length - 1;
 			let targetIndex = 0;
@@ -8532,6 +9710,7 @@
 				}
 			}
 
+			this._speedCursor = targetIndex;
 			const current = this.sK[targetIndex];
 			const currentTime = this.speedTimes[targetIndex];
 			const timeDelta = timeSeconds - currentTime;
@@ -8783,10 +9962,25 @@
 		const fullLeft = Math.floor(-radius * axisScale) - 1;
 		const fullRight = Math.ceil((length + radius) * axisScale) + 1;
 		const fullW = fullRight - fullLeft;
-		const sx = left - fullLeft;
-		const canCache = left === fullLeft && right === fullRight && fullW > 0 && fullW <= 4096 && h <= 64;
+		const sx = 0;
+		const isFull = left === fullLeft && right === fullRight;
+		const canCacheShape = w > 0 && w <= 4096 && h <= 64;
 		const cache = (paintGradientStraightGuide._cache ||= new Map());
-		const key = canCache ? `${fullW}|${h}|${fullLeft}|${length}|${radius}|${axisScale}|${crossScale}|${lgx}|${lgy}|${lgu}|${lgv}|${a.r},${a.g},${a.b},${a.a}|${b.r},${b.g},${b.b},${b.a}` : null;
+		let key = null;
+		if (canCacheShape) {
+			if (isFull) {
+				key = w + '|' + h + '|' + left + '|' + length + '|' + radius + '|' + axisScale + '|' + crossScale + '|' + lgx + '|' + lgy + '|' + lgu + '|' + lgv + '|' + a.r + ',' + a.g + ',' + a.b + ',' + a.a + '|' + b.r + ',' + b.g + ',' + b.b + ',' + b.a;
+			} else {
+				const seenRing = (paintGradientStraightGuide._seenRing ||= new Int32Array(1024));
+				const sig = (Math.imul(w, 73856093) ^ Math.imul(left, 19349663) ^ Math.imul((length * 1024) | 0, 83492791) ^ ((a.r << 16) | (b.r << 8) | h)) | 1;
+				const slotIdx = (sig >>> 0) & 1023;
+				if (seenRing[slotIdx] === sig) {
+					key = w + '|' + h + '|' + left + '|' + length + '|' + radius + '|' + axisScale + '|' + crossScale + '|' + lgx + '|' + lgy + '|' + lgu + '|' + lgv + '|' + a.r + ',' + a.g + ',' + a.b + ',' + a.a + '|' + b.r + ',' + b.g + ',' + b.b + ',' + b.a;
+				} else {
+					seenRing[slotIdx] = sig;
+				}
+			}
+		}
 		let layer;
 		if (key && cache.has(key)) {
 			layer = cache.get(key);
@@ -8799,11 +9993,11 @@
 		}
 		if (key) {
 			layer = document.createElement('canvas');
-			layer.width = fullW;
-			layer.height = h;
+			layer.width = isFull ? fullW : Math.ceil(w / 64) * 64;
+			layer.height = isFull ? h : Math.ceil(h / 8) * 8;
 			const c = layer.getContext('2d');
 			if (!c) return false;
-			c.setTransform(axisScale, 0, 0, cross, -fullLeft, top);
+			c.setTransform(axisScale, 0, 0, cross, -left, top);
 			// 保留原有渐变在世界坐标轴上的投影，包括阶跃缓动的直段。
 			const gradient = c.createLinearGradient(lgx, lgy, lgu, lgv);
 			gradient.addColorStop(0, getRGBAString(a));
@@ -8813,7 +10007,7 @@
 			c.globalCompositeOperation = 'destination-in';
 			c.scale(radius, radius);
 			c.fillStyle = guideTransversePaint(c, GUIDE_MASK_WHITE);
-			c.fillRect(fullLeft / (axisScale * radius), -top / (cross * radius), fullW / (axisScale * radius), h / (cross * radius));
+			c.fillRect(left / (axisScale * radius), -top / (cross * radius), w / (axisScale * radius), h / (cross * radius));
 			if (cache.size >= 256) cache.delete(cache.keys().next().value);
 			cache.set(key, layer);
 			ctx.save();
@@ -8856,6 +10050,7 @@
 	function preparePreviewGuideGradients(player) {
 		const output = player.canvas;
 		const playfield = player.pcMode && player.gameCanvas || output;
+		if (player._nativeGl && !player.exportMode) { previewGuidesPrepared = true; return; }
 		if (previewGuidesPrepared || !output.width || !output.height || !playfield.width || !playfield.height) return;
 		previewGuidesPrepared = true;
 		const canvases = [];
@@ -9181,12 +10376,42 @@
 						point.fp = canvasObj.speedToFP(timeSeconds);
 				}
 			}
-			for (const point of this.points) point.nativeJudgedFloor = nativeF32(point.fp);
+			for (const point of this.points) {
+				point.nativeJudgedFloor = nativeF32(point.fp);
+				point.fTime = nativeF32(point.time);
+			}
 		}
 
 		initLineFloorBound() {
 			this.lineBoundCanvas = null;
+			this._fastC0 = -1;
+			this._fastCN = -1;
+			this.ringMinTick = Infinity;
+			this.ringMaxTick = -Infinity;
+			this.fRingMinTick = Infinity;
+			this.fRingMaxTick = -Infinity;
+			for (let i = 0; i + 1 < this.points.length; i++) {
+				const t0 = this.points[i].time, t1 = this.points[i + 1].time;
+				if (Number.isFinite(t0) && Number.isFinite(t1)) {
+					const lo = Math.min(t0, t1), hi = Math.max(t0, t1) + (t0 === t1 ? 0.4 : 0);
+					if (lo < this.ringMinTick) this.ringMinTick = lo;
+					if (hi > this.ringMaxTick) this.ringMaxTick = hi;
+					const flo = nativeF32(lo), fhi = nativeF32(hi);
+					if (flo < this.fRingMinTick) this.fRingMinTick = flo;
+					if (fhi > this.fRingMaxTick) this.fRingMaxTick = fhi;
+				}
+			}
 			if (this.points.length < 2) return;
+			const pFirst = this.points[0], pLast = this.points[this.points.length - 1];
+			if (pFirst.canvasIndex != null && pLast.canvasIndex != null &&
+				this.player.canvasInstances[pFirst.canvasIndex] && this.player.canvasInstances[pLast.canvasIndex] &&
+				Number.isFinite(pFirst.nativeJudgedFloor) && Number.isFinite(pLast.nativeJudgedFloor) &&
+				Number.isFinite(this.ringMinTick) && Number.isFinite(this.ringMaxTick)) {
+				this._fastC0 = pFirst.canvasIndex;
+				this._fastCN = pLast.canvasIndex;
+				this._fastF0 = pFirst.nativeJudgedFloor;
+				this._fastFN = pLast.nativeJudgedFloor;
+			}
 			const index = this.points[0].canvasIndex;
 			if (index == null || !this.player.canvasInstances[index]) return;
 			let min = Infinity, max = -Infinity;
@@ -9225,12 +10450,16 @@
 			const canvases = this.player.canvasInstances;
 			const firstPoint = this.points[0], finalPoint = this.points[this.points.length - 1];
 			const ringTick = nativeF32(tick);
-			const firstRingTick = nativeF32(firstPoint?.time);
+			const firstRingTick = firstPoint ? firstPoint.fTime : NaN;
 			// 0/0 或正无穷的退化点先不改；已验证的负无穷映射到线性表首项。
 			const mixedExactRingHead = this.mixedRingHead && ringTick === firstRingTick
 				&& canvases[firstPoint.canvasIndex]?.nativeJudgedLineFloor < firstPoint.nativeJudgedFloor;
 			const outer = judgedLineWindowOverlaps(firstPoint, finalPoint,
 				canvases[firstPoint?.canvasIndex], canvases[finalPoint?.canvasIndex]);
+			if (outer === false && (tick < this.ringMinTick && ringTick < this.fRingMinTick ||
+				tick > this.ringMaxTick && ringTick > this.fRingMaxTick)) {
+				return;
+			}
 			if (outer !== true && frameGeometry?.rejectable && this.lineBoundCanvas !== null) {
 				const base = this.player.canvasInstances[this.lineBoundCanvas]?.fp;
 				if (Number.isFinite(base)) {
@@ -9270,17 +10499,16 @@
 				}
 				// 判定环继续使用原有屏幕范围，不借用曲线能见性。
 				const instant = point.time === nextPoint.time;
-				const ringStart = nativeF32(point.time), ringEnd = nativeF32(nextPoint.time);
+				const ringStart = point.fTime, ringEnd = nextPoint.fTime;
 				let ringAtTick;
 				if (instant || !(ringStart < ringEnd)) {
 					ringAtTick = tick >= point.time && tick < (instant ? point.time + 0.4 : nextPoint.time);
 				} else if (ringTick === ringStart) {
-					// 首段从起点出现；内部换段的等号归上一段。保留瞬时环相邻处的原有处理。
 					const prior = this.points[i - 1];
-					ringAtTick = !prior || nativeF32(prior.time) === ringStart && tick >= point.time && tick < nextPoint.time;
+					ringAtTick = !prior || prior.fTime === ringStart && tick >= point.time && tick < nextPoint.time;
 				} else if (ringTick === ringEnd) {
 					const following = this.points[i + 2];
-					ringAtTick = !following || nativeF32(following.time) > ringEnd;
+					ringAtTick = !following || following.fTime > ringEnd;
 				} else {
 					ringAtTick = ringTick > ringStart && ringTick < ringEnd;
 				}
@@ -9335,7 +10563,7 @@
 					if (point.time !== nextPoint.time) seg._cachedRingX = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
 				}
 				seg.mixedExactRingHead = mixedExactRingHead && i === 0;
-				if (group?.nativeJoin || group?.nativeCircUV) {
+				if (group && group.first < group.last) {
 					seg.joinUnitX = scale * fieldWidth / GAME_SCENE_WIDTH;
 					seg.joinFloorUnit = height * sceneScale * speed * scale;
 				}
@@ -9344,8 +10572,11 @@
 					if (group.frame !== frame) {
 						group.frame = frame;
 						group.begin = this.activeSegmentCount;
-						if (frameGeometry && group.depthOrder > frameGeometry.lastRearDepthOrder)
-							frameGeometry.lastRearDepthOrder = group.depthOrder;
+						if (frameGeometry) {
+							const ord = group.depthOrder;
+							if (ord > frameGeometry.lastRearDepthOrder) frameGeometry.lastRearDepthOrder = ord;
+							if (frameGeometry.planWords) frameGeometry.planWords[ord >>> 5] |= (1 << (ord & 31));
+						}
 					}
 					group.end = this.activeSegmentCount + 1;
 				}
@@ -9524,6 +10755,94 @@
 			return true;
 		}
 
+
+		drawGlStaticJoinedGroup(glr, group, seg, color, halfWidth, top, bottom) {
+			const speed = this.player.nativeCurveFrame?.speed;
+			const xUnit = seg.joinUnitX, floorUnit = seg.joinFloorUnit;
+			const cvs = this.player.canvas;
+			const unit = cvs.height / CAMERA_HEIGHT;
+			if (!(speed > 0 && xUnit > 0 && floorUnit > 0 && unit > 0) || !Number.isFinite(speed + xUnit + floorUnit + unit)) return false;
+			if (color.a === 0) return true;
+
+			let basePts = group._glBasePoints;
+			if (!basePts || basePts.speed !== speed) {
+				const raw = nativeStaticGuidePoints(this.points, group.first, group.last, speed);
+				if (!raw || raw.xs.length < 2) return false;
+				let rMinX = Infinity, rMaxX = -Infinity, rMinY = Infinity, rMaxY = -Infinity;
+				for (let k = 0; k < raw.xs.length; k++) {
+					const x = raw.xs[k], y = raw.ys[k];
+					if (x < rMinX) rMinX = x; if (x > rMaxX) rMaxX = x;
+					if (y < rMinY) rMinY = y; if (y > rMaxY) rMaxY = y;
+				}
+				basePts = group._glBasePoints = { speed, xs: raw.xs, ys: raw.ys, rMinX, rMaxX, rMinY, rMaxY };
+				group._glScaledMesh = null;
+			}
+
+			const anchor = this.points[group.first];
+			const ox = seg.x1 + (anchor.xPosition - seg.point.xPosition) * (xUnit * GAME_SCENE_WIDTH);
+			const oy = seg.y1 - (anchor.fp - seg.point.fp) * floorUnit;
+			if (!Number.isFinite(ox + oy)) return false;
+			const yUnit = floorUnit / speed;
+			const cullMargin = GAME_LINE_WIDTH * unit * 3 + 4;
+			if (ox + basePts.rMaxX * xUnit + cullMargin < -halfWidth ||
+				ox + basePts.rMinX * xUnit - cullMargin > halfWidth ||
+				oy + basePts.rMaxY * yUnit + cullMargin < top ||
+				oy + basePts.rMinY * yUnit - cullMargin > bottom) return true;
+
+			const sxScale = xUnit / unit, syScale = yUnit / unit;
+			let scaled = group._glScaledMesh;
+			if (!scaled || scaled.sxScale !== sxScale || scaled.syScale !== syScale || scaled.unit !== unit) {
+				const rxs = basePts.xs, rys = basePts.ys, nRaw = rxs.length;
+				const wxs = new Float64Array(nRaw), wys = new Float64Array(nRaw);
+				for (let k = 0; k < nRaw; k++) {
+					wxs[k] = rxs[k] * sxScale;
+					wys[k] = rys[k] * syScale;
+				}
+				const sec = nativeStaticGuideSections(wxs, wys);
+				const keep = [0];
+				for (let j = 1; j + 1 < nRaw; j++) {
+					const k = keep[keep.length - 1], l = j + 1;
+					const ux = wxs[j] - wxs[k], uy = wys[j] - wys[k];
+					const vx = wxs[l] - wxs[j], vy = wys[l] - wys[j];
+					if (sec.nxs[k] !== sec.nxs[j] || sec.nxs[j] !== sec.nxs[l] ||
+						sec.nys[k] !== sec.nys[j] || sec.nys[j] !== sec.nys[l] ||
+						ux * vx + uy * vy <= 0 ||
+						Math.abs(ux * vy - uy * vx) > 1e-11 * (ux * ux + uy * uy + vx * vx + vy * vy)) {
+						keep.push(j);
+					}
+				}
+				keep.push(nRaw - 1);
+				const mLen = keep.length;
+				const pxs = new Float32Array(mLen), pys = new Float32Array(mLen);
+				const pnxs = new Float32Array(mLen), pnys = new Float32Array(mLen);
+				let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+				for (let i = 0; i < mLen; i++) {
+					const idx = keep[i];
+					const px = wxs[idx] * unit, py = wys[idx] * unit;
+					const nx = sec.nxs[idx] * unit, ny = sec.nys[idx] * unit;
+					pxs[i] = px; pys[i] = py; pnxs[i] = nx; pnys[i] = ny;
+					const ax = Math.abs(nx), ay = Math.abs(ny);
+					if (px - ax < minX) minX = px - ax;
+					if (px + ax > maxX) maxX = px + ax;
+					if (py - ay < minY) minY = py - ay;
+					if (py + ay > maxY) maxY = py + ay;
+				}
+				const built = buildLocalGlTriTemplate(pxs, pys, pnxs, pnys, mLen);
+				const pad = GAME_LINE_WIDTH * unit + 2;
+				scaled = group._glScaledMesh = {
+					sxScale, syScale, unit,
+					tpl: built.tpl, nVerts: built.nVerts,
+					minX: minX - pad, maxX: maxX + pad, minY: minY - pad, maxY: maxY + pad
+				};
+			}
+
+			if (ox + scaled.maxX < -halfWidth || ox + scaled.minX > halfWidth ||
+				oy + scaled.maxY < top || oy + scaled.minY > bottom) return true;
+
+			glr.emitLineTemplate(scaled.tpl, scaled.nVerts, ox, oy, glPackColorAlpha(color, 1));
+			return true;
+		}
+
 		draw(tick, drawRingsOnly = false, begin = 0, end = this.activeSegmentCount) {
 			// 不可见时跳过绘制
 			if (this.nowAlpha <= 0.001 || this.activeSegmentCount === 0) return;
@@ -9550,11 +10869,12 @@
 
 				if (drawRingsOnly) {
 					// 仅绘制判定环
+					const glr = this.player._activeGl;
 					if (point.time === nextPoint.time) {
 						const duration = 0.4;
 						if (seg.mixedExactRingHead || tick >= point.time && tick < point.time + duration) {
 							const progress = seg.mixedExactRingHead ? 0 : (tick - point.time) / duration;
-							if (!saved) {
+							if (!glr && !saved) {
 								ctx.save();
 								ctx.globalAlpha = this.nowAlpha;
 								saved = true;
@@ -9562,7 +10882,7 @@
 							this.drawInstantLineRings(ctx, tick, point, x1, x2, progress, scale);
 						}
 					} else {
-						if (!saved) {
+						if (!glr && !saved) {
 							ctx.save();
 							ctx.globalAlpha = this.nowAlpha;
 							saved = true;
@@ -9572,6 +10892,20 @@
 				} else {
 					const group = this.judgedLineGroups[seg.index];
 					if (nativeDrawnGroup && nativeDrawnGroup === group) continue;
+					const glr = this.player._activeGl;
+					if (glr && group && group.first < group.last) {
+						if (!colorResolved) {
+							colorResolved = true;
+							lineOverride = getCurrentGuideColorWithIndex(this.lineColor, tick, this.lineColorIndex);
+						}
+						const rawCol = this.points[group.first].color || DEFAULT_JUDGED_LINE_COLOR;
+						const col = lineOverride ? mixColor(rawCol, lineOverride) : rawCol;
+						if (this.drawGlStaticJoinedGroup(glr, group, seg, col, halfWidth, top, bottom)) {
+							nativeDrawnGroup = group;
+							if (col.a !== 0) visibleColor = col;
+							continue;
+						}
+					}
 					if (!meshOpen && group && !group.nativeJoin && !group.nativeCircUV
 						&& seg.index === group.first && group.last === group.first + 1 && i+1 < end) {
 						if (!colorResolved) {
@@ -9636,13 +10970,13 @@
 					const mixedColor2 = lineOverride && c1 !== c2 ? mixColor(c2, lineOverride) :
 						(c1 === c2 ? mixedColor1 : c2);
 					visibleColor = mixedColor1;
-					if (!saved) {
+					if (!glr && !saved) {
 						ctx.save();
 						ctx.globalAlpha = 1;
 						saved = true;
 					}
 					const easeType = point.easeType;
-					const merge = !!group && group.first !== group.last && sameJudgedLineColor(mixedColor1, mixedColor2);
+					const merge = !this.player._activeGl && !!group && group.first !== group.last && sameJudgedLineColor(mixedColor1, mixedColor2);
 					const dx = x2 - x1;
 					const affine = dx === 0 || (easeTable[easeType] || easeTable[0]) === easeTable[0]
 						|| easeType === 13 || easeType === 14;
@@ -9682,6 +11016,52 @@
 		}
 
 		drawCurve(ctx, point, x1, y1, x2, y2, color1, color2, scale, fadeAlpha = 1, stride = 1, nextPoint = null, activeRadius) {
+			const glr = this.player._activeGl;
+			if (glr) {
+				const width = activeRadius ?? getGuideLineWidth(this.player.canvas) / 2;
+				if (x1 === x2 && y1 === y2) {
+					if (this.points.length !== 2 || !nextPoint || point.canvasIndex !== nextPoint.canvasIndex
+						|| point.time !== nextPoint.time
+						|| point.xPosition !== nextPoint.xPosition || !Number.isFinite(point.fp) || point.fp !== nextPoint.fp
+						|| color1.a === 0 || color1.a !== color2.a || color1.r !== color2.r
+						|| color1.g !== color2.g || color1.b !== color2.b) return;
+					glr.emitLineDot(x1, y1, width, color1, fadeAlpha);
+					return;
+				}
+				const dx = x2 - x1, easeType = point.easeType;
+				const table = easeTable[easeType] || easeTable[0];
+				const straight = dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14;
+				if (straight) {
+					glr.emitLineStraight(easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2, width, color1, color2, fadeAlpha);
+					return;
+				}
+				if (nextPoint) {
+					const cv = this.player.canvasInstances;
+					const input = guideArcEndpoints(point, nextPoint, this.player.nativeCurveFrame,
+						cv?.[point.canvasIndex], cv?.[nextPoint.canvasIndex]);
+					if (input) {
+						const scratch = this.player._glDynArcScratch ||= { xs: [], ys: [], nxs: [], nys: [], edges: [] };
+						const isStatic = !input.dynamic;
+						const ox = isStatic ? x1 : 0, oy = isStatic ? y1 : 0;
+						const arc = isStatic
+							? getGlStaticGuideArc(this.player, table, easeType, stride, dx, y2 - y1, width, input)
+							: (buildGlGuideArcMesh(scratch, table, stride, x1, y1, x2, y2, width, input) ? scratch : null);
+						if (arc) {
+							glr.emitLineArcMesh(arc, ox, oy, color1, color2, isStatic, fadeAlpha);
+							return;
+						}
+					}
+				}
+				const mesh = this.player.judgedLineMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
+				mesh.hasPoint = mesh.hasEdge = false;
+				mesh.num = 0;
+				this.appendJudgedLineCurve(mesh, point, x1, y1, x2, y2, width, stride);
+				if (mesh.hasEdge) {
+					saveJudgedLineCrossSection(mesh, mesh.x, mesh.y, mesh.nx * mesh.radius, mesh.ny * mesh.radius);
+					glr.emitLineArcMesh(mesh, 0, 0, color1, color2, false, fadeAlpha);
+				}
+				return;
+			}
 			if (x1 === x2 && y1 === y2) {
 				// 同一谱面端点写两次时，原版仍绘制两个圆角线帽。
 				// 不把跨画布或不同时间的投影重合当作谱面圆点。
@@ -9851,6 +11231,20 @@
 
 
 		drawJudgeRing(ctx, tick, segment) {
+			const glr = this.player._activeGl;
+			if (glr) {
+				const cvs = this.player.canvas;
+				const { point, nextPoint, x1, y1, x2, y2, scale } = segment;
+				const x = segment._cachedRingX !== undefined ? segment._cachedRingX : getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
+				let ringColor = getCurrentJudgeRingColor(this.judgeRingColor, tick, this.ringColorIndex) || getCurrentLineColor(this.judgeRingColor, tick);
+				if (!ringColor || ringColor.a === 0) return;
+				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
+				const rgba = glPackColorAlpha(ringColor, this.nowAlpha);
+				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
+				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
+				else glr.emitRingStrokeCentered(x, 0, ringRadius, 2 * getLineWidth(cvs, scale), rgba);
+				return;
+			}
 			const cvs = this.player.canvas;
 			const { point, nextPoint, x1, y1, x2, y2, scale } = segment;
 			const x = segment._cachedRingX !== undefined ? segment._cachedRingX : getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
@@ -9892,6 +11286,26 @@
 		}
 
 		drawInstantLineRings(ctx, tick, point, x1, x2, progress, scale) {
+			const glr = this.player._activeGl;
+			if (glr) {
+				const cvs = this.player.canvas;
+				let ringColor = getCurrentLineColor(this.judgeRingColor, tick);
+				if (!ringColor) return;
+				const currentLineColor = getCurrentLineColor(this.lineColor, tick);
+				if (currentLineColor && !(ringColor.a === 0 && isOpaqueWhiteColor(currentLineColor))) {
+					ringColor = mixColor(ringColor, currentLineColor);
+				}
+				if (ringColor.a === 0) return;
+				const alpha = Math.max(0, 1 - progress);
+				if (alpha <= 0) return;
+				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
+				const x = x1 + progress * (x2 - x1);
+				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
+				const rgba = glPackColorAlpha(ringColor, alpha * this.nowAlpha);
+				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
+				else glr.emitRingStrokeCentered(x, 0, ringRadius, 2 * getLineWidth(cvs, scale), rgba);
+				return;
+			}
 			const cvs = this.player.canvas;
 			const y = 0;
 
@@ -10068,11 +11482,13 @@
 
 			if (!canvasObj) return;
 
-			const width = scale * getPlayfieldWidth(cvs);
 			const height = cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale;
+			let y = -(this.fp - canvasObj.fp) * height;
+			if (tick < this.info.time && !tailDue && y < -cvs.height * 1.5) return;
+
+			const width = scale * getPlayfieldWidth(cvs);
 			const x1 = points[0].xPosition * width + canvasObj.x;
 			let x = x1;
-			let y = -(this.fp - canvasObj.fp) * height;
 
 			if (points[1] && points[0] !== points[1]) {
 				const nextCanvas = nextCanvasObj ?? canvasObj;
@@ -10177,6 +11593,98 @@
 		}
 
 		drawNativeNotePart(part, material) {
+			const glr = this.player._activeGl;
+			if (glr) {
+				const { frameCanvas: cvs, frameX: x, frameY: y, frameScale: zoom, frameTick: tick, frameFadeAlpha: alpha } = this;
+				if (!(alpha > 0)) return;
+				const pl = this.player;
+				if (part === NOTE_HOLD_BACK || part === NOTE_HOLD_BLACK || part === NOTE_HOLD_WHITE) {
+					const unit = getSceneUnit(cvs) * zoom * this.frameNativeHoldHeadScale;
+					if (!(unit > 0) || !Number.isFinite(unit)) return;
+					if (part === NOTE_HOLD_BACK) {
+						const r = HOLD_HEAD_BACKGROUND_DIAMETER * unit * 0.5;
+						const bgTex = pl.texReady('NoteBackground') ? glr.getSpriteTex(pl.textures.NoteBackground, 'NoteBackground', true) : null;
+						if (bgTex) glr.emitQuadCentered(bgTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
+						else {
+							glr.emitDiskCentered(x, y, r, glPackRGBA(0, 0, 0, Math.round(102 * alpha)));
+							glr.emitDiskCentered(x, y, r * (464 / 512), glPackRGBA(0, 0, 0, Math.round(255 * alpha)));
+						}
+					} else {
+						const isBlack = part === NOTE_HOLD_BLACK;
+						const r = (isBlack ? HOLD_HEAD_BLACK_DIAMETER : HOLD_HEAD_WHITE_DIAMETER) * unit * 0.5;
+						const rgba = isBlack ? glPackRGBA(0, 0, 0, Math.round(255 * alpha)) : glPackRGBA(255, 255, 255, Math.round(255 * alpha));
+						const cTex = pl.texReady('Circle') ? glr.getSpriteTex(pl.textures.Circle, 'Circle', true) : null;
+						if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, rgba);
+						else glr.emitDiskCentered(x, y, r, rgba);
+					}
+					return;
+				}
+				if (part === NOTE_HOLD_EDGE || part === NOTE_HOLD_BODY) {
+					const g = this.frameNativeHoldGeometry;
+					if (!g || !g.height || !(g.holdWidth > 0)) return;
+					const rawStrip = this.getHoldStripTexture(g.height, g.holdWidth);
+					const stripEntry = rawStrip ? glr.getSpriteTex(rawStrip, 'HoldLine512x64', false, HOLD_STRIP_SOURCE_W, HOLD_STRIP_SOURCE_H) : null;
+					const halfW = g.holdWidth * 0.5, edgeW = g.holdWidth * 0.25;
+					const yHead = y, yTail = y + g.height, yMid = y + g.height * 0.5;
+					if (part === NOTE_HOLD_EDGE) {
+						const blk = glPackRGBA(0, 0, 0, Math.round(255 * alpha));
+						const lx0 = x - halfW - edgeW, lx1 = x - halfW, rx0 = x + halfW, rx1 = x + halfW + edgeW;
+						if (stripEntry) {
+							glr.emitQuadCentered(stripEntry.tex, lx0, yTail, lx1, yMid, 0, 0, 1, 1, blk);
+							glr.emitQuadCentered(stripEntry.tex, rx0, yTail, rx1, yMid, 0, 0, 1, 1, blk);
+							glr.emitQuadCentered(glr.texWhite, lx0, yMid, lx1, yHead, 0.5, 0.5, 0.5, 0.5, blk);
+							glr.emitQuadCentered(glr.texWhite, rx0, yMid, rx1, yHead, 0.5, 0.5, 0.5, 0.5, blk);
+						} else {
+							glr.emitQuadCentered(glr.texWhite, lx0, yHead, lx1, yTail, 0.5, 0.5, 0.5, 0.5, blk);
+							glr.emitQuadCentered(glr.texWhite, rx0, yHead, rx1, yTail, 0.5, 0.5, 0.5, 0.5, blk);
+						}
+					} else {
+						pl._drawWithRiztimeColors(tick, 1, color => {
+							const bodyRgba = glPackColorAlpha(color, alpha);
+							if (stripEntry) {
+								glr.emitQuadCentered(stripEntry.tex, x - halfW, yTail, x + halfW, yHead, 0, 0, 1, 1, bodyRgba);
+							} else {
+								glr.emitQuadCentered(glr.texWhite, x - halfW, yTail, x + halfW, yHead, 0.5, 0.5, 0.5, 0.5, bodyRgba);
+							}
+						});
+					}
+					return;
+				}
+				const unit = getSceneUnit(cvs) * zoom;
+				if (!(unit > 0) || !Number.isFinite(unit)) return;
+				if (part === NOTE_DRAG) {
+					const r = DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5;
+					const dTex = pl.texReady('project_tl_drag') ? glr.getSpriteTex(pl.textures.project_tl_drag, 'project_tl_drag', true) : null;
+					if (dTex) glr.emitQuadCentered(dTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
+					else {
+						glr.emitDiskCentered(x, y, r * (278 / 512), glPackRGBA(0, 0, 0, Math.round(255 * alpha)));
+						glr.emitDiskCentered(x, y, r * (196 / 512), glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
+					}
+					return;
+				}
+				if (part === NOTE_TAP_BACK) {
+					const r = TAP_BACKGROUND_WORLD_DIAMETER * unit * 0.5;
+					const bgTex = pl.texReady('NoteBackground') ? glr.getSpriteTex(pl.textures.NoteBackground, 'NoteBackground', true) : null;
+					if (bgTex) glr.emitQuadCentered(bgTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
+					else {
+						glr.emitDiskCentered(x, y, r, glPackRGBA(0, 0, 0, Math.round(102 * alpha)));
+						glr.emitDiskCentered(x, y, r * (464 / 512), glPackRGBA(0, 0, 0, Math.round(255 * alpha)));
+					}
+					return;
+				}
+				const color = part === NOTE_TAP_IN ? material.inside : part === NOTE_TAP_OUT ? material.outside : material.single;
+				const r = TAP_CORE_WORLD_DIAMETER * unit * 0.5;
+				const cTex = pl.texReady('Circle') ? glr.getSpriteTex(pl.textures.Circle, 'Circle', true) : null;
+				const tapRgba = glPackColorAlpha(color, alpha);
+				const drawTapCore = () => {
+					if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, tapRgba);
+					else glr.emitDiskCentered(x, y, r, tapRgba);
+				};
+				if (material.region && part === NOTE_TAP_IN) pl._clipToRiztimeMask(null, material.region, drawTapCore);
+				else if (material.region && part === NOTE_TAP_OUT) pl._clipOutsideRiztimeMask(null, material.region, drawTapCore);
+				else drawTapCore();
+				return;
+			}
 			const { frameCanvas: cvs, frameX: x, frameY: y, frameScale: zoom, frameTick: tick, frameFadeAlpha: alpha } = this;
 			const { ctx } = this.player;
 			if (part === NOTE_HOLD_BACK || part === NOTE_HOLD_BLACK || part === NOTE_HOLD_WHITE) {
@@ -10725,6 +12233,51 @@
 		}
 
 		drawSprite(ctx, cvs, scale, elapsed, color) {
+			const glr = this.player._activeGl;
+			if (glr) {
+				const alpha01 = (color.a ?? 255) / 255;
+				if (alpha01 <= 0) return;
+				const prefabScale = this.isBad ? BAD_HITFX_PREFAB_SCALE : HITFX_PREFAB_SCALE;
+				const spriteSize = HITFX_SPRITE_WORLD_SIZE * prefabScale * (cvs.height / CAMERA_HEIGHT) * scale;
+				const frame = Math.min(HITFX_FRAME_LAST, HITFX_FRAME_FIRST + Math.floor(elapsed * HITFX_FPS));
+				const slot = this.player.exportMode ? this._exportSpriteSource : this._previewSpriteSource;
+				const source = slot === undefined
+					? (this.player.exportMode && this.player._exportHitFxSource !== undefined
+						? this.player._exportHitFxSource : this.player._hitFxSource?.current ?? null)
+					: slot;
+				if (this.player.exportMode) this._exportSpriteSource = source;
+				else this._previewSpriteSource = source;
+				const rgba = glPackRgbWithAlpha(color, alpha01);
+				if (source?.high) {
+					const rect = HITFX_HQ_RECTS[frame];
+					if (!rect) return;
+					const atlasImg = source.rawImage || source.image;
+					const entry = atlasImg ? glr.getSpriteTex(atlasImg, 'hitfx_hq_' + source.id, true) : null;
+					if (entry) {
+						const [sx, sy, sw, sh, dx, dy] = rect;
+						const sScale = spriteSize / HITFX_HQ_TILE;
+						const x0 = this.x - spriteSize * 0.5 + dx * sScale;
+						const y0 = -spriteSize * 0.5 + dy * sScale;
+						glr.emitQuadCentered(entry.tex, x0, y0, x0 + sw * sScale, y0 + sh * sScale,
+							sx / HITFX_HQ_WIDTH, sy / HITFX_HQ_HEIGHT, (sx + sw) / HITFX_HQ_WIDTH, (sy + sh) / HITFX_HQ_HEIGHT, rgba);
+						return;
+					}
+				}
+				const stdImg = source?.image ?? (this.player.texReady('HitFX') ? this.player.textures.HitFX : null);
+				const stdEntry = stdImg ? glr.getSpriteTex(stdImg, 'hitfx_std', true) : null;
+				if (stdEntry) {
+					const safeFrame = Math.max(HITFX_FRAME_FIRST, Math.min(HITFX_FRAME_LAST, frame));
+					const sx = (safeFrame % HITFX_ATLAS_COLUMNS) * HITFX_ATLAS_FRAME_SIZE;
+					const sy = Math.floor(safeFrame / HITFX_ATLAS_COLUMNS) * HITFX_ATLAS_FRAME_SIZE;
+					const half = spriteSize * 0.5;
+					glr.emitQuadCentered(stdEntry.tex, this.x - half, -half, this.x + half, half,
+						sx / stdEntry.w, sy / stdEntry.h, (sx + HITFX_ATLAS_FRAME_SIZE) / stdEntry.w, (sy + HITFX_ATLAS_FRAME_SIZE) / stdEntry.h, rgba);
+					return;
+				}
+				const progress = Math.min(1, elapsed / HITFX_FALLBACK_ANIMATION_DURATION);
+				glr.emitRingStrokeCentered(this.x, 0, spriteSize * (0.18 + progress * 0.32), Math.max(1, spriteSize * (1 - progress) / 12), glPackColorAlpha(color, 1));
+				return;
+			}
 			// 效果池是独立的世界节点：以正交相机高度投影，不吃谱面宽高比或镜头缩放。
 			const prefabScale = this.isBad ? BAD_HITFX_PREFAB_SCALE : HITFX_PREFAB_SCALE;
 			const spriteSize = HITFX_SPRITE_WORLD_SIZE * prefabScale * (cvs.height / CAMERA_HEIGHT) * scale;
@@ -10770,6 +12323,29 @@
 		}
 
 		drawParticles(ctx, cvs, scale, elapsed, color) {
+			const glr = this.player._activeGl;
+			if (glr) {
+				const themeAlpha = (color.a ?? 255) / 255;
+				if (themeAlpha <= 0) return;
+				const unit = (cvs.height / CAMERA_HEIGHT) * HITFX_PREFAB_SCALE * scale;
+				const cTex = this.player.texReady('Circle') ? glr.getSpriteTex(this.player.textures.Circle, 'Circle', true) : null;
+				for (const particle of this.baseParticles) {
+					const age = elapsed - particle.delay;
+					if (age < -HITFX_PARTICLE_TIME_EPSILON || age >= HITFX_PARTICLE_LIFETIME - HITFX_PARTICLE_TIME_EPSILON) continue;
+					const progress = Math.max(0, age / HITFX_PARTICLE_LIFETIME);
+					const distance = (particle.startRadius + baseParticleTravel(baseFlightReference[particle.flightPhase], age, particle.launchSpeed)) * unit;
+					const x = this.x + distance * particle.dx;
+					const y = distance * particle.dy;
+					const r = particle.diameter * unit * baseParticleSize(progress) * 0.5;
+					if (!(r > 0)) continue;
+					const a01 = themeAlpha * Math.min(1, (1 - progress) / (1 - HITFX_PARTICLE_FADE_HOLD));
+					if (a01 <= 0) continue;
+					const rgba = glPackRgbWithAlpha(color, a01);
+					if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, rgba);
+					else glr.emitDiskCentered(x, y, r, rgba);
+				}
+				return;
+			}
 			const themeAlpha = (color.a ?? 255) / 255;
 			if (themeAlpha <= 0) return;
 			// 普通和 MaxPerfect 的公共粒子继承同一个 1.55：距离和直径都按世界单位投影。
@@ -10802,6 +12378,39 @@
 		}
 
 		drawPerfectSpray(ctx, cvs, elapsed, tick) {
+			const glr = this.player._activeGl;
+			if (glr) {
+				const pixelsPerUnit = cvs.height / CAMERA_HEIGHT * PERFECT_SPRAY_SCALE;
+				const rawImg = this.player.exportMode && this.player._exportPerfectCircle !== undefined
+					? this.player._exportPerfectCircle
+					: usablePerfectCircle(this.player._perfectCircleSource?.image);
+				const pTex = rawImg ? glr.getSpriteTex(rawImg, 'perfectCircle', true, 512, 512) : null;
+				const color = this.player.getThemeColor(tick, 2);
+				const themeAlpha = (color.a ?? 255) / 255;
+				for (const particle of this.perfectSpray) {
+					const age = elapsed - particle.delay;
+					if (age < -HITFX_PARTICLE_TIME_EPSILON || age >= PERFECT_PARTICLE_LIFETIME - HITFX_PARTICLE_TIME_EPSILON) continue;
+					const progress = Math.max(0, age / PERFECT_PARTICLE_LIFETIME);
+					const travel = perfectSprayTravel(particle.flight, age);
+					const distance = (particle.startRadius + particle.speed * travel) * pixelsPerUnit;
+					const sizeProgress = Math.max(0, (progress - 0.5004164) / (1 - 0.5004164));
+					const square = sizeProgress * sizeProgress;
+					const size = Math.max(0, 1 + square * (2 * sizeProgress - 3)
+						- square * (sizeProgress - 1) * 4.257264 * (1 - 0.5004164));
+					const alpha = Math.min(1, 2 * (1 - progress));
+					const x = this.x + particle.xDirection * distance;
+					const y = particle.yDirection * distance;
+					const radius = size * particle.diameter * pixelsPerUnit * 0.5;
+					if (!(radius > 0)) continue;
+					const pRgba = glPackColorAlpha(color, alpha);
+					if (pTex) {
+						glr.emitQuadCentered(pTex.tex, x - radius, y - radius, x + radius, y + radius, 0, 0, 1, 1, pRgba);
+					} else {
+						glr.emitDiskCentered(x, y, radius, pRgba);
+					}
+				}
+				return;
+			}
 			const pixelsPerUnit = cvs.height / CAMERA_HEIGHT * PERFECT_SPRAY_SCALE;
 			const tex = this.player.exportMode ? this.player._exportPerfectCircle
 				: usablePerfectCircle(this.player._perfectCircleSource?.image);
@@ -10889,6 +12498,7 @@
 			for (const layer of paintGradientStraightGuide._cache.values()) freeOffscreenCanvas(layer);
 			paintGradientStraightGuide._cache.clear();
 		}
+		paintGradientStraightGuide._seenRing?.fill(0);
 		if (paintGradientStraightGuide._pool) {
 			for (const layer of paintGradientStraightGuide._pool) {
 				if (layer.width > 1 || layer.height > 1) { layer.width = 1; layer.height = 1; }
@@ -10914,6 +12524,7 @@
 		if (packedGuideFallback) freeOffscreenCanvas(packedGuideFallback);
 
 		if (!includeTextures) return;
+		for (const glInst of _glActiveInstances) glInst.releaseSpriteTextures();
 
 		for (const canvas of hitFxTints.values()) freeOffscreenCanvas(canvas);
 		hitFxTints.clear();

@@ -34,6 +34,20 @@
 	};
 
 	const FIXED_EXPORT_RATIOS = new Set(['9:16', '3:4', 'pc']);
+	const EXPORT_HW_ACCEL_PREF = 'rizplayer-export-hw-accel';
+
+	function readExportHwAccelPref() {
+		try {
+			const saved = window.localStorage?.getItem(EXPORT_HW_ACCEL_PREF);
+			if (saved === '0' || saved === 'false') return false;
+			if (saved === '1' || saved === 'true') return true;
+		} catch (_) {}
+		return true;
+	}
+
+	function writeExportHwAccelPref(enabled) {
+		try { window.localStorage?.setItem(EXPORT_HW_ACCEL_PREF, enabled ? '1' : '0'); } catch (_) {}
+	}
 	const EXPORT_FRAME_RATES = [30, 60, 90, 120, 144, 165, 240];
 	const MAX_CUSTOM_EXPORT_AXIS = 4096;
 	const MAX_CUSTOM_EXPORT_PIXELS = 3840 * 2160;
@@ -1200,6 +1214,9 @@
 		this.videoCodec = 'avc';
 		this.encodePreference = 'speed'; // 速度档为 0.75 倍码率；画质档保留全码率。两档均不以 realtime 丢帧。
 		this.exportMethod = 'standard'; // standard 为标准导出，streaming 为流式导出。
+		this.useHardwareRender = readExportHwAccelPref();
+		this._exportGlCanvas = null;
+		this._activeExportFrameSource = null;
 
 			// 时间范围（未设置时导出全曲）。
 			this.startTime = 0;
@@ -1229,6 +1246,28 @@
 			this.includeAudio = audioEncoderSupported();
 			this.includeTopProgress = typeof player.createExportSongProgressPainter === 'function' &&
 				player._songProgressEnabled === true;
+		}
+
+		supportsHardwareRender() {
+			return typeof this.player?.initExportWebGL === 'function' &&
+				typeof this.player?.canHardwareExport === 'function' &&
+				this.player.canHardwareExport();
+		}
+
+		syncExportHwAccelUI(dialog) {
+			const hwInput = dialog?.querySelector('.rizplayer-export-hw-accel');
+			const hwNote = dialog?.querySelector('.rizplayer-export-hw-note');
+			const hwNoteText = dialog?.querySelector('.rizplayer-export-hw-note-text');
+			if (!hwInput || !hwNote || !hwNoteText) return;
+			const supported = this.supportsHardwareRender();
+			hwInput.disabled = !supported;
+			hwInput.checked = supported && this.useHardwareRender;
+			hwNote.hidden = false;
+			hwNoteText.textContent = !supported
+				? '当前浏览器环境未开启 GPU 硬件加速，本次将自动使用传统 2D 软件光栅导出。'
+				: hwInput.checked
+					? '已开启原版 APK 同源 WebGL2 硬件加速渲染（速度更快、更贴近 APK 原生管线），与传统 2D 软件导出相比会有肉眼不可见的细微像素差异。'
+					: '未开启硬件加速：将使用传统 Canvas 2D 软件光栅逐帧导出（曲线密集段耗时较长，勾选上方选项可启用 GPU 加速，两者会有肉眼不可见的细微像素差异）。';
 		}
 
 		supportsIndependentCustomRatio() {
@@ -1459,6 +1498,7 @@
 			lookup('.rizplayer-export-audio-label').textContent = this.includeAudio ? '包含音频' : '音频不可用';
 			lookup('.rizplayer-sfx-row').style.display = this.includeAudio ? 'flex' : 'none';
 			lookup('.rizplayer-export-top-progress').checked = this.includeTopProgress;
+			this.syncExportHwAccelUI(dialog);
 			const transitions = lookup('.rizplayer-export-watch-transitions');
 			if (transitions) {
 				transitions.disabled = !this.supportsExportWatchTransitions();
@@ -1594,6 +1634,15 @@
 								</select>
 							</div>
 							<div class="rizplayer-export-row">
+								<label class="rizplayer-export-checkbox">
+									<input type="checkbox" class="rizplayer-export-hw-accel">
+									<span>硬件加速渲染 (WebGL2)</span>
+								</label>
+							</div>
+							<div class="rizplayer-export-vp9-compat rizplayer-export-hw-note">
+								<p class="rizplayer-export-vp9-compat-note rizplayer-export-hw-note-text" role="status"></p>
+							</div>
+							<div class="rizplayer-export-row">
 								<label>艺术家</label>
 								<input type="text" class="rizplayer-export-artist" placeholder="可选">
 							</div>
@@ -1709,6 +1758,11 @@
 			dialog.querySelector('.rizplayer-export-watch-transitions').addEventListener('change', (event) => {
 				this.includeWatchTransitions = event.target.checked;
 				this.updateExportInfo(dialog);
+			});
+			dialog.querySelector('.rizplayer-export-hw-accel').addEventListener('change', (event) => {
+				this.useHardwareRender = event.target.checked;
+				writeExportHwAccelPref(this.useHardwareRender);
+				this.syncExportHwAccelUI(dialog);
 			});
 			dialog.querySelector('.rizplayer-export-open').addEventListener('click', () => this.openExportedVideo());
 			const preview = dialog.querySelector('.rizplayer-export-completion-video');
@@ -2128,6 +2182,7 @@
 				exportCanvas.height = height;
 			}
 			const exportCtx = exportCanvas.getContext('2d');
+			const useHwGl = dialog.querySelector('.rizplayer-export-hw-accel')?.checked === true && this.supportsHardwareRender();
 			this._exportVisualOptions = visualOptions;
 			this._exportProgressPainter = includeProgress
 				? this.player.createExportSongProgressPainter(exportCtx, width, height) : null;
@@ -2173,6 +2228,8 @@
 
 				// 用导出设置重建渲染对象。
 				this.player.initRenderObjects();
+				this._exportGlCanvas = useHwGl ? this.player.initExportWebGL(width, height) : null;
+				this._activeExportFrameSource = this._exportGlCanvas || exportCanvas;
 				this.seedExportNoteStates(exportStart);
 
 				this._exportWatchTimeline = watchTimeline.active ? watchTimeline : null;
@@ -2265,7 +2322,7 @@
 			const renderMs = this._lastRenderMs || 0;
 			console.log(
 				`[RizPlayer导出] ${width}×${height}@${this.fps}fps ` +
-				`${this.encodePreference}档/${useWorker ? (this._lastEncodeMode || 'worker') : '主线程'} | ` +
+				`${this.encodePreference}档/${this._exportGlCanvas ? 'WebGL2硬件渲染' : '2D软件渲染'}/${useWorker ? (this._lastEncodeMode || 'worker') : '主线程'} | ` +
 				`${totalFrames}帧 用时 ${wallSeconds.toFixed(1)}s ` +
 				`(有效 ${(totalFrames / wallSeconds).toFixed(1)} fps, ` +
 				`~${(totalFrames / wallSeconds / this.fps).toFixed(2)}x 实速) | ` +
@@ -2299,7 +2356,10 @@
 				this.player.gameCanvas = originalGameCanvas;
 				this.player.gameCtx = originalGameCtx;
 
-				// 重置导出模式的数据。
+				// 重置导出模式的数据并释放导出专用 WebGL 上下文。
+				this.player.destroyExportWebGL?.();
+				this._exportGlCanvas = null;
+				this._activeExportFrameSource = null;
 				this.player.exportMode = false;
 				this.player.clearExportHitFx?.();
 				this.player.exportArtistName = '';
@@ -2378,11 +2438,39 @@
 					}
 				}
 			}
+			const glCanvas = this._exportGlCanvas;
+			const needs2DOverlay = !!(
+				phase ||
+				this._exportProgressPainter ||
+				(visual && (visual.mirror || visual.brightness < 100 || (visual.songInfo && !phase)))
+			);
 			if (visual && typeof this.player.renderExportChart === 'function') {
 				this.player.renderExportChart(songTime, watch?.nativeOutro && phase === 'outro' && elapsed > 0);
-				this.drawExportVisualOptions(visual, !phase);
+				if (glCanvas && needs2DOverlay) {
+					const ctx2d = this.player.ctx;
+					ctx2d.save();
+					ctx2d.setTransform(1, 0, 0, 1, 0, 0);
+					ctx2d.globalAlpha = 1;
+					ctx2d.globalCompositeOperation = 'copy';
+					ctx2d.drawImage(glCanvas, 0, 0);
+					ctx2d.restore();
+				}
+				if (needs2DOverlay) this.drawExportVisualOptions(visual, !phase);
+				this._activeExportFrameSource = (glCanvas && !needs2DOverlay) ? glCanvas : this.player.canvas;
 			} else {
 				this.player.render(songTime);
+				if (glCanvas && (phase || this._exportProgressPainter) && this.player.canvas !== glCanvas) {
+					const ctx2d = this.player.ctx;
+					ctx2d.save();
+					ctx2d.setTransform(1, 0, 0, 1, 0, 0);
+					ctx2d.globalAlpha = 1;
+					ctx2d.globalCompositeOperation = 'copy';
+					ctx2d.drawImage(glCanvas, 0, 0);
+					ctx2d.restore();
+					this._activeExportFrameSource = this.player.canvas;
+				} else {
+					this._activeExportFrameSource = (glCanvas && !needs2DOverlay) ? glCanvas : this.player.canvas;
+				}
 			}
 			if (phase) {
 				this._exportWatchPainter(phase, elapsed);
@@ -2484,8 +2572,9 @@
 							this.renderExportFrame(songTime, videoTime, frameNum, totalFrames);
 							const t1 = performance.now();
 							renderMs += t1 - t0;
-							bitmap = exportCanvas.transferToImageBitmap
-								? exportCanvas.transferToImageBitmap() : await createImageBitmap(exportCanvas);
+							const frameSrc = this._activeExportFrameSource || exportCanvas;
+							bitmap = frameSrc.transferToImageBitmap
+								? frameSrc.transferToImageBitmap() : await createImageBitmap(frameSrc);
 							if (settled || signal.aborted) {
 								bitmap.close?.();
 								if (!settled) cancel();
@@ -2894,9 +2983,10 @@
 						this.renderExportFrame(songTime, videoTime, frameNum, totalFrames);
 						renderMs += performance.now() - renderT0;
 
-						const bitmap = exportCanvas.transferToImageBitmap
-							? exportCanvas.transferToImageBitmap()
-							: await createImageBitmap(exportCanvas);
+						const frameSrc = this._activeExportFrameSource || exportCanvas;
+						const bitmap = frameSrc.transferToImageBitmap
+							? frameSrc.transferToImageBitmap()
+							: await createImageBitmap(frameSrc);
 						if (settled || signal.aborted) { bitmap.close?.(); return; }
 						submitted[w]++;
 						try {
@@ -3003,7 +3093,7 @@
 				this.renderExportFrame(songTime, videoTime, frameNum, totalFrames);
 				renderMs += performance.now() - t0;
 
-				const frame = new VideoFrame(exportCanvas, videoFrameTiming(frameNum, this.fps));
+				const frame = new VideoFrame(this._activeExportFrameSource || exportCanvas, videoFrameTiming(frameNum, this.fps));
 				try {
 					encoder.encode(frame, { keyFrame: frameNum % (this.fps * 2) === 0 });
 				} finally {
@@ -3195,7 +3285,7 @@
 			renderMs += performance.now() - renderT0;
 
 			// 编码当前视频帧。
-			const videoFrame = new VideoFrame(exportCanvas, videoFrameTiming(frameNum, this.fps));
+			const videoFrame = new VideoFrame(this._activeExportFrameSource || exportCanvas, videoFrameTiming(frameNum, this.fps));
 
 			const keyFrame = frameNum % (this.fps * 2) === 0;
 			try {
