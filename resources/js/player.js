@@ -143,11 +143,21 @@
 	// 「填充」全屏按实测 CSS 视口比例绘制；
 	// 画布像素取整与 DPR、像素预算限额不改变这个比例。
 	const nativeFullscreenAspect = new WeakMap();
+	// Steam 25977441 GameManager.Update (0x36F030) & InLevel.UIControl.UpdateUI (0x4052D0):
+	// PC 模式下 GameSceneCanvas 按 gmScale = min(1, (W/H)/(16/9)) 缩放为 32/29 * gmScale (= 1.10344828 * gmScale)，
+	// 且原点下移 -12/29 * gmScale (= -0.41379310 * gmScale) 世界单位。
+	const pcCanvasGmScale = new WeakMap();
+	function computePcGmScale(outW, outH) {
+		return outW > 0 && outH > 0 ? Math.min(1, (outW / outH) / (16 / 9)) : 1;
+	}
 	const getSceneAspect = canvas => nativeFullscreenAspect.get(canvas) ?? canvas.width / canvas.height;
 
 	// 第 5 场景的正交相机占满视口。UIControl 按宽高比缩放场景，最宽钳制到平板上限；
 	// 比例超过 9:16 时也会把场景向下移。
 	function getSceneScale(canvas) {
+		if (pcCanvasGmScale.has(canvas)) {
+			return (GAME_MAX_ASPECT / GAME_REFERENCE_ASPECT) * pcCanvasGmScale.get(canvas);
+		}
 		return Math.min(getSceneAspect(canvas), GAME_MAX_ASPECT) / GAME_REFERENCE_ASPECT;
 	}
 
@@ -156,6 +166,9 @@
 	}
 
 	function getSceneOriginY(canvas) {
+		if (pcCanvasGmScale.has(canvas)) {
+			return canvas.height * (0.5 + ((12 / 29) * pcCanvasGmScale.get(canvas)) / CAMERA_HEIGHT);
+		}
 		const extraAspect = Math.max(0, Math.min(getSceneAspect(canvas), GAME_MAX_ASPECT) - GAME_REFERENCE_ASPECT);
 		return canvas.height * (0.5 + extraAspect * (64 / 9) / CAMERA_HEIGHT);
 	}
@@ -1439,6 +1452,60 @@
 			r.count += n;
 		}
 
+		const _BOKEH_SEGS = 72;
+		const _BOKEH_COS = new Float32Array(_BOKEH_SEGS + 1);
+		const _BOKEH_SIN = new Float32Array(_BOKEH_SEGS + 1);
+		for (let i = 0; i <= _BOKEH_SEGS; i++) {
+			const a = (i / _BOKEH_SEGS) * Math.PI * 2;
+			_BOKEH_COS[i] = Math.cos(a);
+			_BOKEH_SIN[i] = Math.sin(a);
+		}
+
+		function emitScreenDisk(pcx, pcy, pr, rgba) {
+			if (!(pr > 0)) return;
+			const baseA = (rgba >>> 24) & 255;
+			if (baseA === 0) return;
+			const colZero = (rgba & 0x00ffffff) >>> 0;
+			if (pr <= 0.5) {
+				const scaledA = Math.max(1, Math.round(baseA * pr * 2));
+				const colC = ((rgba & 0x00ffffff) | (scaledA << 24)) >>> 0;
+				ensureVerts(_UNIT_CIRCLE_SEGS * 3);
+				const r = selectRun(texWhite);
+				emitCenterFan(r, pcx, pcy, pr + 0.5, colC, colZero);
+				return;
+			}
+			ensureVerts(_BOKEH_SEGS * 9);
+			const r = selectRun(texWhite);
+			const rIn = pr - 0.5, rOut = pr + 0.5;
+			let o = vertCount * 5;
+			for (let i = 0; i < _BOKEH_SEGS; i++) {
+				const c0 = _BOKEH_COS[i], s0 = _BOKEH_SIN[i];
+				const c1 = _BOKEH_COS[i + 1], s1 = _BOKEH_SIN[i + 1];
+				const ix0 = pcx + c0 * rIn, iy0 = pcy + s0 * rIn;
+				const ix1 = pcx + c1 * rIn, iy1 = pcy + s1 * rIn;
+				f32[o]=pcx; f32[o+1]=pcy; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba;
+				f32[o+5]=ix0; f32[o+6]=iy0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgba;
+				f32[o+10]=ix1; f32[o+11]=iy1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgba;
+				o += 15;
+			}
+			for (let i = 0; i < _BOKEH_SEGS; i++) {
+				const c0 = _BOKEH_COS[i], s0 = _BOKEH_SIN[i];
+				const c1 = _BOKEH_COS[i + 1], s1 = _BOKEH_SIN[i + 1];
+				const ix0 = pcx + c0 * rIn, iy0 = pcy + s0 * rIn, ox0 = pcx + c0 * rOut, oy0 = pcy + s0 * rOut;
+				const ix1 = pcx + c1 * rIn, iy1 = pcy + s1 * rIn, ox1 = pcx + c1 * rOut, oy1 = pcy + s1 * rOut;
+				f32[o]=ix0; f32[o+1]=iy0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba;
+				f32[o+5]=ox0; f32[o+6]=oy0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=colZero;
+				f32[o+10]=ox1; f32[o+11]=oy1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=colZero;
+				f32[o+15]=ix0; f32[o+16]=iy0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgba;
+				f32[o+20]=ox1; f32[o+21]=oy1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=colZero;
+				f32[o+25]=ix1; f32[o+26]=iy1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgba;
+				o += 30;
+			}
+			const n = _BOKEH_SEGS * 9;
+			vertCount += n;
+			r.count += n;
+		}
+
 		function emitDiskCentered(cx, cy, radius, rgba) {
 			const pr = radius * trScale;
 			if (!(pr > 0)) return;
@@ -1799,6 +1866,7 @@
 			emitQuadCentered,
 			emitQuadTopLeftUV,
 			emitDiskCentered,
+			emitScreenDisk,
 			emitNoteBackgroundCentered,
 			emitDragNoteCentered,
 			emitRingStrokeCentered,
@@ -3341,8 +3409,7 @@
 			paint(copyright, 'rgba(0,0,0,.2980392)');
 		};
 	}
-	function fitWatchTitle(doc, text, width, minSize, centered = false, fonts = WATCH_HUD_FONTS) {
-		const maxSize = 53;
+	function fitWatchTitle(doc, text, width, minSize, centered = false, fonts = WATCH_HUD_FONTS, maxSize = 53) {
 		if (!text || !(width > 0)) return maxSize;
 		let ctx = watchTypeMetrics.get(doc);
 		if (!ctx) {
@@ -3442,7 +3509,7 @@
 			if (value) node.setAttribute('href', value);
 			else node.removeAttribute('href');
 		}
-		let lastCover = '', lastCircle = '', titleMetrics = '', introTitleSize = 53;
+		let lastCover = '', lastCircle = '', titleMetrics = '', introTitleSize = 53, introArtistSize = 32, pillInCredits = false;
 		function paint(phase, t, metadata = {}, geometry = {}) {
 			const startup = phase === 'intro';
 			if (!startup && phase !== 'outro') {
@@ -3456,7 +3523,14 @@
 			}
 			const w = geometry.width || container.clientWidth, h = geometry.height || container.clientHeight;
 			if (!(w > 0 && h > 0)) return;
-			const s = geometry.scale || (w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920)));
+			const wide = !!(geometry.pcMode && w > h);
+			if (wide !== pillInCredits) {
+				(wide ? credits : titleGroup).appendChild(watchPill);
+				pillInCredits = wide;
+			}
+			const s = wide
+				? (geometry.introScale || Math.sqrt(w * h / (1920 * 1080)))
+				: (geometry.scale || (w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920))));
 			const cx = w / 2, cy = h / 2;
 			const color = metadata.accent || '#00c0ff';
 			const { revealTime, fade, approach, rise, y } = watchPhaseFrame(startup, t, s, cy);
@@ -3493,23 +3567,27 @@
 				// The two large center labels sit two design units above the browser's default central baseline.
 				write(nextLabel, '接下来', cx, cy-328.39*s, 42, nextAlpha);
 				const doc = container.ownerDocument;
-				const fontKey = (metadata.title || '') + '|' + (doc.fonts?.check('53px "rizline"') ?? true);
+				const fontKey = (metadata.title || '') + ':' + (metadata.artist || '') + '|' + (doc.fonts?.check('53px "rizline"') ?? true);
 				if (fontKey !== titleMetrics) {
 					titleMetrics = fontKey;
 					introTitleSize = fitWatchTitle(doc, metadata.title, 700, 5, true);
+					introArtistSize = fitWatchTitle(doc, metadata.artist, 550, 3, true, WATCH_HUD_FONTS, 32);
 				}
 				write(startTitle, metadata.title, cx, cy+(316.2998 - 2*introTitleSize/53)*s, introTitleSize, detailAlpha);
-				write(startArtist, metadata.artist, cx, cy+378.9990*s, 32, detailAlpha);
-				const pillTransform = 'translate(' + (cx-263*s) + ' ' + (cy+455.5*s) + ') scale(' + s + ')';
+				write(startArtist, metadata.artist, cx, cy+378.9990*s, introArtistSize, detailAlpha);
+				const ps = wide ? 0.9 * s : s;
+				const px = wide ? w - 541.7 * s : cx - 263 * s;
+				const py = wide ? h - 120.2 * s : cy + 455.5 * s;
+				const pillTransform = 'translate(' + px + ' ' + py + ') scale(' + ps + ')';
 				pill.setAttribute('transform', pillTransform);
 				pillLight.setAttribute('transform', pillTransform);
 				pill.setAttribute('fill', color);
 				watchPill.setAttribute('opacity', detailAlpha * fade);
-				autograph.setAttribute('x', cx-260*s);
-				autograph.setAttribute('y', cy+458.5*s);
-				autograph.setAttribute('width', 65*s);
-				autograph.setAttribute('height', 65*s);
-				write(watchLabel, '请观赏', cx-181*s, cy+491*s, 26);
+				autograph.setAttribute('x', px + 3 * ps);
+				autograph.setAttribute('y', py + 3 * ps);
+				autograph.setAttribute('width', 65 * ps);
+				autograph.setAttribute('height', 65 * ps);
+				write(watchLabel, '请观赏', px + 82 * ps, py + 35.5 * ps, wide ? 26 * 0.9 : 26);
 				const author = metadata.designer || metadata.chartDesigner;
 				write(illustrator, metadata.illustrator ? '插画设计：'+metadata.illustrator : '', 62*s, h-116.25*s, 24, detailAlpha * fade);
 				write(designer, author ? '关卡设计：'+author : '', 62*s, h-73*s, 24, detailAlpha * fade);
@@ -3525,6 +3603,8 @@
 		const style = doc.createElement('style');
 		style.setAttribute('data-riz-watch-shadowless', '1');
 		style.textContent = [
+			'.rizplayer-container .riz-watch-overlay, .rizplayer-container .riz-watch-hud { font-family: "rizline", "Comfortaa", "Noto Sans SC", "Source Han Sans SC", sans-serif; font-weight: 400; font-synthesis: none; font-kerning: none; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }',
+			'.rizplayer-container .riz-watch-overlay text { font-family: inherit; font-weight: 400; font-kerning: none; }',
 			'.rizplayer-container .riz-watch-overlay { z-index: 3; }',
 			'.rizplayer-container[data-watch-active="1"] .rizplayer-overlay.hidden { opacity: 0 !important; transition: none !important; }',
 			'.rizplayer-container[data-watch-sheet="light"] .rizplayer-controls-wrapper { background: none !important; }',
@@ -3596,9 +3676,9 @@
 			const sideWidth = geometry.pcSideWidth || 0;
 			const clip = geometry.hudClip;
 			const nativeHud = getPortraitWatchHudGeometry(w, h, s);
-			const leftInset = (sideWidth ? 60*s : nativeHud.left) + (clip?.left || 0);
-			const rightInset = (sideWidth ? 60*s : nativeHud.right) + (clip?.right || 0);
-			const baseline = (sideWidth ? 60*s : nativeHud.bottom) + (clip?.bottom || 0);
+			const leftInset = (sideWidth ? 62*s : nativeHud.left) + (clip?.left || 0);
+			const rightInset = (sideWidth ? 62*s : nativeHud.right) + (clip?.right || 0);
+			const baseline = (sideWidth ? 62*s : nativeHud.bottom) + (clip?.bottom || 0);
 			const leftRoom = sideWidth ? Math.max(0, sideWidth - leftInset - 18*s) : w*.46;
 			const rightRoom = sideWidth ? Math.max(0, sideWidth - rightInset - 18*s) : w*.33;
 			if (!fontReady) {
@@ -3701,8 +3781,10 @@
 	}
 
 	function createExportWatchCanvas(doc, ctx, w, h, metadata, assets, options) {
-		const s = options.pcMode ? h / 1080 :
+		const pcWide = !!(options.pcMode && w > h);
+		const hudS = options.pcMode ? h / 1080 :
 			w / h < .5625 ? w / 1080 : Math.sqrt(w * h / (1080 * 1920));
+		const s = pcWide ? Math.sqrt(w * h / (1920 * 1080)) : hudS;
 		const cx = w / 2, cy = h / 2;
 		const badgeSize = Math.max(1, Math.ceil(454 * s));
 		const badge = doc.createElement('canvas');
@@ -3710,17 +3792,19 @@
 		badge.width = badge.height = layer.width = layer.height = badgeSize;
 		const badgeCtx = badge.getContext('2d'), mix = layer.getContext('2d');
 		const source = assets.circle, cover = assets.cover, autograph = assets.autograph;
-		const fonts = '"rizline", "Comfortaa", "Noto Sans SC", "Source Han Sans SC", sans-serif';
+		const fonts = options.hudFonts || '"rizline", "Comfortaa", "Noto Sans SC", "Source Han Sans SC", sans-serif';
 		let lastAccent, hasBadge = false, pillCanvas = null;
-		const titleSize = fitWatchTitle(doc, metadata.title, 700, 5, true);
-		const side = options.pcMode ? Math.max(0, (w - (options.fieldWidth || h * GAME_REFERENCE_ASPECT)) / 2) : 0;
-		const leftInset = (side ? 60 : 66.3183) * s;
-		const rightInset = (side ? 60 : 60.7493) * s;
-		const baseline = side ? 60*s : Math.max(0, .218 * (.5*h - 480*s));
-		const widthLeft = Math.min(side ? Math.max(0, side - leftInset - 18*s) : w*.46, 491.3633*s);
-		const widthRight = Math.min(side ? Math.max(0, side - rightInset - 18*s) : w*.33, 333.10168*s);
+		const titleSize = fitWatchTitle(doc, metadata.title, 700, 5, true, fonts);
+		const artistSize = fitWatchTitle(doc, metadata.artist, 550, 3, true, fonts, 32);
+		const defaultPcFieldW = h * GAME_MAX_ASPECT * computePcGmScale(w, h);
+		const side = options.pcMode ? Math.max(0, (w - (options.fieldWidth || defaultPcFieldW)) / 2) : 0;
+		const leftInset = (side ? 62 : 66.3183) * hudS;
+		const rightInset = (side ? 62 : 60.7493) * hudS;
+		const baseline = side ? 62*hudS : Math.max(0, .218 * (.5*h - 480*hudS));
+		const widthLeft = Math.min(side ? Math.max(0, side - leftInset - 18*hudS) : w*.46, 491.3633*hudS);
+		const widthRight = Math.min(side ? Math.max(0, side - rightInset - 18*hudS) : w*.33, 333.10168*hudS);
 		const hudTitleSize = options.includeHud && widthLeft > 0 ?
-			fitWatchTitle(doc, metadata.title, widthLeft / s, 3) : 0;
+			fitWatchTitle(doc, metadata.title, widthLeft / hudS, 3, false, fonts) : 0;
 		const portraitHud = options.includeHud && !options.pcMode
 			? createPortraitWatchHudPainter(doc, ctx, w, h, metadata, options.hudFonts) : null;
 		const fieldDesigner = metadata.designer;
@@ -3778,10 +3862,11 @@
 		}
 
 		function drawPill(textY, color, alpha) {
+			const ps = pcWide ? 0.9 * s : s;
 			if (!pillCanvas) {
 				pillCanvas = doc.createElement('canvas');
-				pillCanvas.width = Math.max(1, Math.ceil(526*s));
-				pillCanvas.height = Math.max(1, Math.ceil(71*s));
+				pillCanvas.width = Math.max(1, Math.ceil(526*ps));
+				pillCanvas.height = Math.max(1, Math.ceil(71*ps));
 				const pctx = pillCanvas.getContext('2d');
 				pctx.setTransform(pillCanvas.width / 526, 0, 0, pillCanvas.height / 71, 0, 0);
 				songProgressPill(pctx, 0, 0, 526, 71);
@@ -3798,12 +3883,16 @@
 				pctx.fillText('请观赏', 82, 35.5);
 			}
 			ctx.globalAlpha = alpha;
-			ctx.drawImage(pillCanvas, cx-263*s, textY+455.5*s, 526*s, 71*s);
+			if (pcWide) {
+				ctx.drawImage(pillCanvas, w - 541.7 * s, h - 120.2 * s, 526 * ps, 71 * ps);
+			} else {
+				ctx.drawImage(pillCanvas, cx - 263 * s, textY + 455.5 * s, 526 * s, 71 * s);
+			}
 		}
 
-		const caption = (text, x, y, size, alpha, align = 'center', fill = '#494949', baseline = 'middle') => {
+		const caption = (text, x, y, size, alpha, align = 'center', fill = '#494949', baseline = 'middle', unit = s) => {
 			if (!text || !(alpha > 0)) return;
-			ctx.font = size*s + 'px ' + fonts;
+			ctx.font = size*unit + 'px ' + fonts;
 			if ('fontKerning' in ctx) ctx.fontKerning = 'none';
 			ctx.globalAlpha = alpha;
 			ctx.textAlign = align;
@@ -3812,34 +3901,60 @@
 			ctx.fillText(text, x, y);
 		};
 
+		const hudLine = (text, x, bottomAnchorY, pt, alpha, align, fill) => {
+			if (!text || !(alpha > 0)) return;
+			const em = pt * hudS;
+			ctx.font = '400 ' + em + 'px ' + fonts;
+			if ('fontKerning' in ctx) ctx.fontKerning = 'none';
+			const m = ctx.measureText(text || 'M');
+			const A = m.fontBoundingBoxAscent, D = m.fontBoundingBoxDescent;
+			const shift = Number.isFinite(A) && Number.isFinite(D) ? (A - D - em) / 2 : -0.16 * em;
+			ctx.globalAlpha = alpha;
+			ctx.textAlign = align;
+			ctx.textBaseline = 'alphabetic';
+			ctx.fillStyle = fill;
+			ctx.fillText(text, x, bottomAnchorY + shift);
+		};
+
 		const hud = (meta, accent, alpha) => {
 			if (!(alpha > 0) || !hudTitleSize) return;
 			if (portraitHud) return portraitHud(accent, alpha);
+			const artistMaxW = Math.min(widthLeft, 341.23 * hudS);
+			if (artistMaxW > 0 && meta.artist) {
+				ctx.save();
+				ctx.beginPath();
+				ctx.rect(leftInset, 0, artistMaxW, h);
+				ctx.clip();
+				hudLine(meta.artist, leftInset, h - baseline - 65 * hudS, 24, alpha, 'left', accent);
+				ctx.restore();
+			}
 			ctx.save();
 			ctx.beginPath();
 			ctx.rect(leftInset, 0, widthLeft, h);
 			ctx.clip();
-			caption(meta.title, leftInset, h-baseline, hudTitleSize, alpha, 'left', accent, 'bottom');
-			caption(meta.artist, leftInset, h-baseline-65*s, 24, alpha, 'left', accent, 'bottom');
+			hudLine(meta.title, leftInset, h - baseline, hudTitleSize, alpha, 'left', accent);
 			ctx.restore();
-			ctx.save();
-			ctx.beginPath();
-			ctx.rect(w-rightInset-widthRight, 0, widthRight, h);
-			ctx.clip();
-			caption(meta.copyright, w-rightInset, h-baseline, 24, alpha, 'right', 'rgba(0,0,0,.2980392)', 'bottom');
-			ctx.restore();
+			if (widthRight > 0 && meta.copyright) {
+				ctx.save();
+				ctx.beginPath();
+				ctx.rect(w - rightInset - widthRight, 0, widthRight, h);
+				ctx.clip();
+				hudLine(meta.copyright, w - rightInset, h - baseline, 24, alpha, 'right', 'rgba(0,0,0,.2980392)');
+				ctx.restore();
+			}
 		};
 
 		return function paint(phase, elapsed) {
 			const startup = phase === 'intro';
 			if (!startup && phase !== 'outro') return;
 			const { revealTime, fade, approach, rise, y } = watchPhaseFrame(startup, elapsed, s, cy);
-			const color = options.getAccent(startup ? 0 : undefined) || '#00c0ff';
+			const color = options.getAccent(0) || '#00c0ff';
+			const hudColor = options.getAccent(startup ? 0 : undefined) || color;
 			ctx.save();
 			try {
 				ctx.setTransform(1, 0, 0, 1, 0, 0);
 				ctx.globalCompositeOperation = 'source-over';
-				hud(metadata, color, startup ?
+				hud(metadata, hudColor, startup ?
 					watchInOutSine((revealTime - (WATCH_INTRO - WATCH_HUD_REVEAL_LEAD)) / WATCH_HUD_REVEAL_DURATION) : 1);
 				ctx.globalAlpha = startup ? fade : 2*approach-approach*approach;
 				ctx.fillStyle = '#fff';
@@ -3855,7 +3970,7 @@
 				const detailAlpha = watchInOutSine((revealTime - 1) / 1.2);
 				caption('接下来', cx, textY-328.39*s, 42, labelAlpha);
 				caption(metadata.title, cx, textY+(316.2998 - 2*titleSize/53)*s, titleSize, detailAlpha);
-				caption(metadata.artist, cx, textY+378.9990*s, 32, detailAlpha);
+				caption(metadata.artist, cx, textY+378.9990*s, artistSize, detailAlpha);
 				const pillAlpha = detailAlpha * fade;
 				if (pillAlpha > 0) drawPill(textY, color, pillAlpha);
 				caption(metadata.illustrator && '插画设计：' + metadata.illustrator, 62*s, h-116.25*s, 24, pillAlpha, 'left');
@@ -4011,7 +4126,17 @@
 		 * 按宽高比计算判定线的 Y 偏移
 		 * 让判定环 (而不只是判定线) 位于下遮罩之上
 		 */
+		pinGameCanvasAspect(canvas = this.gameCanvas, outW = this.canvas?.width, outH = this.canvas?.height) {
+			if (!canvas) return;
+			const gmScale = computePcGmScale(outW, outH);
+			pcCanvasGmScale.set(canvas, gmScale);
+			nativeFullscreenAspect.set(canvas, GAME_MAX_ASPECT * gmScale);
+		}
+
 		getJudgeLineOffset() {
+			if (this.pcMode && this.gameCanvas && !pcCanvasGmScale.has(this.gameCanvas)) {
+				this.pinGameCanvasAspect(this.gameCanvas);
+			}
 			const cvs = this.pcMode && this.gameCanvas ? this.gameCanvas : this.canvas;
 			return getSceneOriginY(cvs) - JUDGE_WORLD_Y * getSceneUnit(cvs) - cvs.height / 2;
 		}
@@ -4023,6 +4148,8 @@
 			this.bindControlsFocusRetention();
 			this.bindPreviewBrightnessSetting();
 			this.bindSongProgress();
+			this.bindPcParticlesSetting();
+			this.preloadRizlineFont();
 			this.bindCustomRatioSetting();
 			this.bindPreviewFpsSetting();
 			this.bindFullscreenModeSetting();
@@ -4724,8 +4851,8 @@
 			const scrim = this._gestureScrim;
 			if (scrim) {
 				// PC 播放画面两侧也接收触摸手势，但调光仍只作用于中央谱面。
-				const chartWidth = this.pcMode && this.gameCanvas?.height > 0
-					? Math.min(w, h * this.gameCanvas.width / this.gameCanvas.height) : w;
+				const chartWidth = this.pcMode
+					? Math.min(w, h * GAME_MAX_ASPECT * computePcGmScale(w, h)) : w;
 				const hasBox = chartWidth > 0 && h > 0;
 				if (hasBox) position(scrim, x + (w - chartWidth) / 2, y, chartWidth, h);
 				const display = hasBox && this._gestureBrightness < 1 ? 'block' : 'none';
@@ -4890,9 +5017,10 @@
 				this.canvas.height = 1080;
 				this.canvas.style.aspectRatio = '16/9';
 
-				// 创建离屏谱面画布 (9:16)
+				// 创建离屏谱面画布 (9:16)，高分屏桌面启用 DPR 渲染上限 (最高 2560x1440)
 				this.ensureGameCanvas();
-				this.resizePreview(this.canvas.width, this.canvas.height, 1);
+				const pcDpr = Math.min(this.maxRenderPixelRatio, Math.max(1, Number(window.devicePixelRatio) || 1));
+				this.resizePreview(this.canvas.width, this.canvas.height, pcDpr);
 
 				// 设置谱面画布变换
 				this.gameCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -6281,6 +6409,8 @@
 			if (glr) {
 				if (this.pcMode && mainCanvas) {
 					glr.setScissor(false);
+					glr.setMaskMode(0);
+					this.drawPCSideParticles(time, tick, mainCanvas.width, mainCanvas.height);
 					this.drawHitEffects(time, tick);
 					this.canvas = mainCanvas;
 					this.ctx = mainCtx;
@@ -6307,6 +6437,13 @@
 				this._compositePC(tick, time, deferExportWatermark);
 			}
 			if (!this.exportMode && this._songProgressTicks != null) this.updateSongProgressTheme(tick);
+			if (!this.exportMode && this._watchHud && !this._watchPhase && this.watchOption('hud')) {
+				const dynHud = this.chart?.themes?.length ? this.getDynamicUiThemeColor(tick) : undefined;
+				if (dynHud && dynHud !== this._lastLiveWatchHudColor) {
+					this._lastLiveWatchHudColor = dynHud;
+					this.paintWatchDisplay();
+				}
+			}
 		}
 
 		drawNativeNoteLayer(tick, zoom, scene, livePreview, timeSeconds, lineFrame, suppressJudgement = false) {
@@ -6586,6 +6723,9 @@
 			// 2. 将谱面画布叠加到中央
 			ctx.drawImage(gc, gameX, 0, gameW, cvs.height);
 
+			// 2.5 Steam 25977441 Level6-ParticlePlayer (LoopPartical Left/Right): 在侧栏绘制环境散景圆粒子
+			this.drawPCSideParticles(time, tick, cvs.width, cvs.height);
+
 			// 3. 在主画布绘制打击特效，使其可以延伸到两侧
 			// 临时将 this.canvas 指向谱面画布，让特效按谱面尺寸缩放，
 			// 但绘图仍走设置了正确变换的主画布 ctx。
@@ -6607,16 +6747,124 @@
 		/**
 		 * 导出 PC 画面时，在侧栏绘制曲名、艺术家和版权信息
 		 */
+		/**
+		 * Steam 25977441 Level6-ParticlePlayer (LoopPartical Left/Right):
+		 * 正交相机高 10 wu，左右两侧 (-8.0, -2.84)*gmScale 发射 [30°, 90°] 散景圆粒子（无状态确定性求值）。
+		 */
+		drawPCSideParticles(time, tick, outW, outH) {
+			if (!this.pcMode || this._pcParticlesEnabled === false) return;
+			if (!(outW > 0 && outH > 0)) return;
+			const gmScale = computePcGmScale(outW, outH);
+			if (outW <= outH * GAME_MAX_ASPECT * gmScale + 4) return;
+			const color = this.getThemeColor(tick, 2);
+			const colorAlpha01 = (color.a ?? 255) / 255;
+			if (!(colorAlpha01 > 0)) return;
+
+			const wuPx = outH / CAMERA_HEIGHT;
+			const leftX0 = outW / 2 - 8.0 * gmScale * wuPx;
+			const rightX0 = outW / 2 + 8.0 * gmScale * wuPx;
+			const originY = outH * 0.5 + 2.84 * gmScale * wuPx;
+			const t = Math.max(0, Number(time) || 0);
+			const glr = this._activeGl;
+			const ctx = glr ? null : this.ctx;
+			if (!glr && !ctx) return;
+
+			let seedBase = this._pcBokehSeed;
+			if (seedBase == null) {
+				let h = 0x25977441;
+				const s = String(this.songName || '');
+				for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+				seedBase = this._pcBokehSeed = (h >>> 0) || 0x25977441;
+			}
+			const hash01 = n => {
+				let x = Math.imul(n ^ (n >>> 16), 0x45d9f3b);
+				x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+				return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
+			};
+
+			const rCol = Math.round(color.r) || 0;
+			const gCol = Math.round(color.g) || 0;
+			const bCol = Math.round(color.b) || 0;
+			const rgbStr = glr ? '' : ('rgb(' + rCol + ',' + gCol + ',' + bCol + ')');
+			if (!glr) {
+				ctx.save();
+				ctx.setTransform(1, 0, 0, 1, 0, 0);
+				ctx.globalCompositeOperation = 'source-over';
+				ctx.fillStyle = rgbStr;
+			}
+
+			// kind 0: GO=70/72 (rate=3.0/s, startSize=[0.3, 2.0]*gmScale, v0=0.20270538)
+			// kind 1: GO=69/67 (rate=1.5/s, startSize=3.0*gmScale, v0=0.54054260)
+			const LIFE = 1.5;
+			const AT1 = 37779 / 65535;
+			const AT2 = 56283 / 65535;
+			const MIN_A = 0.0745098069;
+			const SPAN_A = 0.2705882490 - MIN_A;
+
+			for (let side = 0; side < 2; side++) {
+				const x0 = side === 0 ? leftX0 : rightX0;
+				const dirSign = side === 0 ? 1 : -1;
+				for (let kind = 0; kind < 2; kind++) {
+					const rate = kind === 0 ? 3.0 : 1.5;
+					const lookback = kind === 0 ? 5 : 3;
+					const v0 = kind === 0 ? 0.2027053833 : 0.5405426025;
+					const kMax = Math.floor(t * rate);
+					const streamSalt = Math.imul(side * 2 + kind + 1, 0x27d4eb2d) ^ seedBase;
+					for (let k = kMax - lookback; k <= kMax; k++) {
+						const hSlot = (Math.imul(k, 0x165667b1) ^ streamSalt) | 0;
+						const jitter = 0.08 + 0.84 * hash01(hSlot);
+						const age = t - (k + jitter) / rate;
+						if (!(age > 0 && age < LIFE)) continue;
+						const u = age / LIFE;
+						let env;
+						if (u < AT1) env = u / AT1;
+						else if (u <= AT2) env = 1;
+						else env = (1 - u) / (1 - AT2);
+						const peakA = MIN_A + SPAN_A * hash01(hSlot + 0x9e3779b9);
+						const alpha = peakA * env * colorAlpha01;
+						if (!(alpha > 0.002)) continue;
+
+						const theta = (Math.PI / 6) + (Math.PI / 3) * hash01(hSlot + 0x517cc1b7);
+						const speedWu = (2.0 + hash01(hSlot + 0x85ebca6b)) * gmScale;
+						const distPx = speedWu * age * wuPx;
+						const cx = x0 + dirSign * Math.cos(theta) * distPx;
+						const cy = originY - Math.sin(theta) * distPx;
+
+						const startSizeWu = (kind === 0 ? (0.3 + 1.7 * hash01(hSlot + 0xc2b2ae35)) : 3.0) * gmScale;
+						const u2 = u * u, u3 = u2 * u;
+						const sizeMul = (2 * u3 - 3 * u2 + 1) * v0 + (u3 - 2 * u2 + u) * 1.3030786514 + (-2 * u3 + 3 * u2);
+						const radiusPx = 0.5 * startSizeWu * sizeMul * wuPx;
+						if (!(radiusPx > 0.5)) continue;
+						if (cx + radiusPx < 0 || cx - radiusPx > outW || cy + radiusPx < 0 || cy - radiusPx > outH) continue;
+
+						if (glr) {
+							const aByte = Math.min(255, Math.max(1, Math.round(alpha * 255)));
+							glr.emitScreenDisk(cx, cy, radiusPx, glPackRGBA(rCol, gCol, bCol, aByte));
+						} else {
+							ctx.globalAlpha = alpha;
+							ctx.beginPath();
+							ctx.arc(cx, cy, radiusPx, 0, Math.PI * 2);
+							ctx.fill();
+						}
+					}
+				}
+			}
+
+			if (!glr) {
+				ctx.restore();
+			}
+		}
+
 		_drawPCWatermark(tick, gameX, gameW) {
 			const ctx = this.ctx;
 			const cvs = this.canvas;
 			const panelW = gameX;
 			if (panelW < 50) return;
 
-			const effectColorStr = this.getStaticSongThemeColor();
+			const effectColorStr = this.getDynamicUiThemeColor(tick);
 			const fonts = this._exportSongInfoFonts || WATCH_HUD_FONTS;
 			const s = cvs.height / 1080;
-			const padding = 60 * s;
+			const padding = 62 * s;
 			const bottomY = cvs.height - padding;
 			const maxLeftW = Math.max(0, panelW - padding - 18 * s);
 			const maxRightW = Math.max(0, panelW - padding - 18 * s);
@@ -6628,46 +6876,37 @@
 			ctx.globalAlpha = 1;
 			if ('fontKerning' in ctx) ctx.fontKerning = 'none';
 
-			const artistName = this.exportArtistName || '';
-			if (artistName) {
+			const drawRole = (text, x, anchorBottomY, pt, boxW, align, fill) => {
+				if (!text || !(boxW > 0)) return;
+				const em = pt * s;
 				ctx.save();
 				ctx.beginPath();
-				ctx.rect(padding, 0, Math.min(maxLeftW, 341.23 * s), cvs.height);
+				ctx.rect(align === 'right' ? x - boxW : x, 0, boxW, cvs.height);
 				ctx.clip();
-				ctx.font = '400 ' + (24 * s) + 'px ' + fonts;
-				ctx.fillStyle = effectColorStr;
-				ctx.textAlign = 'left';
-				ctx.textBaseline = 'bottom';
-				ctx.fillText(artistName, padding, bottomY - 65 * s);
+				ctx.font = '400 ' + em + 'px ' + fonts;
+				if ('fontKerning' in ctx) ctx.fontKerning = 'none';
+				const m = ctx.measureText(text || 'M');
+				const A = m.fontBoundingBoxAscent, D = m.fontBoundingBoxDescent;
+				const shift = Number.isFinite(A) && Number.isFinite(D) ? (A - D - em) / 2 : -0.16 * em;
+				ctx.fillStyle = fill;
+				ctx.textAlign = align;
+				ctx.textBaseline = 'alphabetic';
+				ctx.fillText(text, x, anchorBottomY + shift);
 				ctx.restore();
+			};
+
+			const artistName = this.exportArtistName || '';
+			if (artistName) {
+				drawRole(artistName, padding, bottomY - 65 * s, 24, Math.min(maxLeftW, 341.23 * s), 'left', effectColorStr);
 			}
 
 			const songText = this.songName || 'Untitled';
 			const titleBoxW = Math.min(maxLeftW, 491.3633 * s);
 			const titlePt = fitWatchTitle(this.container?.ownerDocument || document, songText, titleBoxW / s, 3, false, fonts);
-			ctx.save();
-			ctx.beginPath();
-			ctx.rect(padding, 0, titleBoxW, cvs.height);
-			ctx.clip();
-			ctx.font = '400 ' + (titlePt * s) + 'px ' + fonts;
-			ctx.fillStyle = effectColorStr;
-			ctx.textAlign = 'left';
-			ctx.textBaseline = 'bottom';
-			ctx.fillText(songText, padding, bottomY);
-			ctx.restore();
+			drawRole(songText, padding, bottomY, titlePt, titleBoxW, 'left', effectColorStr);
 
 			if (maxRightW > 0) {
-				const copyW = Math.min(maxRightW, 333.10168 * s);
-				ctx.save();
-				ctx.beginPath();
-				ctx.rect(cvs.width - padding - copyW, 0, copyW, cvs.height);
-				ctx.clip();
-				ctx.font = '400 ' + (24 * s) + 'px ' + fonts;
-				ctx.fillStyle = 'rgba(0,0,0,.2980392)';
-				ctx.textAlign = 'right';
-				ctx.textBaseline = 'bottom';
-				ctx.fillText(`©${new Date().getFullYear()} Pigeon Games`, cvs.width - padding, bottomY);
-				ctx.restore();
+				drawRole(`©${new Date().getFullYear()} Pigeon Games`, cvs.width - padding, bottomY, 24, Math.min(maxRightW, 333.10168 * s), 'right', 'rgba(0,0,0,.2980392)');
 			}
 
 			ctx.restore();
@@ -6825,6 +7064,17 @@
 		// 片头/退场圆章与底部/PC侧栏曲目信息固定使用开局静态不透明歌曲主色，不随 Riztime 变色或继承特效半透明 alpha。
 		getStaticSongThemeColor() {
 			const c = this.chart?.themes?.length ? this._getThemeColorByIndex(0, 2) : SONG_PROGRESS_THEME_FALLBACK;
+			const r = Number.isFinite(c?.r) ? Math.round(c.r) : SONG_PROGRESS_THEME_FALLBACK.r;
+			const g = Number.isFinite(c?.g) ? Math.round(c.g) : SONG_PROGRESS_THEME_FALLBACK.g;
+			const b = Number.isFinite(c?.b) ? Math.round(c.b) : SONG_PROGRESS_THEME_FALLBACK.b;
+			return 'rgb(' + r + ',' + g + ',' + b + ')';
+		}
+
+		// Steam 25977441 NormalModeInLevelController.SetUiColor (0x3C1550) & sharedassets4.assets uiImages:
+		// 游玩态 TrackName 与 Artist 位于 uiImages 列表内，随 Riztime 过渡按 getThemeColor(tick, 2) 实时变色。
+		getDynamicUiThemeColor(tick = this.currentTick) {
+			const safeTick = Number.isFinite(tick) ? tick : 0;
+			const c = this.chart?.themes?.length ? this.getThemeColor(safeTick, 2) : SONG_PROGRESS_THEME_FALLBACK;
 			const r = Number.isFinite(c?.r) ? Math.round(c.r) : SONG_PROGRESS_THEME_FALLBACK.r;
 			const g = Number.isFinite(c?.g) ? Math.round(c.g) : SONG_PROGRESS_THEME_FALLBACK.g;
 			const b = Number.isFinite(c?.b) ? Math.round(c.b) : SONG_PROGRESS_THEME_FALLBACK.b;
@@ -7182,12 +7432,30 @@
 			return tintImgCached(tex, color, tex.naturalWidth, tex.naturalHeight);
 		}
 
+		preloadRizlineFont() {
+			const doc = this.container?.ownerDocument || document;
+			ensureWatchShadowlessStyles(doc);
+			const fonts = doc?.fonts;
+			if (!fonts?.load) return;
+			const sample = (this.songName || 'Rizline') + ' ©2026 Pigeon Games 接下来 请观赏';
+			Promise.all([
+				fonts.load('400 24px "rizline"', sample),
+				fonts.load('400 53px "rizline"', sample)
+			]).then(() => {
+				if (this._watchHud || this._watchPhase) this.paintWatchDisplay();
+			}, () => {});
+		}
+
 		async prepareExportSongInfo(artist, signal) {
 			const fonts = (this.container?.ownerDocument || document).fonts;
 			if (!fonts?.load) return WATCH_HUD_FONTS;
-			const load = Promise.resolve().then(() => fonts.load('400 53px "rizline"', [this.songName, artist, '©Pigeon Games'].join(' ')));
-			const ready = await waitForExportWatchData(load, null, signal, 1200);
-			return ready?.length ? WATCH_HUD_FONTS : WATCH_HUD_FALLBACK_FONTS;
+			const sample = [this.songName, artist, '©2026 Pigeon Games 接下来 请观赏 插画设计 关卡设计'].join(' ');
+			const load = Promise.resolve().then(() => Promise.all([
+				fonts.load('400 24px "rizline"', sample),
+				fonts.load('400 53px "rizline"', sample)
+			]));
+			await waitForExportWatchData(load, null, signal, 8000);
+			return WATCH_HUD_FONTS;
 		}
 
 		drawWatermark() {
@@ -7212,7 +7480,7 @@
 				ctx.save();
 				ctx.setTransform(1, 0, 0, 1, 0, 0);
 				ctx.globalCompositeOperation = 'source-over';
-				slot.paint(this.getStaticSongThemeColor(), 1);
+				slot.paint(this.getDynamicUiThemeColor(this.currentTick), 1);
 				ctx.restore();
 				return;
 			}
@@ -8122,20 +8390,25 @@
 		}
 
 		getExportSongArtist() {
-			const cached = this._watchMetadata?.artist;
+			const platform = this.pcMode ? 'pc' : 'pe';
+			const cached = this._watchMetadataByPlatform?.[platform]?.artist || this._watchMetadata?.artist;
 			if (cached) return cached;
 			const scope = this.container;
-			const options = { root: this._watchMetadataRoot, artistOnly: true };
+			const options = { root: this._watchMetadataRoot, artistOnly: true, platform };
 			const localArtist = readWatchMetadata(scope, options).artist;
 			return localArtist || loadWatchMetadata(scope, options).then(meta => meta.artist);
 		}
 
 		getWatchMetadata(needCover = false) {
 			const scope = this.container;
-			const options = this._watchMetadataRoot ? { root: this._watchMetadataRoot } : undefined;
-			this._watchMetadata ||= readWatchMetadata(scope, options);
-			const queueCover = () => {
-				const url = this._watchMetadata?.coverUrl;
+			const platform = this.pcMode ? 'pc' : 'pe';
+			const byPlat = this._watchMetadataByPlatform ||= {};
+			const byProm = this._watchMetadataPromiseByPlatform ||= {};
+			const options = this._watchMetadataRoot ? { root: this._watchMetadataRoot, platform } : { platform };
+			const metaCur = byPlat[platform] ||= readWatchMetadata(scope, options);
+			this._watchMetadata = metaCur;
+			const queueCover = (m) => {
+				const url = m?.coverUrl;
 				if (url && this._watchCoverEntry?.url !== url) {
 					const entry = this._watchCoverEntry = watchPreloadArtwork(scope.ownerDocument, url);
 					entry?.promise.then(() => {
@@ -8143,15 +8416,18 @@
 					});
 				}
 			};
-			if (needCover) queueCover();
-			if (!this._watchMetadataPromise && (this.watchOption('hud') || needCover)) {
-				this._watchMetadataPromise = loadWatchMetadata(scope, options).then(meta => {
-					this._watchMetadata = meta;
-					queueCover();
-					this.paintWatchDisplay();
+			if (needCover) queueCover(metaCur);
+			if (!byProm[platform] && (this.watchOption('hud') || needCover)) {
+				byProm[platform] = loadWatchMetadata(scope, options).then(meta => {
+					byPlat[platform] = meta;
+					if ((this.pcMode ? 'pc' : 'pe') === platform) {
+						this._watchMetadata = meta;
+						queueCover(meta);
+						this.paintWatchDisplay();
+					}
 				}).catch(() => {});
 			}
-			return this._watchMetadata;
+			return metaCur;
 		}
 
 		prepareWatchMasks() {
@@ -8242,11 +8518,11 @@
 			const geometry = { width, height };
 			const wide = this.pcMode && width > height;
 			if (wide) {
-				// 使用整个 PC 合成画面的外框。离屏谱面只用于确定两侧可放文字的宽度。
-				const field = this.gameCanvas;
-				const fieldAspect = field?.width > 0 && field.height > 0 ? field.width / field.height : GAME_REFERENCE_ASPECT;
+				// 使用整个 PC 合成画面的外框：HUD 按 1080p 高度匹配，CutIn 按 1920x1080 (match=0.5) 匹配。
+				geometry.pcMode = true;
 				geometry.scale = height / 1080;
-				geometry.pcSideWidth = Math.max(0, (width - height * fieldAspect) / 2);
+				geometry.introScale = Math.sqrt((width * height) / (1920 * 1080));
+				geometry.pcSideWidth = Math.max(0, (width - height * GAME_MAX_ASPECT * computePcGmScale(width, height)) / 2);
 			}
 			if (showHud) {
 				// 内嵌画布可能被播放器裁掉一截。文字按可见边缘落位，片头遮罩仍按原画布画。
@@ -8274,6 +8550,10 @@
 			const displayMeta = { ...meta, coverUrl: cover?.state === 'ready' ? cover.url : '',
 				designer: meta?.chartDesigners?.[watchChartCreditKey(this.normalDiffs[this.currentDiffIndex])] };
 			const accent = this.chart?.themes?.length ? this.getStaticSongThemeColor() : undefined;
+			const hudAccent = this.chart?.themes?.length
+				? this.getDynamicUiThemeColor(phase?.type === 'intro' ? 0 : this.currentTick)
+				: undefined;
+			this._lastLiveWatchHudColor = hudAccent;
 			if (showHud) {
 				if (!this._watchHud) {
 					this._watchHud = makeWatchHud(stage);
@@ -8285,7 +8565,7 @@
 				const revealTime = phase?.type === 'intro' ? phase.elapsed - revealStart :
 					phase?.type === 'outro' ? WATCH_HUD_REVEAL_DURATION :
 					Math.max(0, Number(songTime) || 0) + (this.watchOption('intro') ? WATCH_HUD_REVEAL_LEAD : 0);
-				this._watchHud.paint(true, revealTime, { ...meta, hudColor: accent }, geometry);
+				this._watchHud.paint(true, revealTime, { ...meta, hudColor: hudAccent }, geometry);
 			} else {
 				this._watchHud?.paint(false);
 			}
@@ -8748,6 +9028,7 @@
 				this.gameCanvas = document.createElement('canvas');
 				this.gameCtx = this.gameCanvas.getContext('2d');
 			}
+			this.pinGameCanvasAspect(this.gameCanvas);
 		}
 
 		resizePreview(width, height, pixelRatio) {
@@ -8781,7 +9062,9 @@
 			this.scheduleChartSwipeLayout();
 			this.scheduleWatchGeometry();
 			if (this.pcMode && this.gameCanvas) {
-				const gameW = Math.max(1, Math.round(h * GAME_REFERENCE_ASPECT));
+				const gmScale = computePcGmScale(w, h);
+				this.pinGameCanvasAspect(this.gameCanvas, w, h);
+				const gameW = Math.max(1, Math.ceil(h * GAME_MAX_ASPECT * gmScale));
 				if (this.gameCanvas.height !== h) this.gameCanvas.height = h;
 				if (this.gameCanvas.width !== gameW) this.gameCanvas.width = gameW;
 			}
@@ -9495,6 +9778,56 @@
 			});
 		}
 
+		bindPcParticlesSetting() {
+			const PREF = 'rizplayer.pcParticles.v1';
+			const EVT = 'rizplayer:pc-particles';
+			let enabled = true;
+			try { enabled = window.localStorage?.getItem(PREF) !== 'off'; } catch (_) {}
+			this._pcParticlesEnabled = enabled;
+			const group = this.container.querySelector('.rizplayer-drawer-group');
+			const panel = group?.querySelector('.rizplayer-drawer-panel');
+			if (panel) {
+				const label = document.createElement('label');
+				const control = document.createElement('input');
+				label.className = 'rizplayer-pc-particles-setting';
+				label.style.cssText =
+					'display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;white-space:nowrap';
+				control.className = 'rizplayer-pc-particles-switch';
+				control.type = 'checkbox';
+				control.setAttribute('role', 'switch');
+				control.checked = this._pcParticlesEnabled;
+				control.style.cssText = 'accent-color:#767676;flex:0 0 auto';
+				label.appendChild(control);
+				const text = document.createElement('span');
+				text.textContent = 'PC 两侧氛围粒子';
+				label.appendChild(text);
+				panel.appendChild(label);
+				this._pcParticlesSwitch = control;
+				control.addEventListener('change', () => {
+					this.setPcParticlesEnabled(control.checked);
+					try { window.localStorage?.setItem(PREF, control.checked ? 'on' : 'off'); } catch (_) {}
+					window.dispatchEvent(new CustomEvent(EVT, { detail: control.checked }));
+				});
+			}
+			window.addEventListener(EVT, event => {
+				if (typeof event.detail === 'boolean') this.setPcParticlesEnabled(event.detail);
+			});
+			window.addEventListener('storage', event => {
+				if (event.key === PREF) this.setPcParticlesEnabled(event.newValue !== 'off');
+			});
+		}
+
+		setPcParticlesEnabled(enabled) {
+			const next = !!enabled;
+			if (this._pcParticlesEnabled === next) return;
+			this._pcParticlesEnabled = next;
+			if (this._pcParticlesSwitch) this._pcParticlesSwitch.checked = next;
+			if (this.pcMode && this.chart && (!this.isPlaying || this.isPaused)) {
+				const t = this._progressScrub?.time ?? (this.isPaused ? this.pauseTime : 0);
+				this.render(Math.max(0, Number(t) || 0));
+			}
+		}
+
 		setSongProgressEnabled(enabled) {
 			if (this._songProgressEnabled === enabled) return;
 			this._songProgressEnabled = enabled;
@@ -9687,13 +10020,16 @@
 			const chart = this.chart;
 			const key = watchChartCreditKey(this.normalDiffs?.[this.currentDiffIndex]);
 			const signal = options.signal;
-			const local = readWatchMetadata(scope, { root: this._watchMetadataRoot });
+			const platform = options.pcMode ? 'pc' : 'pe';
+			const metaOpts = { root: this._watchMetadataRoot, platform };
+			const local = readWatchMetadata(scope, metaOpts);
 			const select = value => value.title === local.title;
-			const cached = this._watchMetadata && select(this._watchMetadata) ? this._watchMetadata : local;
+			const byPlat = this._watchMetadataByPlatform?.[platform];
+			const cached = byPlat && select(byPlat) ? byPlat : local;
 			const hasMetadata = cached.coverUrl && (cached.artist || options.artist === '') &&
 				cached.illustrator && (!key || cached.chartDesigners?.[key]);
 			const metadata = hasMetadata ? Promise.resolve(cached) :
-				waitForExportWatchData(loadWatchMetadata(scope, { root: this._watchMetadataRoot }), cached, signal, 4500);
+				waitForExportWatchData(loadWatchMetadata(scope, metaOpts), cached, signal, 4500);
 			const circleRequest = signal?.aborted ? null : waitForExportWatchData(getWatchCircleSource(doc).ready, null, signal, 3200);
 			const assets = [circleRequest,
 				loadExportWatchImage(doc, WATCH_AUTOGRAPH_URL, signal),
@@ -9707,7 +10043,7 @@
 			};
 			return createExportWatchCanvas(doc, ctx, width, height, display, { circle, cover, autograph }, {
 				...options,
-				getAccent: () => this.chart === chart && chart?.themes?.length ? this.getStaticSongThemeColor() : undefined
+				getAccent: tick => this.chart === chart && chart?.themes?.length ? (tick === 0 ? this.getStaticSongThemeColor() : this.getDynamicUiThemeColor(tick)) : undefined
 			});
 		}
 
@@ -10316,6 +10652,7 @@
 			} else {
 				const [w, h] = this.pcMode ? [16, 9] : this.ratio.split(':').map(Number);
 				const aspect = w / h;
+				if (this.pcMode) this.ensureGameCanvas();
 				const viewport = this._webFullscreen ? this.getFullscreenContentBox(this.container) : null;
 				const height = Math.max(1, Math.min(viewport?.height ?? window.innerHeight,
 					(viewport?.width ?? window.innerWidth) / aspect));

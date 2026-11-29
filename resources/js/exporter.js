@@ -2198,12 +2198,14 @@
 				// 按所选比例启用 PC 模式。
 				if (exportRatio === 'pc') {
 					this.player.pcMode = true;
-					// 创建 PC 模式的游戏区画布。
+					// 创建 PC 模式的游戏区画布（Steam 25977441 GameSceneCanvas: 9/14.5 * gmScale）。
+					const gmScale = width > 0 && height > 0 ? Math.min(1, (width / height) / (16 / 9)) : 1;
 					const gameCanvas = document.createElement('canvas');
-					gameCanvas.width = Math.round(height * 9 / 16);
+					gameCanvas.width = Math.max(1, Math.ceil(height * (9 / 14.5) * gmScale));
 					gameCanvas.height = height;
 					this.player.gameCanvas = gameCanvas;
 					this.player.gameCtx = gameCanvas.getContext('2d');
+					this.player.pinGameCanvasAspect?.(gameCanvas, width, height);
 				} else {
 					this.player.pcMode = false;
 				}
@@ -2223,7 +2225,7 @@
 				this.player.exportMode = true;
 				this.artistName = artistName;
 				this.player.exportArtistName = artistName;
-				if (visualOptions.songInfo && !this.player.pcMode) {
+				if (visualOptions.songInfo) {
 					const signal = this.abortController.signal;
 					this.player._exportSongInfoFonts = await this.player.prepareExportSongInfo?.(artistName, signal);
 					if (signal.aborted) throw new Error('Export cancelled');
@@ -2243,7 +2245,7 @@
 					this._exportWatchPainter = await createFallbackWaits(signal).run(() =>
 						this.player.createExportWatchPainter(exportCtx, width, height, {
 							artist: artistName, pcMode: this.player.pcMode,
-							fieldWidth: this.player.pcMode ? this.player.gameCanvas.width : width,
+							fieldWidth: this.player.pcMode && this.player.gameCanvas ? this.player.gameCanvas.width * (height / this.player.gameCanvas.height) : width,
 							includeHud: visualOptions.songInfo, hudFonts: this.player._exportSongInfoFonts, signal
 						})
 					);
