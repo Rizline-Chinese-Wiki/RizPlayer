@@ -1,3 +1,5 @@
+/*@nomin*/
+// MediaWiki ResourceLoader minification can misparse this renderer.
 /**
  * RizPlayer - MediaWiki 谱面播放器
  * 参考 ch-rzl 项目移植 (https://github.com/CHCAT1320/ch-rzl)
