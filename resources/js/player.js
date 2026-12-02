@@ -11621,6 +11621,13 @@
 				&& a.canvasIndex === b.canvasIndex && a.easeType === 0
 				&& Number.isFinite(a.nativeJudgedFloor) && a.nativeJudgedFloor === b.nativeJudgedFloor
 				&& this.lineColor.length === 0 && this.judgeRingColor.length === 1);
+			const palette = this.judgeRingColor[0];
+			this.singleInstantRingTick = this.points.length === 2 && a.time === b.time
+				&& a.canvasIndex === b.canvasIndex
+				&& Number.isFinite(a.nativeJudgedFloor) && a.nativeJudgedFloor === b.nativeJudgedFloor
+				&& this.judgeRingColor.length === 1 && palette?.startColor?.a > 0
+				&& palette.startColor.a === palette.endColor?.a
+				? nativeF32(a.time) : null;
 
 			// 优化：把几何计算与绘制分开
 			// 用对象池减轻 GC 压力
@@ -11832,7 +11839,9 @@
 				const ringStart = point.fTime, ringEnd = nextPoint.fTime;
 				let ringAtTick;
 				if (instant || !(ringStart < ringEnd)) {
-					ringAtTick = tick >= point.time && tick < (instant ? point.time + 0.4 : nextPoint.time);
+					// Preserve the exact-tick position, but do not continue beyond the APK group lifetime.
+					ringAtTick = !(this.singleInstantRingTick !== null && ringTick > this.singleInstantRingTick)
+						&& tick >= point.time && tick < (instant ? point.time + 0.4 : nextPoint.time);
 				} else if (ringTick === ringStart) {
 					const prior = this.points[i - 1];
 					ringAtTick = !prior || prior.fTime === ringStart && tick >= point.time && tick < nextPoint.time;
