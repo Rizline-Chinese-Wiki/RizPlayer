@@ -180,7 +180,7 @@ class Hooks implements ParserFirstCallInitHook {
 	 */
 	public static function renderPlayer( $input, array $args, Parser $parser, PPFrame $frame ): string {
 		// Add our module
-		$parser->getOutput()->addModules( [ 'ext.rizplayer.core' ] );
+		$parser->getOutput()->addModules( [ 'ext.rizplayer.bootstrap' ] );
 
 		// Parse arguments with defaults
 		$songName = trim( $args['song'] ?? $args['songName'] ?? 'Untitled' );

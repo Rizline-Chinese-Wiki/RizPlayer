@@ -723,5 +723,65 @@
         "id": "\u30d8\u30fc\u30d6\u30f3\u30ea\u30fc\u30b9\u30ab\u30a4.Jehezukiel.0",
         "image": "Illustration.\u30d8\u30fc\u30d6\u30f3\u30ea\u30fc\u30b9\u30ab\u30a4.Jehezukiel.0.png",
         "music": "\u30d8\u30fc\u30d6\u30f3\u30ea\u30fc\u30b9\u30ab\u30a4.jehezukiel.0.acb"
+    },
+    "Astral": {
+        "id": "Astral.TitanChaos.0",
+        "image": "Illustration.Astral.TitanChaos.0.png",
+        "music": "astral.titanchaos.0.acb"
+    },
+    "Quaoar": {
+        "id": "Quaoar.Camellia.0",
+        "image": "Illustration.Quaoar.Camellia.0.png",
+        "music": "quaoar.camellia.0.acb"
+    },
+    "\u5343\u661f\u5149\u8f2a\u4f9d\u983c\u75c7": {
+        "id": "\u5343\u661f\u5149\u8f2a\u4f9d\u983c\u75c7.KNYORGft\u7121\u6a5f\u30d3\u30e7\u30a6.0",
+        "image": "Illustration.\u5343\u661f\u5149\u8f2a\u4f9d\u983c\u75c7.KNYORGft\u7121\u6a5f\u30d3\u30e7\u30a6.0.png",
+        "music": "\u5343\u661f\u5149\u8f2a\u4f9d\u983c\u75c7.knyorgft\u7121\u6a5f\u30d3\u30e7\u30a6.0.acb"
+    },
+    "Mind Disorder": {
+        "id": "MindDisorder.Alkome.0",
+        "image": "Illustration.MindDisorder.Alkome.0.png",
+        "music": "minddisorder.alkome.0.acb"
+    },
+    "DiVE\u2193FUTURE": {
+        "id": "DiVEFUTURE.SaladSaviorJMY.0",
+        "image": "Illustration.DiVEFUTURE.SaladSaviorJMY.0.png",
+        "music": "divefuture.saladsaviorjmy.0.acb"
+    },
+    "Written Lines": {
+        "id": "WrittenLines.Iris.0",
+        "image": "Illustration.WrittenLines.Iris.0.png",
+        "music": "writtenlines.iris.0.acb"
+    },
+    "Garden of Eden feat. AKA": {
+        "id": "GardenofEdenfeatAKA.XinG.0",
+        "image": "Illustration.GardenofEdenfeatAKA.XinG.0.png",
+        "music": "gardenofedenfeataka.xing.0.acb"
+    },
+    "\u6708\u4e0b\u685c\u5929\u56fd": {
+        "id": "\u6708\u4e0b\u685c\u5929\u56fd.ZuxinwithUtsuro.0",
+        "image": "Illustration.\u6708\u4e0b\u685c\u5929\u56fd.ZuxinwithUtsuro.0.png",
+        "music": "\u6708\u4e0b\u685c\u5929\u56fd.zuxinwithutsuro.0.acb"
+    },
+    "Ho(Riz)oN": {
+        "id": "HoRizoN.ShiBa.0",
+        "image": "Illustration.HoRizoN.ShiBa.0.png",
+        "music": "horizon.shiba.0.acb"
+    },
+    "Daydream": {
+        "id": "Daydream.RiraN.0",
+        "image": "Illustration.Daydream.RiraN.0.png",
+        "music": "daydream.riran.0.acb"
+    },
+    "conflict": {
+        "id": "conflict.siromarucranky.0",
+        "image": "Illustration.conflict.siromarucranky.0.png",
+        "music": "conflict.siromarucranky.0.acb"
+    },
+    "Con::neC": {
+        "id": "ConneC.SaltySalt.0",
+        "image": "Illustration.ConneC.SaltySalt.0.png",
+        "music": "connec.saltysalt.0.acb"
     }
 }

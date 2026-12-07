@@ -10906,6 +10906,15 @@
 		 * 显示导出对话框
 		 */
 		async showExportDialog(opener = null) {
+			if (!window.RizPlayerExporter && typeof mw !== 'undefined' && mw.loader?.using) {
+				try {
+					await mw.loader.using('ext.rizplayer.exporter');
+				} catch (err) {
+					console.error('[RizPlayer] Failed to load exporter module:', err);
+					alert('导出模块加载失败，请稍后重试');
+					return;
+				}
+			}
 			const custom = this.ratio === 'custom' ? this._customDisplayRatio : null;
 			const supportsCustom = this.exporter
 				? this.exporter.supportsCustomAspectRatio === true ||
@@ -11617,10 +11626,6 @@
 			// 有后续常规线段的同 tick 起点不是第二个持续的判定环。
 			// 这里只处理已验证的开头、同画布等 floor、线性形状。
 			const [a, b, c] = this.points;
-			this.mixedRingHead = !!(c && a.time === b.time && c.time - b.time >= 0.4
-				&& a.canvasIndex === b.canvasIndex && a.easeType === 0
-				&& Number.isFinite(a.nativeJudgedFloor) && a.nativeJudgedFloor === b.nativeJudgedFloor
-				&& this.lineColor.length === 0 && this.judgeRingColor.length === 1);
 			const palette = this.judgeRingColor[0];
 			this.singleInstantRingTick = this.points.length === 2 && a.time === b.time
 				&& a.canvasIndex === b.canvasIndex
@@ -11628,6 +11633,10 @@
 				&& this.judgeRingColor.length === 1 && palette?.startColor?.a > 0
 				&& palette.startColor.a === palette.endColor?.a
 				? nativeF32(a.time) : null;
+			this.mixedRingHead = !!(c && a.time === b.time && c.time - b.time >= 0.4
+				&& a.canvasIndex === b.canvasIndex && a.easeType === 0
+				&& Number.isFinite(a.nativeJudgedFloor) && a.nativeJudgedFloor === b.nativeJudgedFloor
+				&& this.lineColor.length === 0 && this.judgeRingColor.length === 1);
 
 			// 优化：把几何计算与绘制分开
 			// 用对象池减轻 GC 压力
@@ -11839,7 +11848,7 @@
 				const ringStart = point.fTime, ringEnd = nextPoint.fTime;
 				let ringAtTick;
 				if (instant || !(ringStart < ringEnd)) {
-					// Preserve the exact-tick position, but do not continue beyond the APK group lifetime.
+					// Preserve exact-tick position, but end at the APK group's authored lifetime.
 					ringAtTick = !(this.singleInstantRingTick !== null && ringTick > this.singleInstantRingTick)
 						&& tick >= point.time && tick < (instant ? point.time + 0.4 : nextPoint.time);
 				} else if (ringTick === ringStart) {
@@ -13931,14 +13940,21 @@
 		releaseSharedRenderCaches(true);
 	});
 
+	window.__rizPlayerMount = function (root) {
+		const scope = root || document;
+		scope.querySelectorAll('.rizplayer-container').forEach(function (el) {
+			if (!el.rizPlayerInstance) {
+				el.rizPlayerInstance = new RizPlayer(el);
+			}
+		});
+	};
+
+	window.__rizPlayerMount(document);
+
 	// 接入 MediaWiki 的内容加载钩子
 	if (typeof mw !== 'undefined' && mw.hook) {
 		mw.hook('wikipage.content').add(function($content) {
-			$content.find('.rizplayer-container').each(function() {
-				if (!this.rizPlayerInstance) {
-					this.rizPlayerInstance = new RizPlayer(this);
-				}
-			});
+			window.__rizPlayerMount($content && $content[0] ? $content[0] : document);
 		});
 	}
 

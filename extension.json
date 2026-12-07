@@ -1,7 +1,9 @@
 {
 	"name": "RizPlayer",
 	"version": "2.0.2",
-	"author": ["RizWiki Team"],
+	"author": [
+		"RizWiki Team"
+	],
 	"url": "https://rizwiki.cn",
 	"descriptionmsg": "rizplayer-desc",
 	"license-name": "MIT",
@@ -10,7 +12,9 @@
 		"MediaWiki": ">= 1.39.0"
 	},
 	"MessagesDirs": {
-		"RizPlayer": ["i18n"]
+		"RizPlayer": [
+			"i18n"
+		]
 	},
 	"AutoloadNamespaces": {
 		"MediaWiki\\Extension\\RizPlayer\\": "src/"
@@ -28,23 +32,48 @@
 			"path": "/rizplayer/v1/preview-audio/{name}",
 			"method": "GET",
 			"class": "MediaWiki\\Extension\\RizPlayer\\Rest\\PreviewAudioHandler",
-			"services": [ "HttpRequestFactory" ]
+			"services": [
+				"HttpRequestFactory"
+			]
 		}
 	],
 	"ResourceModules": {
-		"ext.rizplayer.core": {
-		"scripts": [
-			"resources/js/sfx.js",
-			"resources/js/player.js",
-			"resources/js/exporter.js"
-		],
+		"ext.rizplayer.bootstrap": {
+			"scripts": [
+				"resources/js/bootstrap.js"
+			],
 			"styles": [
 				"resources/css/style.css"
+			],
+			"targets": [
+				"desktop",
+				"mobile"
+			]
+		},
+		"ext.rizplayer.core": {
+			"scripts": [
+				"resources/js/sfx.js",
+				"resources/js/player.js"
 			],
 			"dependencies": [
 				"mediawiki.api"
 			],
-			"targets": ["desktop", "mobile"]
+			"targets": [
+				"desktop",
+				"mobile"
+			]
+		},
+		"ext.rizplayer.exporter": {
+			"scripts": [
+				"resources/js/exporter.js"
+			],
+			"dependencies": [
+				"ext.rizplayer.core"
+			],
+			"targets": [
+				"desktop",
+				"mobile"
+			]
 		}
 	},
 	"ResourceFileModulePaths": {
