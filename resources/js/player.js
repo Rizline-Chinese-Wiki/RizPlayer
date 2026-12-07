@@ -5331,6 +5331,12 @@
 			};
 			const source = new URL(url, document.baseURI);
 			if (source.origin === 'https://pan.rizwiki.cn' && !source.search && source.pathname.startsWith('/d/chart/')) {
+				const cdnUrl = 'https://rizwiki.guguwo.top/media-cdn/chart/' + source.pathname.slice('/d/chart/'.length);
+				try {
+					return await this.readPreviewAsset(cdnUrl, signal, parseResp, 15000, 20000);
+				} catch (_) {
+					signal.throwIfAborted();
+				}
 				const proxyUrl = new URL(source.href);
 				proxyUrl.pathname = proxyUrl.pathname.replace('/d/chart/', '/p/chart/');
 				try {
@@ -5392,6 +5398,31 @@
 				panProxyUrls.push('https://pan.rizwiki.cn/p/song/' + audioKey + '.mp3');
 				if (audioKey !== audioKey.toLowerCase()) {
 					panProxyUrls.push('https://pan.rizwiki.cn/p/song/' + audioKey.toLowerCase() + '.mp3');
+				}
+			}
+
+			const cdnAudioUrls = [];
+			if (audioKey) {
+				cdnAudioUrls.push('https://rizwiki.guguwo.top/media-cdn/song/' + audioKey + '.mp3');
+				if (audioKey !== audioKey.toLowerCase()) {
+					cdnAudioUrls.push('https://rizwiki.guguwo.top/media-cdn/song/' + audioKey.toLowerCase() + '.mp3');
+				}
+			}
+
+			// 第 0 层（CDN 优先）：走 EdgeOne /media-cdn/song/ 缓存中转（支持 CORS 与 Range，失败自动回退网盘）
+			for (let i = 0; i < cdnAudioUrls.length; i++) {
+				const cdnUrl = cdnAudioUrls[i];
+				try {
+					return await this._tryDecodeAudioUrl(cdnUrl, signal);
+				} catch (err) {
+					signal.throwIfAborted();
+					if (!String(err?.message || '').startsWith('HTTP ')) {
+						try {
+							return await this.loadStreamingPreviewAudio(cdnUrl, signal);
+						} catch (_) {
+							signal.throwIfAborted();
+						}
+					}
 				}
 			}
 
