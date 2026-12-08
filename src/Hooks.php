@@ -187,7 +187,7 @@ class Hooks implements ParserFirstCallInitHook {
 		$chartUrl = trim( $args['chart'] ?? '' );
 		$audioUrl = trim( $args['audio'] ?? '' );
 		$difficulties = trim( $args['difficulties'] ?? $args['diff'] ?? 'IN' );
-		$speed = floatval( $args['speed'] ?? 10 );
+		$speed = floatval( $args['speed'] ?? 6.5 );
 		$scale = floatval( $args['scale'] ?? 1 );
 		$ratio = trim( $args['ratio'] ?? '9:16' );
 
@@ -198,7 +198,7 @@ class Hooks implements ParserFirstCallInitHook {
 
 		// Validate speed range
 		if ( $speed < 1 ) $speed = 1;
-		if ( $speed > 20 ) $speed = 20;
+		if ( $speed > 10 ) $speed = 10;
 
 		// Parse difficulties into array
 		$diffArray = array_filter( array_map( 'trim', explode( ',', $difficulties ) ) );
@@ -451,7 +451,7 @@ class Hooks implements ParserFirstCallInitHook {
 			// Mixer panel (volume only; speed/rate moved to settings drawer)
 			$html .= '<div class="rizplayer-mixer-panel">';
 			$html .= '<div class="rizplayer-mixer-row"><span>音量</span><input type="range" class="rizplayer-master-vol" min="0" max="100" step="1" value="100"><span class="rizplayer-mixer-val">100</span></div>';
-			$html .= '<div class="rizplayer-mixer-row"><span>打击音</span><input type="range" class="rizplayer-hit-vol" min="0" max="100" step="5" value="50"><span class="rizplayer-mixer-val">50</span></div>';
+			$html .= '<div class="rizplayer-mixer-row"><span>打击音</span><input type="range" class="rizplayer-hit-vol" min="0" max="100" step="5" value="100"><span class="rizplayer-mixer-val">100</span></div>';
 			$html .= '</div>';
 			$html .= '</div>';
 			// Settings drawer: anomaly toggle + speed + rate
@@ -462,7 +462,7 @@ class Hooks implements ParserFirstCallInitHook {
 			$html .= '<div class="rizplayer-drawer-panel">';
 			$variantLabelEsc = htmlspecialchars( $variantLabel, ENT_QUOTES );
 			$html .= '<div class="rizplayer-mixer-row"><button type="button" class="rizplayer-anomaly-btn hidden" title="切换' . $variantLabelEsc . '"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg><span>' . $variantLabelEsc . '</span></button></div>';
-			$html .= '<div class="rizplayer-mixer-row"><span>流速</span><input type="range" class="rizplayer-speed-slider" min="1" max="20" step="0.5" value="' . $speed . '"><span class="rizplayer-mixer-val">' . $speed . '</span></div>';
+			$html .= '<div class="rizplayer-mixer-row"><span>流速</span><input type="range" class="rizplayer-speed-slider" min="1" max="10" step="0.1" value="' . $speed . '"><span class="rizplayer-mixer-val">' . $speed . '</span></div>';
 			$html .= '<div class="rizplayer-mixer-row"><span>倍速</span><input type="range" class="rizplayer-rate-slider" min="0.25" max="2" step="0.25" value="1"><span class="rizplayer-mixer-val">1</span></div>';
 			$html .= '</div>';
 			$html .= '</div>';

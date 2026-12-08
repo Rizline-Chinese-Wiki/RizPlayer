@@ -1241,7 +1241,7 @@
 				: player.ratio === 'auto' && player.pcMode ? 'pc' : '9:16';
 			// 自动预览帧率是设备侧上限，不用它提高导出的编码负担。
 			this.fps = EXPORT_FRAME_RATES.includes(player.previewFpsCap) ? player.previewFpsCap : 60;
-			this.noteSpeed = Number.isFinite(player.speed) && player.speed >= 1 && player.speed <= 20 ? player.speed : 6.5;
+			this.noteSpeed = Number.isFinite(player.speed) && player.speed >= 1 && player.speed <= 10 ? player.speed : 6.5;
 			this.sfxVolume = Number.isFinite(player.hitVolume)
 				? Math.round(Math.min(1, Math.max(0, player.hitVolume)) * 100) / 100 : 1;
 			this.includeAudio = audioEncoderSupported();
@@ -1592,7 +1592,7 @@
 								<div class="rizplayer-export-field">
 									<label>流速</label>
 									<div class="rizplayer-export-speed-wrap">
-										<input type="range" class="rizplayer-export-speed" min="1" max="20" step="0.1">
+										<input type="range" class="rizplayer-export-speed" min="1" max="10" step="0.1">
 										<span class="rizplayer-export-speed-val"></span>
 									</div>
 								</div>

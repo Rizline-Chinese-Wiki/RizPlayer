@@ -746,11 +746,17 @@
 
 	function nativeCurveFrame(state, canvas, sliderSpeed, renderedSpeed, cameraScale, camX) {
 		const f = nativeF32;
-		const sensorAspect = f(nativeFullscreenAspect.get(canvas) ?? f(f(canvas.width) / f(canvas.height)));
-		const maxAspect = f(0.6206896305084229);
-		const aspect = Math.min(sensorAspect, maxAspect);
-		state.xyScale = sensorAspect > maxAspect ? f(1.1034482717514038) : f(f(aspect * 5) / 2.8125);
-		state.yShift = aspect > 0.5625 ? -f(f(f(f(aspect - 0.5625) * 4) / 9) * 16) : 0;
+		if (pcCanvasGmScale.has(canvas)) {
+			const gmScale = f(pcCanvasGmScale.get(canvas));
+			state.xyScale = f(f(1.1034482717514038) * gmScale);
+			state.yShift = -f(f(12 / 29) * gmScale);
+		} else {
+			const sensorAspect = f(nativeFullscreenAspect.get(canvas) ?? f(f(canvas.width) / f(canvas.height)));
+			const maxAspect = f(0.6206896305084229);
+			const aspect = Math.min(sensorAspect, maxAspect);
+			state.xyScale = sensorAspect > maxAspect ? f(1.1034482717514038) : f(f(aspect * 5) / 2.8125);
+			state.yShift = aspect > 0.5625 ? -f(f(f(f(aspect - 0.5625) * 4) / 9) * 16) : 0;
+		}
 		state.cameraScale = f(cameraScale);
 		state.cameraX = f(f(-f(camX) * GAME_SCENE_WIDTH) * state.cameraScale);
 		state.speed = Number.isFinite(sliderSpeed)
@@ -1386,6 +1392,22 @@
 			r.count += 6;
 		}
 
+		function emitQuadTopLeftHGrad(tex, rx0, ry0, rx1, ry1, rgbaLeft, rgbaRight) {
+			ensureVerts(6);
+			const r = selectRun(tex);
+			const px0 = rx0 * pfScale + pfOX, py0 = ry0 * pfScale;
+			const px1 = rx1 * pfScale + pfOX, py1 = ry1 * pfScale;
+			let o = vertCount * 5;
+			f32[o]=px0; f32[o+1]=py0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgbaLeft;
+			f32[o+5]=px1; f32[o+6]=py0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgbaRight;
+			f32[o+10]=px1; f32[o+11]=py1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgbaRight;
+			f32[o+15]=px0; f32[o+16]=py0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgbaLeft;
+			f32[o+20]=px1; f32[o+21]=py1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=rgbaRight;
+			f32[o+25]=px0; f32[o+26]=py1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgbaLeft;
+			vertCount += 6;
+			r.count += 6;
+		}
+
 		// Top-left playfield-coordinate quad (using pfScale, pfOX) with arbitrary 4-corner UVs & top/bottom colors
 		function emitQuadTopLeftUV(tex, rx0, ry0, rx1, ry1, ua, va, ub, vb, uc, vc, ud, vd, rgbaTop, rgbaBot) {
 			ensureVerts(6);
@@ -1403,6 +1425,22 @@
 			r.count += 6;
 		}
 
+		function emitQuadTopLeftHGrad(tex, rx0, ry0, rx1, ry1, rgbaLeft, rgbaRight) {
+			ensureVerts(6);
+			const r = selectRun(tex);
+			const px0 = rx0 * pfScale + pfOX, py0 = ry0 * pfScale;
+			const px1 = rx1 * pfScale + pfOX, py1 = ry1 * pfScale;
+			let o = vertCount * 5;
+			f32[o]=px0; f32[o+1]=py0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgbaLeft;
+			f32[o+5]=px1; f32[o+6]=py0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgbaRight;
+			f32[o+10]=px1; f32[o+11]=py1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgbaRight;
+			f32[o+15]=px0; f32[o+16]=py0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgbaLeft;
+			f32[o+20]=px1; f32[o+21]=py1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=rgbaRight;
+			f32[o+25]=px0; f32[o+26]=py1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgbaLeft;
+			vertCount += 6;
+			r.count += 6;
+		}
+
 		// Screen-pixel fullscreen/arbitrary rect
 		function emitScreenRect(x0, y0, x1, y1, rgba) {
 			ensureVerts(6);
@@ -1414,6 +1452,22 @@
 			f32[o+15]=x0; f32[o+16]=y0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgba;
 			f32[o+20]=x1; f32[o+21]=y1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=rgba;
 			f32[o+25]=x0; f32[o+26]=y1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgba;
+			vertCount += 6;
+			r.count += 6;
+		}
+
+		function emitQuadTopLeftHGrad(tex, rx0, ry0, rx1, ry1, rgbaLeft, rgbaRight) {
+			ensureVerts(6);
+			const r = selectRun(tex);
+			const px0 = rx0 * pfScale + pfOX, py0 = ry0 * pfScale;
+			const px1 = rx1 * pfScale + pfOX, py1 = ry1 * pfScale;
+			let o = vertCount * 5;
+			f32[o]=px0; f32[o+1]=py0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgbaLeft;
+			f32[o+5]=px1; f32[o+6]=py0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgbaRight;
+			f32[o+10]=px1; f32[o+11]=py1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgbaRight;
+			f32[o+15]=px0; f32[o+16]=py0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgbaLeft;
+			f32[o+20]=px1; f32[o+21]=py1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=rgbaRight;
+			f32[o+25]=px0; f32[o+26]=py1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgbaLeft;
 			vertCount += 6;
 			r.count += 6;
 		}
@@ -1867,6 +1921,7 @@
 			emitScreenRect,
 			emitQuadCentered,
 			emitQuadTopLeftUV,
+			emitQuadTopLeftHGrad,
 			emitDiskCentered,
 			emitScreenDisk,
 			emitNoteBackgroundCentered,
@@ -2934,7 +2989,7 @@
 	const SONG_PROGRESS_OUTRO_FADE = 0.35;
 
 	function getSongProgressRailGeometry(width, height, pcMode = false) {
-		// APK 2.8.0 NormalModeInLevelController.safeAreaPanel (9/14 限宽 + 竖屏挖孔安全区 0.061*h) + CanvasScaleControl
+		// APK 2.8.0 NormalModeInLevelController.safeAreaPanel (9/14 限宽) + CanvasScaleControl (9/16 分界 0 / 0.5 缩放)
 		const stageW = pcMode ? Math.min(width, height * 9 / 16) : width;
 		const stageX = (width - stageW) / 2;
 		const frame = Math.min(stageW, height * 9 / 14);
@@ -2943,15 +2998,14 @@
 			? stageW / 1080
 			: Math.sqrt((stageW * height) / (1080 * 1920));
 		const railWidth = Math.max(24, frame - 118 * unit);
-		const baseY = 85 * unit;
-		const y = (!pcMode && aspect < 0.54) ? Math.max(height * 0.061, baseY) : baseY;
+		const y = 85 * unit;
 		return {
 			x: stageX + (stageW - railWidth) / 2,
 			y,
 			width: railWidth,
 			height: 32 * unit,
 			rim: 3 * unit,
-			safeY: baseY,
+			safeY: y,
 			unit
 		};
 	}
@@ -4232,13 +4286,20 @@
 			// 混音器：流速滑块
 			const speedSlider = this.container.querySelector('.rizplayer-speed-slider');
 			if (speedSlider) {
+				speedSlider.min = '1';
+				speedSlider.max = '10';
 				speedSlider.step = '0.1';
 				this.updateSpeedUI();
 				speedSlider.addEventListener('input', (e) => {
 					this.speed = parseFloat(e.target.value);
 					this.realSpeed = (215 / 32 + this.speed) * (10 / 129);
+					this._aliveLines = this.lineInstances.slice();
 					const valSpan = e.target.nextElementSibling;
 					if (valSpan) valSpan.textContent = this.speed;
+					if (this.chart && (!this.isPlaying || this.isPaused)) {
+						const t = this._progressScrub?.time ?? (this.isPaused ? this.pauseTime : 0);
+						this.render(Math.max(0, Number(t) || 0), undefined, false, true);
+					}
 				});
 			}
 
@@ -5796,7 +5857,10 @@
 			if (this._nativeGl && !this._nativeGl.isLost()) {
 				const glr = this._nativeGl;
 				if (this.texReady('side')) glr.getSpriteTex(this.textures.side, 'side', false);
-				if (this.texReady('Ring_40px')) glr.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', false);
+				if (this.texReady('NoteBackground')) glr.getSpriteTex(this.textures.NoteBackground, 'NoteBackground', true);
+				if (this.texReady('Circle')) glr.getSpriteTex(this.textures.Circle, 'Circle', true);
+				if (this.texReady('project_tl_drag')) glr.getSpriteTex(this.textures.project_tl_drag, 'project_tl_drag', true);
+				if (this.texReady('Ring_40px')) glr.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', true);
 				if (this.texReady('HoldLine512px') && this.textures.HoldLine512px.naturalWidth >= HOLD_STRIP_SOURCE_W && this.textures.HoldLine512px.naturalHeight >= HOLD_STRIP_SOURCE_H) {
 					glr.getSpriteTex(this.textures.HoldLine512px, 'HoldLine512x64', false, HOLD_STRIP_SOURCE_W, HOLD_STRIP_SOURCE_H);
 				}
@@ -5805,7 +5869,7 @@
 				else if (hfx?.image) glr.getSpriteTex(hfx.image, 'hitfx_std', true);
 				else if (this.texReady('HitFX')) glr.getSpriteTex(this.textures.HitFX, 'hitfx_std', true);
 				const pImg = usablePerfectCircle(this._perfectCircleSource?.image);
-				if (pImg) glr.getSpriteTex(pImg, 'perfectCircle', false, 512, 512);
+				if (pImg) glr.getSpriteTex(pImg, 'perfectCircle', true, 512, 512);
 				return;
 			}
 			if (!this.chart?.themes?.length) return;
@@ -6253,7 +6317,10 @@
 			if (!glInst) return null;
 			this._exportGl = glInst;
 			if (this.texReady('side')) glInst.getSpriteTex(this.textures.side, 'side', false);
-			if (this.texReady('Ring_40px')) glInst.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', false);
+			if (this.texReady('NoteBackground')) glInst.getSpriteTex(this.textures.NoteBackground, 'NoteBackground', true);
+			if (this.texReady('Circle')) glInst.getSpriteTex(this.textures.Circle, 'Circle', true);
+			if (this.texReady('project_tl_drag')) glInst.getSpriteTex(this.textures.project_tl_drag, 'project_tl_drag', true);
+			if (this.texReady('Ring_40px')) glInst.getSpriteTex(this.textures.Ring_40px, 'Ring_40px', true);
 			if (this.texReady('HoldLine512px') && this.textures.HoldLine512px.naturalWidth >= HOLD_STRIP_SOURCE_W && this.textures.HoldLine512px.naturalHeight >= HOLD_STRIP_SOURCE_H) {
 				glInst.getSpriteTex(this.textures.HoldLine512px, 'HoldLine512x64', false, HOLD_STRIP_SOURCE_W, HOLD_STRIP_SOURCE_H);
 			}
@@ -6262,7 +6329,7 @@
 			else if (hfx?.image) glInst.getSpriteTex(hfx.image, 'hitfx_std', true);
 			else if (this.texReady('HitFX')) glInst.getSpriteTex(this.textures.HitFX, 'hitfx_std', true);
 			const pImg = this._exportPerfectCircle !== undefined ? this._exportPerfectCircle : usablePerfectCircle(this._perfectCircleSource?.image);
-			if (pImg) glInst.getSpriteTex(pImg, 'perfectCircle', false, 512, 512);
+			if (pImg) glInst.getSpriteTex(pImg, 'perfectCircle', true, 512, 512);
 			return glCanvas;
 		}
 
@@ -6386,17 +6453,24 @@
 				const c0Idx = lineObj._fastC0;
 				if (c0Idx >= 0 && windowValid && lineObj.nowAlpha === lineObj.targetAlpha) {
 					const c0 = cvsInsts[c0Idx];
+					const singleCanvas = lineObj.lineBoundCanvas !== null;
 					const cNIdx = lineObj._fastCN;
-					const cN = c0Idx === cNIdx ? c0 : cvsInsts[cNIdx];
-					const f0 = lineObj._fastF0, fN = lineObj._fastFN;
-					const belowMin = f0 < c0.judgedLineMinFloor && fN < cN.judgedLineMinFloor;
+					const cN = singleCanvas || c0Idx === cNIdx ? c0 : cvsInsts[cNIdx];
+					const fMin = singleCanvas ? lineObj.lineBoundFloorMin : lineObj._fastF0;
+					const fMax = singleCanvas ? lineObj.lineBoundFloorMax : lineObj._fastFN;
+					const belowMin = singleCanvas
+						? fMax < c0.judgedLineMinFloor
+						: (fMin < c0.judgedLineMinFloor && fMax < cN.judgedLineMinFloor);
+					const aboveMax = singleCanvas
+						? fMin > c0.judgedLineMaxFloor
+						: (fMin > c0.judgedLineMaxFloor && fMax > cN.judgedLineMaxFloor);
 					const pastRing = tick > lineObj.ringMaxTick && fFrameTick > lineObj.fRingMaxTick;
-					if ((belowMin || (f0 > c0.judgedLineMaxFloor && fN > cN.judgedLineMaxFloor)) &&
+					if ((belowMin || aboveMax) &&
 						(pastRing || (tick < lineObj.ringMinTick && fFrameTick < lineObj.fRingMinTick))) {
 						lineObj._hasVisibleRing = false;
 						lineObj.lastAlpha = lineObj.nowAlpha;
 						lineObj.activeSegmentCount = 0;
-						if (canCompactLines && belowMin && pastRing && c0._monotonicFloor && cN._monotonicFloor && tick > lineObj._fastEndTick) {
+						if (canCompactLines && singleCanvas && belowMin && pastRing && c0._monotonicFloor && tick > lineObj._fastEndTick) {
 							continue;
 						}
 						linesArr[lineWrite++] = lineObj;
@@ -7096,11 +7170,11 @@
 			return 'rgb(' + r + ',' + g + ',' + b + ')';
 		}
 
-		// Steam 25977441 NormalModeInLevelController.SetUiColor (0x3C1550) & sharedassets4.assets uiImages:
-		// 游玩态 TrackName 与 Artist 位于 uiImages 列表内，随 Riztime 过渡按 getThemeColor(tick, 2) 实时变色。
+		// APK 2.8.0 ChallengeTimeControl.<ChangeTheme>d__14 & NormalModeInLevelController.SetUiColor:
+		// UI 文本/进度条在进入 Riztime 第 0 帧即切换为 insideTheme[2]，退出过渡结束才切回 outsideTheme[2]，不随 HitFX 做每帧渐变。
 		getDynamicUiThemeColor(tick = this.currentTick) {
 			const safeTick = Number.isFinite(tick) ? tick : 0;
-			const c = this.chart?.themes?.length ? this.getThemeColor(safeTick, 2) : SONG_PROGRESS_THEME_FALLBACK;
+			const c = this.chart?.themes?.length ? this.getUiThemeColor(safeTick) : SONG_PROGRESS_THEME_FALLBACK;
 			const r = Number.isFinite(c?.r) ? Math.round(c.r) : SONG_PROGRESS_THEME_FALLBACK.r;
 			const g = Number.isFinite(c?.g) ? Math.round(c.g) : SONG_PROGRESS_THEME_FALLBACK.g;
 			const b = Number.isFinite(c?.b) ? Math.round(c.b) : SONG_PROGRESS_THEME_FALLBACK.b;
@@ -7410,8 +7484,8 @@
 						glr.emitQuadTopLeftUV(sideEntry.tex, right, 0, right + unit, cvs.height, 1, 0, 1, 1, 0, 1, 0, 0, rgbaOpaque, rgbaOpaque);
 					} else {
 						// Horizontal fallback quads
-						glr.emitQuadTopLeftUV(glr.texWhite, left, 0, left + unit, cvs.height, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, rgbaOpaque, rgbaClear);
-						glr.emitQuadTopLeftUV(glr.texWhite, right, 0, right + unit, cvs.height, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, rgbaClear, rgbaOpaque);
+						glr.emitQuadTopLeftHGrad(glr.texWhite, left, 0, left + unit, cvs.height, rgbaOpaque, rgbaClear);
+						glr.emitQuadTopLeftHGrad(glr.texWhite, right, 0, right + unit, cvs.height, rgbaClear, rgbaOpaque);
 					}
 				});
 				return;
@@ -7521,8 +7595,8 @@
 
 			const fontFamily = 'rizline, sans-serif';
 
-			// 与原版 outSideUiImages 一致，使用固定不透明歌曲主色
-			const effectColorStr = this.getStaticSongThemeColor();
+			// 与原版 uiImages 一致，使用 UI 主题色
+			const effectColorStr = this.getDynamicUiThemeColor(this.currentTick);
 
 			// 艺术家名称：左下小字 (曲名上方)
 			const artistName = this.exportArtistName || '';
@@ -9738,9 +9812,9 @@
 			track.style.cssText =
 				'position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:visible;' +
 				'z-index:1;pointer-events:none;border:none;border-radius:999px;' +
-				'background:#ffffff;box-shadow:0 0 0 1.25px rgba(0,0,0,.20);';
+				'background:#ffffff;box-shadow:0 1px 3px rgba(0,0,0,.14);';
 			groove.style.cssText =
-				'position:absolute;inset:1.25px;pointer-events:none;border-radius:999px;overflow:hidden;' +
+				'position:absolute;inset:1.5px;pointer-events:none;border-radius:999px;overflow:hidden;' +
 				'background:#E4E3EE;';
 			fill.style.cssText =
 				'position:absolute;inset:0;pointer-events:none;border-radius:999px;' +
@@ -9913,16 +9987,18 @@
 				? containerBox.y - anchor.y + (anchor.top || 0) + (Number(host.scrollTop) || 0)
 				: top;
 			const px = n => Math.round(n * 100) / 100 + 'px';
-			const rimNum = Math.max(0.75, Math.min(2.25, rail.rim));
+			const rimNum = Math.max(0.75, rail.rim);
 			const rim = px(rimNum);
+			const shadowY = px(Math.max(0.5, rail.unit * 1.2));
+			const shadowBlur = px(Math.max(1.5, rail.unit * 4.5));
 			const rules = {
 				left: px(left + rail.x),
 				width: px(rail.width),
 				top: full
 					? 'max(' + px(top + rail.y) + ', calc(env(safe-area-inset-top, 0px) + ' + px(safeOffset + rail.safeY) + '))'
 					: px(top + rail.y),
-				height: px(Math.max(5, rail.height)),
-				'box-shadow': '0 0 0 ' + rim + ' rgba(0, 0, 0, .20)'
+				height: px(Math.max(4, rail.height)),
+				'box-shadow': '0 ' + shadowY + ' ' + shadowBlur + ' rgba(0, 0, 0, .14)'
 			};
 			for (const [property, value] of Object.entries(rules)) {
 				if (track.style.getPropertyValue(property) !== value) track.style.setProperty(property, value);
@@ -10080,7 +10156,7 @@
 			const isPc = options.pcMode !== undefined ? !!options.pcMode : !!this.pcMode;
 			const hasIntro = !!options.hasIntro;
 			const { x, y, width: w, height: h, rim, unit } = getSongProgressRailGeometry(width, height, isPc);
-			const pad = Math.ceil(rim) + 2;
+			const pad = Math.ceil(Math.max(rim, unit * 8)) + 2;
 			const stripX = Math.floor(x) - pad, stripY = Math.floor(y) - pad;
 			let strip, stripCtx;
 			const draw = (target, px, py, progress) => {
@@ -10089,12 +10165,15 @@
 				try {
 					target.globalAlpha = 1;
 					target.globalCompositeOperation = 'source-over';
-					songProgressPill(target, px - rim, py - rim, w + 2 * rim, h + 2 * rim);
-					target.fillStyle = 'rgba(0, 0, 0, .20)';
-					target.fill();
+					target.save();
+					target.shadowColor = 'rgba(0, 0, 0, .14)';
+					target.shadowOffsetX = 0;
+					target.shadowOffsetY = Math.max(0.5, unit * 1.2);
+					target.shadowBlur = Math.max(1.5, unit * 4.5);
 					songProgressPill(target, px, py, w, h);
 					target.fillStyle = '#fff';
 					target.fill();
+					target.restore();
 					const ix = px + rim, iy = py + rim, iw = w - 2 * rim, ih = h - 2 * rim;
 					songProgressPill(target, ix, iy, iw, ih);
 					target.fillStyle = colors.track;
@@ -10656,9 +10735,10 @@
 			this.pcMode = landscape;
 			if (landscape) {
 				this.ensureGameCanvas();
-				nativeFullscreenAspect.set(this.gameCanvas, GAME_REFERENCE_ASPECT);
+				this.pinGameCanvasAspect(this.gameCanvas, width, height);
 			} else if (this.gameCanvas) {
 				nativeFullscreenAspect.delete(this.gameCanvas);
+				pcCanvasGmScale.delete(this.gameCanvas);
 			}
 			nativeFullscreenAspect.set(this.canvas, width / height);
 			this.resizePreview(width, height, pixelRatio);
@@ -12667,7 +12747,7 @@
 				if (!ringColor || ringColor.a === 0) return;
 				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
 				const rgba = glPackColorAlpha(ringColor, this.nowAlpha);
-				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', false) : null;
+				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
 				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
 				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), rgba);
 				return;
@@ -12727,7 +12807,7 @@
 				if (alpha <= 0) return;
 				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
 				const x = x1 + progress * (x2 - x1);
-				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', false) : null;
+				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
 				const rgba = glPackColorAlpha(ringColor, alpha * this.nowAlpha);
 				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
 				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), rgba);
@@ -13010,7 +13090,7 @@
 			const p0 = this.points[i], p1 = this.points[i + 1];
 			const c0 = this.player.canvasInstances[p0?.canvasIndex], c1 = this.player.canvasInstances[p1?.canvasIndex];
 			const f = nativeF32;
-			const speed = f(this.player.realSpeed);
+			const speed = f(this.player.nativeCurveFrame?.speed ?? (visualFloorSpeed(this.player) * CAMERA_HEIGHT));
 			if (!c0 || !c1 || !(speed > 0) || !Number.isFinite(speed)) return false;
 			const a = f(p0.fp), b = f(p1.fp);
 			const x = c0.nativePlacementFloorAt(previous.tick), y = c1.nativePlacementFloorAt(previous.tick);
@@ -13031,12 +13111,17 @@
 					const unit = getSceneUnit(cvs) * zoom * this.frameNativeHoldHeadScale;
 					if (!(unit > 0) || !Number.isFinite(unit)) return;
 					if (part === NOTE_HOLD_BACK) {
-						glr.emitNoteBackgroundCentered(x, y, HOLD_HEAD_BACKGROUND_DIAMETER * unit * 0.5, alpha);
+						const r = HOLD_HEAD_BACKGROUND_DIAMETER * unit * 0.5;
+						const bgTex = pl.texReady('NoteBackground') ? glr.getSpriteTex(pl.textures.NoteBackground, 'NoteBackground', true) : null;
+						if (bgTex) glr.emitQuadCentered(bgTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
+						else glr.emitNoteBackgroundCentered(x, y, r, alpha);
 					} else {
 						const isBlack = part === NOTE_HOLD_BLACK;
 						const r = (isBlack ? HOLD_HEAD_BLACK_DIAMETER : HOLD_HEAD_WHITE_DIAMETER) * unit * 0.5;
 						const rgba = isBlack ? glPackRGBA(0, 0, 0, Math.round(255 * alpha)) : glPackRGBA(255, 255, 255, Math.round(255 * alpha));
-						glr.emitDiskCentered(x, y, r, rgba);
+						const cTex = pl.texReady('Circle') ? glr.getSpriteTex(pl.textures.Circle, 'Circle', true) : null;
+						if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, rgba);
+						else glr.emitDiskCentered(x, y, r, rgba);
 					}
 					return;
 				}
@@ -13074,18 +13159,26 @@
 				const unit = getSceneUnit(cvs) * zoom;
 				if (!(unit > 0) || !Number.isFinite(unit)) return;
 				if (part === NOTE_DRAG) {
-					glr.emitDragNoteCentered(x, y, DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5, alpha);
+					const r = DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5;
+					const dTex = pl.texReady('project_tl_drag') ? glr.getSpriteTex(pl.textures.project_tl_drag, 'project_tl_drag', true) : null;
+					if (dTex) glr.emitQuadCentered(dTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(253 * alpha)));
+					else glr.emitDragNoteCentered(x, y, r, alpha);
 					return;
 				}
 				if (part === NOTE_TAP_BACK) {
-					glr.emitNoteBackgroundCentered(x, y, TAP_BACKGROUND_WORLD_DIAMETER * unit * 0.5, alpha);
+					const r = TAP_BACKGROUND_WORLD_DIAMETER * unit * 0.5;
+					const bgTex = pl.texReady('NoteBackground') ? glr.getSpriteTex(pl.textures.NoteBackground, 'NoteBackground', true) : null;
+					if (bgTex) glr.emitQuadCentered(bgTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, glPackRGBA(255, 255, 255, Math.round(255 * alpha)));
+					else glr.emitNoteBackgroundCentered(x, y, r, alpha);
 					return;
 				}
 				const color = part === NOTE_TAP_IN ? material.inside : part === NOTE_TAP_OUT ? material.outside : material.single;
 				const r = TAP_CORE_WORLD_DIAMETER * unit * 0.5;
+				const cTex = pl.texReady('Circle') ? glr.getSpriteTex(pl.textures.Circle, 'Circle', true) : null;
 				const tapRgba = glPackColorAlpha(color, alpha);
 				const drawTapCore = () => {
-					glr.emitDiskCentered(x, y, r, tapRgba);
+					if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, tapRgba);
+					else glr.emitDiskCentered(x, y, r, tapRgba);
 				};
 				if (material.region && part === NOTE_TAP_IN) pl._clipToRiztimeMask(null, material.region, drawTapCore);
 				else if (material.region && part === NOTE_TAP_OUT) pl._clipOutsideRiztimeMask(null, material.region, drawTapCore);
@@ -13175,29 +13268,43 @@
 			const unit = getSceneUnit(canvas) * cameraZoom * headScale;
 			if (!(unit > 0) || !Number.isFinite(unit) || !(fadeAlpha > 0)) return;
 
+			const player = this.player;
 			ctx.save();
 			ctx.globalAlpha = fadeAlpha;
 			if (part === 'all' || part === 'background') {
-				const rBg = HOLD_HEAD_BACKGROUND_DIAMETER * unit * 0.5;
-				const rBlk = rBg * (464 / 512);
-				if (fadeAlpha >= 0.999) {
-					this.fillHoldHeadCircle(ctx, x, y, rBg * 2, 'rgba(0,0,0,0.4)');
-					this.fillHoldHeadCircle(ctx, x, y, rBlk * 2, 'black');
+				const backgroundWidth = HOLD_HEAD_BACKGROUND_DIAMETER * unit;
+				const background = player.texReady('NoteBackground') ? player.textures.NoteBackground : null;
+				if (background && canReadHoldHeadTexture(background)) {
+					ctx.drawImage(background, x - backgroundWidth/2, y - backgroundWidth/2, backgroundWidth, backgroundWidth);
 				} else {
-					ctx.beginPath();
-					ctx.arc(x, y, rBg, 0, Math.PI * 2);
-					ctx.arc(x, y, rBlk, 0, Math.PI * 2, true);
-					ctx.fillStyle = 'rgba(0,0,0,0.4)';
-					ctx.fill('evenodd');
-					this.fillHoldHeadCircle(ctx, x, y, rBlk * 2, 'black');
+					const rBg = backgroundWidth * 0.5;
+					const rBlk = rBg * (464 / 512);
+					if (fadeAlpha >= 0.999) {
+						this.fillHoldHeadCircle(ctx, x, y, rBg * 2, 'rgba(0,0,0,0.4)');
+						this.fillHoldHeadCircle(ctx, x, y, rBlk * 2, 'black');
+					} else {
+						ctx.beginPath();
+						ctx.arc(x, y, rBg, 0, Math.PI * 2);
+						ctx.arc(x, y, rBlk, 0, Math.PI * 2, true);
+						ctx.fillStyle = 'rgba(0,0,0,0.4)';
+						ctx.fill('evenodd');
+						this.fillHoldHeadCircle(ctx, x, y, rBlk * 2, 'black');
+					}
 				}
 			}
 			if (part !== 'background') {
+				const circle = player.texReady('Circle') ? player.textures.Circle : null;
+				const white = circle && canReadHoldHeadTexture(circle) ? circle : null;
 				if (part !== 'white') {
-					this.fillHoldHeadCircle(ctx, x, y, HOLD_HEAD_BLACK_DIAMETER * unit, 'black');
+					const d = HOLD_HEAD_BLACK_DIAMETER * unit;
+					const black = white && getHoldHeadBlackCircle(white);
+					if (black) ctx.drawImage(black, x - d/2, y - d/2, d, d);
+					else this.fillHoldHeadCircle(ctx, x, y, d, 'black');
 				}
 				if (part !== 'black') {
-					this.fillHoldHeadCircle(ctx, x, y, HOLD_HEAD_WHITE_DIAMETER * unit, 'white');
+					const d = HOLD_HEAD_WHITE_DIAMETER * unit;
+					if (white) ctx.drawImage(white, x - d/2, y - d/2, d, d);
+					else this.fillHoldHeadCircle(ctx, x, y, d, 'white');
 				}
 			}
 			ctx.restore();
@@ -13221,30 +13328,38 @@
 				ctx.fill();
 			};
 			if (noteType === 1) {
-				const fullRadius = DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5;
-				const rB = fullRadius * (278 / 512), rW = fullRadius * (196 / 512);
+				const fullWidth = DRAG_SPRITE_WORLD_DIAMETER * unit;
 				const prevAlpha = ctx.globalAlpha;
 				ctx.globalAlpha = prevAlpha * (253 / 255);
-				if (prevAlpha >= 0.999) {
-					disk(rB, 'black');
-					ctx.globalAlpha = 1;
-					disk(rW, 'white');
+				if (this.player.texReady('project_tl_drag')) {
+					ctx.drawImage(this.player.textures.project_tl_drag, x - fullWidth/2, y - fullWidth/2, fullWidth, fullWidth);
 				} else {
-					ctx.beginPath();
-					ctx.arc(x, y, rB, 0, Math.PI * 2);
-					ctx.arc(x, y, rW, 0, Math.PI * 2, true);
-					ctx.fillStyle = 'black';
-					ctx.fill('evenodd');
-					disk(rW, 'white');
+					const fullRadius = fullWidth * 0.5;
+					const rB = fullRadius * (278 / 512), rW = fullRadius * (196 / 512);
+					if (prevAlpha >= 0.999) {
+						disk(rB, 'black');
+						disk(rW, 'white');
+					} else {
+						ctx.beginPath();
+						ctx.arc(x, y, rB, 0, Math.PI * 2);
+						ctx.arc(x, y, rW, 0, Math.PI * 2, true);
+						ctx.fillStyle = 'black';
+						ctx.fill('evenodd');
+						disk(rW, 'white');
+					}
 				}
 				ctx.globalAlpha = prevAlpha;
 				return;
 			}
-			const rBg = TAP_BACKGROUND_WORLD_DIAMETER * unit * 0.5;
+			const backgroundWidth = TAP_BACKGROUND_WORLD_DIAMETER * unit;
+			const coreWidth = TAP_CORE_WORLD_DIAMETER * unit;
+			const rBg = backgroundWidth * 0.5;
 			const rBlk = rBg * (464 / 512);
-			const rCore = TAP_CORE_WORLD_DIAMETER * unit * 0.5;
+			const rCore = coreWidth * 0.5;
 			if (part !== 'core') {
-				if (ctx.globalAlpha >= 0.999) {
+				if (this.player.texReady('NoteBackground')) {
+					ctx.drawImage(this.player.textures.NoteBackground, x - rBg, y - rBg, backgroundWidth, backgroundWidth);
+				} else if (ctx.globalAlpha >= 0.999) {
 					disk(rBg, 'rgba(0,0,0,0.4)');
 					disk(rBlk, 'black');
 				} else {
@@ -13257,7 +13372,14 @@
 				}
 			}
 			if (part === 'background') return;
-			disk(rCore, getRGBAString(noteColor));
+			if (this.player.texReady('Circle')) {
+				const tex = this.player.textures.Circle;
+				const tintSize = Math.min(tex.naturalWidth || 512, Math.max(64, Math.ceil(coreWidth * 1.5)));
+				const tinted = tintImgCached(tex, noteColor, tintSize, tintSize);
+				ctx.drawImage(tinted, x - rCore, y - rCore, coreWidth, coreWidth);
+			} else {
+				disk(rCore, getRGBAString(noteColor));
+			}
 		}
 
 		getHoldBodyGeometry(cvs, y, scale, tick) {
@@ -13739,6 +13861,7 @@
 				const themeAlpha = (color.a ?? 255) / 255;
 				if (themeAlpha <= 0) return;
 				const unit = (cvs.height / CAMERA_HEIGHT) * HITFX_PREFAB_SCALE * scale;
+				const cTex = this.player.texReady('Circle') ? glr.getSpriteTex(this.player.textures.Circle, 'Circle', true) : null;
 				for (const particle of this.baseParticles) {
 					const age = elapsed - particle.delay;
 					if (age < -HITFX_PARTICLE_TIME_EPSILON || age >= HITFX_PARTICLE_LIFETIME - HITFX_PARTICLE_TIME_EPSILON) continue;
@@ -13750,7 +13873,9 @@
 					if (!(r > 0)) continue;
 					const a01 = themeAlpha * Math.min(1, (1 - progress) / (1 - HITFX_PARTICLE_FADE_HOLD));
 					if (a01 <= 0) continue;
-					glr.emitDiskCentered(x, y, r, glPackRgbWithAlpha(color, a01));
+					const rgba = glPackRgbWithAlpha(color, a01);
+					if (cTex) glr.emitQuadCentered(cTex.tex, x - r, y - r, x + r, y + r, 0, 0, 1, 1, rgba);
+					else glr.emitDiskCentered(x, y, r, rgba);
 				}
 				return;
 			}
@@ -13810,7 +13935,9 @@
 					const y = particle.yDirection * distance;
 					const radius = size * particle.diameter * pixelsPerUnit * 0.5;
 					if (!(radius > 0)) continue;
-					glr.emitDiskCentered(x, y, radius, glPackColorAlpha(color, alpha));
+					const pRgba = glPackColorAlpha(color, alpha);
+					if (pTex) glr.emitQuadCentered(pTex.tex, x - radius, y - radius, x + radius, y + radius, 0, 0, 1, 1, pRgba);
+					else glr.emitDiskCentered(x, y, radius, pRgba);
 				}
 				return;
 			}
