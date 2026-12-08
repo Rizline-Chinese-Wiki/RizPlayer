@@ -859,7 +859,7 @@
 	const GUIDE_ARC_COMPACT_MIN_PIXELS = 1000000;
 	const guideArcCache = new Map(), guideArcTileCache = new Map();
 	let guideArcScratch, guideArcCachePixels = 0, guideArcTilePixels = 0;
- const guideArcDirtyTile = new WeakMap(), packedGuideTile = new WeakMap();
+	const guideArcDirtyTile = new WeakMap(), scratchGuideTile = new WeakMap(), packedGuideTile = new WeakMap();
 	let packedGuideFallback;
 
 	function isExactGuideTileCrop(p, sx, sy, sw, sh) {
@@ -2136,6 +2136,12 @@
 						ctx.drawImage(full,0,0,tw,th,x,y,tw,th);
 						continue;
 					}
+					const scratchRect = scratchGuideTile.get(tile);
+					if (scratchRect) {
+						const [sx,sy,sw,sh] = scratchRect;
+						ctx.drawImage(tile,0,0,sw,sh,x+sx,y+sy,sw,sh);
+						continue;
+					}
 					const dirty=canCrop ? guideArcDirtyTile.get(tile) : null;
 					if (dirty && canCrop &&
 						x*tr.a+tr.e===px*tr.a && y*tr.d+tr.f===py*tr.d) {
@@ -2163,7 +2169,13 @@
 			guideArcCache.set(cacheKey,{layer,left:l,top:t});
 			guideArcCachePixels += pixels;
 		}
-		ctx.drawImage(raster,0,0,w,h,l-(cacheKey?0:tx)+ox,t-(cacheKey?0:ty)+oy,w,h);
+		const scratchRect = !cacheKey ? scratchGuideTile.get(raster) : null;
+		if (scratchRect) {
+			const [sx,sy,sw,sh] = scratchRect;
+			ctx.drawImage(raster,0,0,sw,sh,l-tx+ox+sx,t-ty+oy+sy,sw,sh);
+		} else {
+			ctx.drawImage(raster,0,0,w,h,l-(cacheKey?0:tx)+ox,t-(cacheKey?0:ty)+oy,w,h);
+		}
 		return true;
 	}
 
@@ -2197,12 +2209,21 @@
 		return _tileExtentOut;
 	}
 
-	function rasterGuideArc(triBuf,triSpec,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
-		const pixels = w*h, sw=w*2, sh=h*2;
+	function makeGuideArcScratchEntry() {
+		return { canvas: document.createElement('canvas'), ctx: null };
+	}
+
+	function resetGuideArcScratchFrame() {
+		if (!guideArcScratch) return;
+		guideArcScratch.tFrameUsed = 0;
+		guideArcScratch.cFrameUsed = 0;
+	}
+
+	function acquireGuideArcScratchStage(pixels, w, h, destination, tile, pack) {
 		const stage = guideArcScratch ||= {
-			canvases: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
-			tiles: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
-			cSlot: 0, tSlot: 0,
+			canvases: Array.from({ length: 4 }, makeGuideArcScratchEntry),
+			tiles: Array.from({ length: 4 }, makeGuideArcScratchEntry),
+			cFrameUsed: 0, tFrameUsed: 0,
 			samples: new Uint32Array(Math.min(GUIDE_ARC_SINGLE_PIXELS, 262144) * 4),
 			first: new Int32Array(1024), last: new Int32Array(1024),
 			imgData: null, imgU32: null, imgW: 0, imgH: 0
@@ -2211,8 +2232,25 @@
 		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
 		let scratchEntry = null;
 		if (!destination) {
-			if (tile) { scratchEntry = stage.tiles[stage.tSlot]; stage.tSlot = (stage.tSlot + 1) & 3; }
-			else { scratchEntry = stage.canvases[stage.cSlot]; stage.cSlot = (stage.cSlot + 1) & 3; }
+			if (tile) {
+				const idx = stage.tFrameUsed++;
+				const pool = stage.tiles;
+				if (idx < 128) {
+					while (pool.length <= idx) pool.push(makeGuideArcScratchEntry());
+					scratchEntry = pool[idx];
+				} else {
+					scratchEntry = pool[idx % pool.length];
+				}
+			} else {
+				const idx = stage.cFrameUsed++;
+				const pool = stage.canvases;
+				if (idx < 32) {
+					while (pool.length <= idx) pool.push(makeGuideArcScratchEntry());
+					scratchEntry = pool[idx];
+				} else {
+					scratchEntry = pool[idx % pool.length];
+				}
+			}
 		}
 		const layer = destination || scratchEntry.canvas;
 		const maxPix = tile ? GUIDE_ARC_TILE_EDGE ** 2 : GUIDE_ARC_SINGLE_PIXELS;
@@ -2223,11 +2261,130 @@
 				const nw = Math.max(layer.width, w), nh = Math.max(layer.height, h);
 				if (nw * nh <= maxPix) { layer.width = nw; layer.height = nh; }
 				else { layer.width = w; layer.height = h; }
-				scratchEntry.dirty = null;
 			}
 		}
-		const lctx=layer.getContext('2d');
-		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
+		const lctx = destination
+			? layer.getContext('2d')
+			: (scratchEntry.ctx ||= (layer.getContext('2d', { willReadFrequently: true }) || layer.getContext('2d')));
+		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return null;
+		return { stage, layer, lctx };
+	}
+
+	function flushGuideArcRaster(stage, lctx, layer, destination, samples, first, final, sw, w, h, pixels, pack, trackTile) {
+		let left = w, right = -1, top = h, bottom = -1;
+		for (let y = 0; y < h; y++) if (final[y] >= first[y]) {
+			left = Math.min(left, first[y]); right = Math.max(right, final[y]);
+			top = Math.min(top, y); bottom = y;
+		}
+		if (right < left) return null;
+		const width = right - left + 1, height = bottom - top + 1;
+		if (pack) {
+			const out = lctx.createImageData(width, height), data = out.data;
+			for (let y = top; y <= bottom; y++) {
+				for (let x = first[y], p = ((y - top) * width + x - left) * 4; x <= final[y]; x++, p += 4) {
+					const i = y * sw * 2 + x * 2, c0 = samples[i], c1 = samples[i + 1], c2 = samples[i + sw], c3 = samples[i + sw + 1];
+					samples[i] = samples[i + 1] = samples[i + sw] = samples[i + sw + 1] = 0;
+					const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
+					if (!a) continue;
+					const f = 255 / a;
+					data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
+					data[p + 1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
+					data[p + 2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
+					data[p + 3] = a / 4;
+				}
+			}
+			if (isExactGuideTileCrop(pack, left, top, width, height)) {
+				layer.width = width; layer.height = height;
+				layer.getContext('2d').putImageData(out, 0, 0);
+				packedGuideTile.set(layer, [left, top, width, height, pixels, out]);
+				return layer;
+			}
+			layer.width = w; layer.height = h;
+			lctx.putImageData(out, left, top);
+			if (trackTile) guideArcDirtyTile.set(layer, [left, top, width, height]);
+			return layer;
+		}
+		if (destination) {
+			if (!stage.imgData || stage.imgW < width || stage.imgH < height) {
+				stage.imgW = Math.max(stage.imgW, width, 256);
+				stage.imgH = Math.max(stage.imgH, height, 256);
+				stage.imgData = lctx.createImageData(stage.imgW, stage.imgH);
+				stage.imgU32 = new Uint32Array(stage.imgData.data.buffer);
+			}
+			const out = stage.imgData, data = out.data, u32 = stage.imgU32, strideW = stage.imgW;
+			for (let y = top; y <= bottom; y++) {
+				const rowOff = (y - top) * strideW;
+				const fx = first[y], lx = final[y];
+				if (fx > lx) {
+					u32.fill(0, rowOff, rowOff + width);
+					continue;
+				}
+				if (fx > left) u32.fill(0, rowOff, rowOff + (fx - left));
+				if (lx < right) u32.fill(0, rowOff + (lx - left + 1), rowOff + width);
+				for (let x = fx, idx = rowOff + (fx - left), p = idx * 4; x <= lx; x++, idx++, p += 4) {
+					const i = y * sw * 2 + x * 2, c0 = samples[i], c1 = samples[i + 1], c2 = samples[i + sw], c3 = samples[i + sw + 1];
+					samples[i] = samples[i + 1] = samples[i + sw] = samples[i + sw + 1] = 0;
+					const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
+					if (!a) { u32[idx] = 0; continue; }
+					const f = a === 1020 ? 0.25 : 255 / a;
+					data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
+					data[p + 1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
+					data[p + 2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
+					data[p + 3] = a / 4;
+				}
+			}
+			lctx.putImageData(out, left, top, 0, 0, width, height);
+			if (trackTile) guideArcDirtyTile.set(layer, [left, top, width, height]);
+			return layer;
+		}
+		// 临时复用的画布直接整块打包写入 (0, 0) 并附带 1px 透明安全边，避免局部 clearRect 在 GPU 2D 管线上留残影。
+		const pLeft = left > 0 ? left - 1 : 0;
+		const pTop = top > 0 ? top - 1 : 0;
+		const pRight = right + 1 < w ? right + 1 : w - 1;
+		const pBottom = bottom + 1 < h ? bottom + 1 : h - 1;
+		const pw = pRight - pLeft + 1, ph = pBottom - pTop + 1;
+		if (!stage.imgData || stage.imgW < pw || stage.imgH < ph) {
+			stage.imgW = Math.max(stage.imgW, pw, 256);
+			stage.imgH = Math.max(stage.imgH, ph, 256);
+			stage.imgData = lctx.createImageData(stage.imgW, stage.imgH);
+			stage.imgU32 = new Uint32Array(stage.imgData.data.buffer);
+		}
+		const out = stage.imgData, data = out.data, u32 = stage.imgU32, strideW = stage.imgW;
+		for (let y = pTop; y <= pBottom; y++) {
+			const rowOff = (y - pTop) * strideW;
+			if (y < top || y > bottom) {
+				u32.fill(0, rowOff, rowOff + pw);
+				continue;
+			}
+			const fx = first[y], lx = final[y];
+			if (fx > lx) {
+				u32.fill(0, rowOff, rowOff + pw);
+				continue;
+			}
+			if (fx > pLeft) u32.fill(0, rowOff, rowOff + (fx - pLeft));
+			if (lx < pRight) u32.fill(0, rowOff + (lx - pLeft + 1), rowOff + pw);
+			for (let x = fx, idx = rowOff + (fx - pLeft), p = idx * 4; x <= lx; x++, idx++, p += 4) {
+				const i = y * sw * 2 + x * 2, c0 = samples[i], c1 = samples[i + 1], c2 = samples[i + sw], c3 = samples[i + sw + 1];
+				samples[i] = samples[i + 1] = samples[i + sw] = samples[i + sw + 1] = 0;
+				const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
+				if (!a) { u32[idx] = 0; continue; }
+				const f = a === 1020 ? 0.25 : 255 / a;
+				data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
+				data[p + 1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
+				data[p + 2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
+				data[p + 3] = a / 4;
+			}
+		}
+		lctx.putImageData(out, 0, 0, 0, 0, pw, ph);
+		scratchGuideTile.set(layer, [pLeft, pTop, pw, ph]);
+		return layer;
+	}
+
+	function rasterGuideArc(triBuf,triSpec,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
+		const pixels = w*h, sw=w*2, sh=h*2;
+		const acquired = acquireGuideArcScratchStage(pixels, w, h, destination, tile, pack);
+		if (!acquired) return false;
+		const { stage, layer, lctx } = acquired;
 		const samples=stage.samples, first=stage.first, final=stage.last;
 		first.fill(w,0,h); final.fill(-1,0,h);
 		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci, va, vb, vc) {
@@ -2296,112 +2453,15 @@
 		} else {
 			for (let k = 0; k < triSpec.length; k++) { const ti = triSpec[k]; triangle(triBuf[ti],triBuf[ti+1],triBuf[ti+2],triBuf[ti+3],triBuf[ti+4],triBuf[ti+5],triBuf[ti+6],triBuf[ti+7],triBuf[ti+8],triBuf[ti+9],triBuf[ti+10],triBuf[ti+11]); }
 		}
-		// 引导线通常只占包围盒里的很窄一带，扫描和清理实际命中的像素。
-		let left=w, right=-1, top=h, bottom=-1;
-		for (let y=0; y<h; y++) if (final[y]>=first[y]) {
-			left=Math.min(left,first[y]); right=Math.max(right,final[y]);
-			top=Math.min(top,y); bottom=y;
-		}
-		if (right<left) return null;
-		const width=right-left+1, height=bottom-top+1;
-		if (pack) {
-			const out=lctx.createImageData(width,height), data=out.data;
-			for(let y=top; y<=bottom; y++) {
-				for(let x=first[y],p=((y-top)*width+x-left)*4; x<=final[y]; x++,p+=4) {
-					const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
-					samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
-					const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
-					if (!a) continue;
-					const f=255/a;
-					data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
-					data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
-					data[p+2]=(((c0>>>16)&255)+((c1>>>16)&255)+((c2>>>16)&255)+((c3>>>16)&255))*f;
-					data[p+3]=a/4;
-				}
-			}
-			if (isExactGuideTileCrop(pack,left,top,width,height)) {
-				layer.width=width; layer.height=height;
-				layer.getContext("2d").putImageData(out,0,0);
-				packedGuideTile.set(layer,[left,top,width,height,pixels,out]);
-				return layer;
-			}
-			layer.width=w; layer.height=h;
-			lctx.putImageData(out,left,top);
-		} else {
-			if (!stage.imgData || stage.imgW < width || stage.imgH < height) {
-				stage.imgW = Math.max(stage.imgW, width, 256);
-				stage.imgH = Math.max(stage.imgH, height, 256);
-				stage.imgData = lctx.createImageData(stage.imgW, stage.imgH);
-				stage.imgU32 = new Uint32Array(stage.imgData.data.buffer);
-			}
-			const out = stage.imgData, data = out.data, u32 = stage.imgU32, strideW = stage.imgW;
-			for (let y = top; y <= bottom; y++) {
-				const rowOff = (y - top) * strideW;
-				const fx = first[y], lx = final[y];
-				if (fx > lx) {
-					u32.fill(0, rowOff, rowOff + width);
-					continue;
-				}
-				if (fx > left) u32.fill(0, rowOff, rowOff + (fx - left));
-				if (lx < right) u32.fill(0, rowOff + (lx - left + 1), rowOff + width);
-				for (let x = fx, idx = rowOff + (fx - left), p = idx * 4; x <= lx; x++, idx++, p += 4) {
-					const i = y * sw * 2 + x * 2, c0 = samples[i], c1 = samples[i+1], c2 = samples[i+sw], c3 = samples[i+sw+1];
-					samples[i] = samples[i+1] = samples[i+sw] = samples[i+sw+1] = 0;
-					const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
-					if (!a) { u32[idx] = 0; continue; }
-					const f = a === 1020 ? 0.25 : 255 / a;
-					data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
-					data[p+1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
-					data[p+2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
-					data[p+3] = a / 4;
-				}
-			}
-			if (!destination) {
-				const previous = scratchEntry.dirty;
-				if (previous && (previous[0]<left || previous[1]<top ||
-					previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
-					lctx.clearRect(previous[0],previous[1],previous[2],previous[3]);
-				}
-				scratchEntry.dirty = [left,top,width,height];
-			}
-			lctx.putImageData(out, left, top, 0, 0, width, height);
-		}
-  if (trackTile) guideArcDirtyTile.set(layer,[left,top,width,height]);
-		return layer;
+		return flushGuideArcRaster(stage, lctx, layer, destination, samples, first, final, sw, w, h, pixels, pack, trackTile);
 	}
 
 	// Keep the original raster for exports and small previews. Hoist only loop-invariant work here.
 	function rasterGuideArcScanFast(triBuf,triSpec,colors,dx,dy,w,h,destination,tile,pack=null,trackTile=false) {
 		const pixels = w*h, sw=w*2, sh=h*2;
-		const stage = guideArcScratch ||= {
-			canvases: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
-			tiles: Array.from({ length: 4 }, () => ({ canvas: document.createElement('canvas'), dirty: null })),
-			cSlot: 0, tSlot: 0,
-			samples: new Uint32Array(Math.min(GUIDE_ARC_SINGLE_PIXELS, 262144) * 4),
-			first: new Int32Array(1024), last: new Int32Array(1024),
-			imgData: null, imgU32: null, imgW: 0, imgH: 0
-		};
-		if (stage.samples.length < pixels * 4) stage.samples = new Uint32Array(Math.max(pixels * 4, Math.min(GUIDE_ARC_SINGLE_PIXELS * 4, stage.samples.length * 2)));
-		if (stage.first.length < h) { stage.first = new Int32Array(h); stage.last = new Int32Array(h); }
-		let scratchEntry = null;
-		if (!destination) {
-			if (tile) { scratchEntry = stage.tiles[stage.tSlot]; stage.tSlot = (stage.tSlot + 1) & 3; }
-			else { scratchEntry = stage.canvases[stage.cSlot]; stage.cSlot = (stage.cSlot + 1) & 3; }
-		}
-		const layer = destination || scratchEntry.canvas;
-		const maxPix = tile ? GUIDE_ARC_TILE_EDGE ** 2 : GUIDE_ARC_SINGLE_PIXELS;
-		if (!pack) {
-			if (destination) {
-				layer.width = w; layer.height = h;
-			} else if (layer.width < w || layer.height < h || layer.width * layer.height > maxPix) {
-				const nw = Math.max(layer.width, w), nh = Math.max(layer.height, h);
-				if (nw * nh <= maxPix) { layer.width = nw; layer.height = nh; }
-				else { layer.width = w; layer.height = h; }
-				scratchEntry.dirty = null;
-			}
-		}
-		const lctx=layer.getContext('2d');
-		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return false;
+		const acquired = acquireGuideArcScratchStage(pixels, w, h, destination, tile, pack);
+		if (!acquired) return false;
+		const { stage, layer, lctx } = acquired;
 		const samples=stage.samples, first=stage.first, final=stage.last;
 		first.fill(w,0,h); final.fill(-1,0,h);
 		function triangle(ax, ay, ai, bx, by, bi, cx, cy, ci, va, vb, vc) {
@@ -2475,78 +2535,7 @@
 		} else {
 			for (let k = 0; k < triSpec.length; k++) { const ti = triSpec[k]; triangle(triBuf[ti],triBuf[ti+1],triBuf[ti+2],triBuf[ti+3],triBuf[ti+4],triBuf[ti+5],triBuf[ti+6],triBuf[ti+7],triBuf[ti+8],triBuf[ti+9],triBuf[ti+10],triBuf[ti+11]); }
 		}
-		// 引导线通常只占包围盒里的很窄一带，扫描和清理实际命中的像素。
-		let left=w, right=-1, top=h, bottom=-1;
-		for (let y=0; y<h; y++) if (final[y]>=first[y]) {
-			left=Math.min(left,first[y]); right=Math.max(right,final[y]);
-			top=Math.min(top,y); bottom=y;
-		}
-		if (right<left) return null;
-		const width=right-left+1, height=bottom-top+1;
-		if (pack) {
-			const out=lctx.createImageData(width,height), data=out.data;
-			for(let y=top; y<=bottom; y++) {
-				for(let x=first[y],p=((y-top)*width+x-left)*4; x<=final[y]; x++,p+=4) {
-					const i=y*sw*2+x*2, c0=samples[i], c1=samples[i+1], c2=samples[i+sw], c3=samples[i+sw+1];
-					samples[i]=samples[i+1]=samples[i+sw]=samples[i+sw+1]=0;
-					const a=(c0>>>24)+(c1>>>24)+(c2>>>24)+(c3>>>24);
-					if (!a) continue;
-					const f=255/a;
-					data[p]=((c0&255)+(c1&255)+(c2&255)+(c3&255))*f;
-					data[p+1]=(((c0>>>8)&255)+((c1>>>8)&255)+((c2>>>8)&255)+((c3>>>8)&255))*f;
-					data[p+2]=(((c0>>>16)&255)+((c1>>>16)&255)+((c2>>>16)&255)+((c3>>>16)&255))*f;
-					data[p+3]=a/4;
-				}
-			}
-			if (isExactGuideTileCrop(pack,left,top,width,height)) {
-				layer.width=width; layer.height=height;
-				layer.getContext("2d").putImageData(out,0,0);
-				packedGuideTile.set(layer,[left,top,width,height,pixels,out]);
-				return layer;
-			}
-			layer.width=w; layer.height=h;
-			lctx.putImageData(out,left,top);
-		} else {
-			if (!stage.imgData || stage.imgW < width || stage.imgH < height) {
-				stage.imgW = Math.max(stage.imgW, width, 256);
-				stage.imgH = Math.max(stage.imgH, height, 256);
-				stage.imgData = lctx.createImageData(stage.imgW, stage.imgH);
-				stage.imgU32 = new Uint32Array(stage.imgData.data.buffer);
-			}
-			const out = stage.imgData, data = out.data, u32 = stage.imgU32, strideW = stage.imgW;
-			for (let y = top; y <= bottom; y++) {
-				const rowOff = (y - top) * strideW;
-				const fx = first[y], lx = final[y];
-				if (fx > lx) {
-					u32.fill(0, rowOff, rowOff + width);
-					continue;
-				}
-				if (fx > left) u32.fill(0, rowOff, rowOff + (fx - left));
-				if (lx < right) u32.fill(0, rowOff + (lx - left + 1), rowOff + width);
-				for (let x = fx, idx = rowOff + (fx - left), p = idx * 4; x <= lx; x++, idx++, p += 4) {
-					const i = y * sw * 2 + x * 2, c0 = samples[i], c1 = samples[i+1], c2 = samples[i+sw], c3 = samples[i+sw+1];
-					samples[i] = samples[i+1] = samples[i+sw] = samples[i+sw+1] = 0;
-					const a = (c0 >>> 24) + (c1 >>> 24) + (c2 >>> 24) + (c3 >>> 24);
-					if (!a) { u32[idx] = 0; continue; }
-					const f = a === 1020 ? 0.25 : 255 / a;
-					data[p] = ((c0 & 255) + (c1 & 255) + (c2 & 255) + (c3 & 255)) * f;
-					data[p+1] = (((c0 >>> 8) & 255) + ((c1 >>> 8) & 255) + ((c2 >>> 8) & 255) + ((c3 >>> 8) & 255)) * f;
-					data[p+2] = (((c0 >>> 16) & 255) + ((c1 >>> 16) & 255) + ((c2 >>> 16) & 255) + ((c3 >>> 16) & 255)) * f;
-					data[p+3] = a / 4;
-				}
-			}
-			if (!destination) {
-				const previous = scratchEntry.dirty;
-				if (previous && (previous[0]<left || previous[1]<top ||
-					previous[0]+previous[2]>right+1 || previous[1]+previous[3]>bottom+1)) {
-					lctx.clearRect(previous[0],previous[1],previous[2],previous[3]);
-				}
-				scratchEntry.dirty = [left,top,width,height];
-			}
-			lctx.putImageData(out, left, top, 0, 0, width, height);
-		}
-  if (trackTile) guideArcDirtyTile.set(layer,[left,top,width,height]);
-		return layer;
+		return flushGuideArcRaster(stage, lctx, layer, destination, samples, first, final, sw, w, h, pixels, pack, trackTile);
 	}
 
 	function getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2) {
@@ -6333,6 +6322,7 @@
 				const scX = Math.round(gameX), scW = Math.max(1, Math.round(gameX + gameW) - scX);
 				glr.setPlayfieldTransform(scaleR, gameX, gameX + gameW / 2, outH / 2 + judgeOffset * scaleR, this.pcMode, scX, scW);
 			} else {
+				resetGuideArcScratchFrame();
 				// 清空画布
 				ctx.setTransform(1, 0, 0, 1, 0, 0);
 				ctx.clearRect(0, 0, cvs.width, cvs.height);
@@ -11942,7 +11932,7 @@
 					if (point.time !== nextPoint.time) seg._cachedRingX = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
 				}
 				seg.mixedExactRingHead = mixedExactRingHead && i === 0;
-				if (group && group.first < group.last) {
+				if (group && (group.first < group.last || group.nativeCircUV)) {
 					seg.joinUnitX = scale * fieldWidth / GAME_SCENE_WIDTH;
 					seg.joinFloorUnit = height * sceneScale * speed * scale;
 				}
@@ -12330,7 +12320,7 @@
 					const group = this.judgedLineGroups[seg.index];
 					if (nativeDrawnGroup && nativeDrawnGroup === group) continue;
 					const glr = this.player._activeGl;
-					if (glr && group && group.first < group.last) {
+					if (glr && group && (group.first < group.last || group.nativeCircUV)) {
 						if (!colorResolved) {
 							colorResolved = true;
 							lineOverride = getCurrentGuideColorWithIndex(this.lineColor, tick, this.lineColorIndex);
@@ -12343,7 +12333,7 @@
 							continue;
 						}
 					}
-					if (!meshOpen && group && !group.nativeJoin && !group.nativeCircUV
+					if (!glr && !meshOpen && group && !group.nativeJoin && !group.nativeCircUV
 						&& seg.index === group.first && group.last === group.first + 1 && i+1 < end) {
 						if (!colorResolved) {
 							colorResolved = true;
@@ -12357,7 +12347,7 @@
 							continue;
 						}
 					}
-					if (group?.nativeCircUV) {
+					if (!glr && group?.nativeCircUV) {
 						if (nativeDrawnGroup === group) continue;
 						if (attemptedCircGroup !== group) {
 							attemptedCircGroup = group;
@@ -12374,7 +12364,7 @@
 							}
 						}
 					}
-					if (group && group.first < group.last) {
+					if (!glr && group && group.first < group.last) {
 						if (nativeDrawnGroup === group) continue;
 						if (meshOpen) {
 							this.finishJudgedLineMesh(ctx, mesh, lastIndex === lastGroup.last);
@@ -13918,14 +13908,16 @@
 			}
 		}
 		if (guideArcScratch) {
+			while (guideArcScratch.canvases.length > 4) freeOffscreenCanvas(guideArcScratch.canvases.pop().canvas);
 			for (const item of guideArcScratch.canvases) {
 				if (item.canvas.width > 1 || item.canvas.height > 1) { item.canvas.width = 1; item.canvas.height = 1; }
-				item.dirty = null;
 			}
+			while (guideArcScratch.tiles.length > 4) freeOffscreenCanvas(guideArcScratch.tiles.pop().canvas);
 			for (const item of guideArcScratch.tiles) {
 				if (item.canvas.width > 1 || item.canvas.height > 1) { item.canvas.width = 1; item.canvas.height = 1; }
-				item.dirty = null;
 			}
+			guideArcScratch.cFrameUsed = 0;
+			guideArcScratch.tFrameUsed = 0;
 			guideArcScratch.imgData = null;
 			guideArcScratch.imgU32 = null;
 			guideArcScratch.imgW = 0;
