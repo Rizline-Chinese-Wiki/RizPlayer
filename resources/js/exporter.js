@@ -2151,7 +2151,7 @@
 			// 应用本次导出设置。
 			this.player.ratio = exportRatio;
 			this.player.speed = this.noteSpeed;
-			this.player.realSpeed = (215 / 32 + this.noteSpeed) * (10 / 129);
+			this.player.realSpeed = (((this.noteSpeed - 1) / 9) * 7 + 6) / 10;
 
 			// 检查是否支持 Worker 编码。
 			const useWorker = videoCodec === 'avc' && supportsWorkerEncoding();

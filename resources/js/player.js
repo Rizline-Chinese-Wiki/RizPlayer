@@ -2597,10 +2597,26 @@
 		if (x1 === x2) return x1;
 
 		// 水平线段与判定线没有唯一交点。
-		const progress = y1 === y2
-			? (tick - point.time) / (nextPoint.time - point.time)
-			: -y1 / (y2 - y1);
+		const dt = nextPoint.time - point.time;
+		const progress = y1 !== y2
+			? -y1 / (y2 - y1)
+			: (dt !== 0 ? (tick - point.time) / dt : 0);
 		return x1 + getEaseValue(point.easeType, progress) * (x2 - x1);
+	}
+
+	function findActiveRingSegmentIndex(points, tick) {
+		const maxSeg = points.length - 2;
+		if (maxSeg < 0) return -1;
+		const t = nativeF32(tick);
+		let lo = 0, hi = maxSeg;
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >>> 1;
+			const pt = points[mid];
+			const ptTime = pt.fTime !== undefined ? pt.fTime : nativeF32(pt.time);
+			if (ptTime < t) lo = mid;
+			else hi = mid - 1;
+		}
+		return lo;
 	}
 
 	// ============================================================
@@ -2619,32 +2635,18 @@
 			return seconds / (60 / baseBPM);
 		}
 
-		let prev = bpmShifts[0];
-		if (seconds <= prev.floorPosition) {
-			return seconds / (60 / (baseBPM * prev.value));
-		}
-
-		for (let i = 1; i < bpmShifts.length; i++) {
-			const curr = bpmShifts[i];
-
-			if (seconds <= curr.floorPosition) {
-				const tickStart = prev.time;
-				const tickEnd = curr.time;
-				const timeStart = prev.floorPosition;
-				const timeEnd = curr.floorPosition;
-
-				const ratio = (seconds - timeStart) / (timeEnd - timeStart);
-				return tickStart + ratio * (tickEnd - tickStart);
+		let idx = 0;
+		for (let i = bpmShifts.length - 1; i >= 0; i--) {
+			const fp = Number.isFinite(bpmShifts[i].floorPosition) ? bpmShifts[i].floorPosition : 0;
+			if (fp <= seconds) {
+				idx = i;
+				break;
 			}
-
-			prev = curr;
 		}
-
-		// 超过最后一个 BPM 变化点
-		const last = bpmShifts[bpmShifts.length - 1];
-		const extraSeconds = seconds - last.floorPosition;
-		const extraTicks = extraSeconds / (60 / (baseBPM * last.value));
-		return last.time + extraTicks;
+		const key = bpmShifts[idx];
+		const val = key.value || 1;
+		const fp = Number.isFinite(key.floorPosition) ? key.floorPosition : 0;
+		return key.time + (seconds - fp) * ((baseBPM * val) / 60);
 	}
 
 	/**
@@ -2659,27 +2661,17 @@
 			return tick * (60 / baseBPM);
 		}
 
-		const first = bpmShifts[0];
-		if (tick <= first.time) {
-			return tick * (60 / (baseBPM * first.value));
-		}
-
-		for (let i = 1; i < bpmShifts.length; i++) {
-			const curr = bpmShifts[i];
-			if (tick <= curr.time) {
-				const prev = bpmShifts[i - 1];
-				const ratio = (tick - prev.time) / (curr.time - prev.time);
-				const secStart = prev.floorPosition;
-				const secEnd = curr.floorPosition;
-				return secStart + ratio * (secEnd - secStart);
+		let idx = 0;
+		for (let i = bpmShifts.length - 1; i >= 0; i--) {
+			if (bpmShifts[i].time <= tick) {
+				idx = i;
+				break;
 			}
 		}
-
-		// 超过最后一个 BPM 变化点
-		const last = bpmShifts[bpmShifts.length - 1];
-		const extraTicks = tick - last.time;
-		const extraSeconds = extraTicks * (60 / (baseBPM * last.value));
-		return last.floorPosition + extraSeconds;
+		const key = bpmShifts[idx];
+		const val = key.value || 1;
+		const fp = Number.isFinite(key.floorPosition) ? key.floorPosition : 0;
+		return fp + (tick - key.time) * (60 / (baseBPM * val));
 	}
 
 	// ============================================================
@@ -2750,10 +2742,6 @@
 			b: Math.round(color1.b + (color2.b - color1.b) * mixRatio),
 			a: color1.a
 		};
-	}
-
-	function isOpaqueWhiteColor(color) {
-		return color && color.r === 255 && color.g === 255 && color.b === 255 && (color.a === undefined || color.a === 255);
 	}
 
 	/**
@@ -2882,23 +2870,7 @@
 	}
 
 	function getCurrentJudgeRingColor(colors, tick, indexTracker) {
-		if (colors.length > 1) {
-			const t = nativeF32(tick);
-			let lo = 0, hi = colors.length;
-			while (lo < hi) {
-				const i = (lo + hi) >>> 1;
-				if (nativeF32(colors[i].time) < t) lo = i + 1;
-				else hi = i;
-			}
-			if (lo < colors.length && nativeF32(colors[lo].time) === t) {
-				// SetRing 仅在超过下一色键时才切到该键。二分查找也适用于回跳。
-				const i = Math.max(0, lo - 1), key = colors[i];
-				indexTracker.index = i;
-				if (lo === 0 || Math.abs(nativeF32(t - nativeF32(key.time))) <= 1e-6) return key.startColor;
-				return interpolateColor(key.startColor, key.endColor, 1);
-			}
-		}
-		return getCurrentLineColorWithIndex(colors, tick, indexTracker);
+		return getCurrentGuideColorWithIndex(colors, tick, indexTracker);
 	}
 
 	/**
@@ -4069,8 +4041,11 @@
 				this.customDiffColors = {};
 			}
 
-			// 计算实际流速 (沿用 setting.js 公式)
-			this.realSpeed = (215 / 32 + this.speed) * (10 / 129);
+			// 计算实际流速 (对齐 SettingsControl.get_MappedSpeed)
+			{
+				const s = Number.isFinite(this.speed) ? this.speed : 6.5;
+				this.realSpeed = (((s - 1) / 9) * 7 + 6) / CAMERA_HEIGHT;
+			}
 
 
 			// 播放器状态
@@ -4264,7 +4239,10 @@
 				this.updateSpeedUI();
 				speedSlider.addEventListener('input', (e) => {
 					this.speed = parseFloat(e.target.value);
-					this.realSpeed = (215 / 32 + this.speed) * (10 / 129);
+					{
+						const s = Number.isFinite(this.speed) ? this.speed : 6.5;
+						this.realSpeed = (((s - 1) / 9) * 7 + 6) / CAMERA_HEIGHT;
+					}
 					this._aliveLines = this.lineInstances.slice();
 					const valSpan = e.target.nextElementSibling;
 					if (valSpan) valSpan.textContent = this.speed;
@@ -6111,7 +6089,7 @@
 			for (let ni = 0, nLen = notesList.length; ni < nLen; ni++) {
 				const note = notesList[ni];
 				if (note.isAudioHit || note.isPlayHit || note.isHit) continue;
-				if (tickGen >= note.activationTick && tickGen >= note.info.time) {
+				if (tickGen >= note.info.time) {
 					note.isAudioHit = true;
 					if (!note.isBad) this.playHitSound(note.info.type);
 				}
@@ -6140,7 +6118,6 @@
 			const notesList = this._aliveNotes || this.noteInstances;
 			for (let ni = 0; ni < notesList.length; ni++) {
 				const note = notesList[ni];
-				if (tick < note.activationTick) continue;
 				if ((!note.isHit && !note.isPlayHit && tick >= note.info.time) ||
 					(note.info.type === 2 && !note.isTailHit && note.isHoldTailDue(tick, time))) {
 					due.push(note);
@@ -11048,12 +11025,6 @@
 
 			this.xM = this.moveData.xPositionKeyPoints || [];
 			this.sK = this.moveData.speedKeyPoints || [];
-			const firstXTick = Number(this.xM[0]?.time);
-			const firstSpeedTick = Number(this.sK[0]?.time);
-			const activationTicks = [firstXTick, firstSpeedTick].filter(Number.isFinite);
-			this.activationTick = activationTicks.length
-				? Math.min(...activationTicks)
-				: -Infinity;
 			this.speedTimes = new Float64Array(this.sK.length);
 			for (let i = 0; i < this.sK.length; i++) {
 				this.speedTimes[i] = tickToSeconds(
@@ -11098,30 +11069,24 @@
 			const len = this.speedTimes.length;
 			if (len === 0) return 0;
 			const hint = this._speedCursor | 0;
-			if (hint >= 0 && hint < len && this.speedTimes[hint] <= timeSeconds) {
-				if (hint + 1 >= len || this.speedTimes[hint + 1] > timeSeconds) {
+			if (hint >= 0 && hint < len && (hint === 0 || this.speedTimes[hint] < timeSeconds)) {
+				if (hint + 1 >= len || this.speedTimes[hint + 1] >= timeSeconds) {
 					const cur = this.sK[hint];
 					return cur.fp + (timeSeconds - this.speedTimes[hint]) * cur.value;
 				}
-				if (hint + 2 >= len || this.speedTimes[hint + 2] > timeSeconds) {
+				if (hint + 2 >= len || this.speedTimes[hint + 2] >= timeSeconds) {
 					this._speedCursor = hint + 1;
 					const cur = this.sK[hint + 1];
 					return cur.fp + (timeSeconds - this.speedTimes[hint + 1]) * cur.value;
 				}
 			}
-			let left = 0;
-			let right = this.speedTimes.length - 1;
-			let targetIndex = 0;
-			while (left <= right) {
-				const mid = (left + right) >> 1;
-				if (this.speedTimes[mid] <= timeSeconds) {
-					targetIndex = mid;
-					left = mid + 1;
-				} else {
-					right = mid - 1;
-				}
+			let lo = 0, hi = len;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (this.speedTimes[mid] < timeSeconds) lo = mid + 1;
+				else hi = mid;
 			}
-
+			const targetIndex = Math.max(0, lo - 1);
 			this._speedCursor = targetIndex;
 			const current = this.sK[targetIndex];
 			const currentTime = this.speedTimes[targetIndex];
@@ -11696,21 +11661,6 @@
 			this.initPointFloorPositions();
 			this.initLineFloorBound();
 
-			// 有后续常规线段的同 tick 起点不是第二个持续的判定环。
-			// 这里只处理已验证的开头、同画布等 floor、线性形状。
-			const [a, b, c] = this.points;
-			const palette = this.judgeRingColor[0];
-			this.singleInstantRingTick = this.points.length === 2 && a.time === b.time
-				&& a.canvasIndex === b.canvasIndex
-				&& Number.isFinite(a.nativeJudgedFloor) && a.nativeJudgedFloor === b.nativeJudgedFloor
-				&& this.judgeRingColor.length === 1 && palette?.startColor?.a > 0
-				&& palette.startColor.a === palette.endColor?.a
-				? nativeF32(a.time) : null;
-			this.mixedRingHead = !!(c && a.time === b.time && c.time - b.time >= 0.4
-				&& a.canvasIndex === b.canvasIndex && a.easeType === 0
-				&& Number.isFinite(a.nativeJudgedFloor) && a.nativeJudgedFloor === b.nativeJudgedFloor
-				&& this.lineColor.length === 0 && this.judgeRingColor.length === 1);
-
 			// 优化：把几何计算与绘制分开
 			// 用对象池减轻 GC 压力
 			this.segmentPool = [];
@@ -11812,7 +11762,7 @@
 			for (let i = 0; i + 1 < this.points.length; i++) {
 				const t0 = this.points[i].time, t1 = this.points[i + 1].time;
 				if (Number.isFinite(t0) && Number.isFinite(t1)) {
-					const lo = Math.min(t0, t1), hi = Math.max(t0, t1) + (t0 === t1 ? 0.4 : 0);
+					const lo = Math.min(t0, t1), hi = Math.max(t0, t1);
 					if (lo < this.ringMinTick) this.ringMinTick = lo;
 					if (hi > this.ringMaxTick) this.ringMaxTick = hi;
 					const flo = nativeF32(lo), fhi = nativeF32(hi);
@@ -11869,10 +11819,9 @@
 			const canvases = this.player.canvasInstances;
 			const firstPoint = this.points[0], finalPoint = this.points[this.points.length - 1];
 			const ringTick = nativeF32(tick);
-			const firstRingTick = firstPoint ? firstPoint.fTime : NaN;
-			// 0/0 或正无穷的退化点先不改；已验证的负无穷映射到线性表首项。
-			const mixedExactRingHead = this.mixedRingHead && ringTick === firstRingTick
-				&& canvases[firstPoint.canvasIndex]?.nativeJudgedLineFloor < firstPoint.nativeJudgedFloor;
+			const inRingLife = !!(firstPoint && finalPoint &&
+				!(firstPoint.fTime > ringTick) && !(ringTick > finalPoint.fTime));
+			const activeRingSeg = inRingLife ? findActiveRingSegmentIndex(this.points, tick) : -1;
 			const outer = judgedLineWindowOverlaps(firstPoint, finalPoint,
 				canvases[firstPoint?.canvasIndex], canvases[finalPoint?.canvasIndex]);
 			if (outer === false && (tick < this.ringMinTick && ringTick < this.fRingMinTick ||
@@ -11916,27 +11865,8 @@
 						lineVisible = judgedLineWindowOverlaps(point, nextPoint, canvasObj, nextCanvasObj);
 					}
 				}
-				// 判定环继续使用原有屏幕范围，不借用曲线能见性。
-				const instant = point.time === nextPoint.time;
-				const ringStart = point.fTime, ringEnd = nextPoint.fTime;
-				let ringAtTick;
-				if (instant || !(ringStart < ringEnd)) {
-					// Preserve exact-tick position, but end at the APK group's authored lifetime.
-					ringAtTick = !(this.singleInstantRingTick !== null && ringTick > this.singleInstantRingTick)
-						&& tick >= point.time && tick < (instant ? point.time + 0.4 : nextPoint.time);
-				} else if (ringTick === ringStart) {
-					const prior = this.points[i - 1];
-					ringAtTick = !prior || prior.fTime === ringStart && tick >= point.time && tick < nextPoint.time;
-				} else if (ringTick === ringEnd) {
-					const following = this.points[i + 2];
-					ringAtTick = !following || following.fTime > ringEnd;
-				} else {
-					ringAtTick = ringTick > ringStart && ringTick < ringEnd;
-				}
-				if (this.mixedRingHead) {
-					if (i === 0 && ringTick > firstRingTick) ringAtTick = false;
-					if (mixedExactRingHead && i < 2) ringAtTick = i === 0;
-				}
+				// 判定环按 LineControl.SetRing 严格仅在当前唯一活动段激活。
+				const ringAtTick = (i === activeRingSeg);
 				if (lineVisible === false && !ringAtTick) continue;
 
 				// 确认 fp 已计算
@@ -11981,9 +11911,8 @@
 				seg.ringVisible = ringVisible;
 				if (ringVisible) {
 					this._hasVisibleRing = true;
-					if (point.time !== nextPoint.time) seg._cachedRingX = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
+					seg._cachedRingX = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
 				}
-				seg.mixedExactRingHead = mixedExactRingHead && i === 0;
 				if (group && (group.first < group.last || group.nativeCircUV)) {
 					seg.joinUnitX = scale * fieldWidth / GAME_SCENE_WIDTH;
 					seg.joinFloorUnit = height * sceneScale * speed * scale;
@@ -12349,25 +12278,12 @@
 				if (drawRingsOnly) {
 					// 仅绘制判定环
 					const glr = this.player._activeGl;
-					if (point.time === nextPoint.time) {
-						const duration = 0.4;
-						if (seg.mixedExactRingHead || tick >= point.time && tick < point.time + duration) {
-							const progress = seg.mixedExactRingHead ? 0 : (tick - point.time) / duration;
-							if (!glr && !saved) {
-								ctx.save();
-								ctx.globalAlpha = this.nowAlpha;
-								saved = true;
-							}
-							this.drawInstantLineRings(ctx, tick, point, x1, x2, progress, scale);
-						}
-					} else {
-						if (!glr && !saved) {
-							ctx.save();
-							ctx.globalAlpha = this.nowAlpha;
-							saved = true;
-						}
-						this.drawJudgeRing(ctx, tick, seg);
+					if (!glr && !saved) {
+						ctx.save();
+						ctx.globalAlpha = this.nowAlpha;
+						saved = true;
 					}
+					this.drawJudgeRing(ctx, tick, seg);
 				} else {
 					const group = this.judgedLineGroups[seg.index];
 					if (nativeDrawnGroup && nativeDrawnGroup === group) continue;
@@ -12715,7 +12631,7 @@
 				const cvs = this.player.canvas;
 				const { point, nextPoint, x1, y1, x2, y2, scale } = segment;
 				const x = segment._cachedRingX !== undefined ? segment._cachedRingX : getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
-				let ringColor = getCurrentJudgeRingColor(this.judgeRingColor, tick, this.ringColorIndex) || getCurrentLineColor(this.judgeRingColor, tick);
+				const ringColor = getCurrentJudgeRingColor(this.judgeRingColor, tick, this.ringColorIndex);
 				if (!ringColor || ringColor.a === 0) return;
 				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
 				const rgba = glPackColorAlpha(ringColor, this.nowAlpha);
@@ -12730,12 +12646,7 @@
 			const y = 0; // 判定线始终在 y=0
 
 			// 通过颜色索引获取判定环颜色
-			let ringColor = getCurrentJudgeRingColor(this.judgeRingColor, tick, this.ringColorIndex);
-
-			// 没找到颜色时使用回退 (例如数组为空)
-			if (!ringColor) {
-				ringColor = getCurrentLineColor(this.judgeRingColor, tick);
-			}
+			const ringColor = getCurrentJudgeRingColor(this.judgeRingColor, tick, this.ringColorIndex);
 
 			// 判定环直接使用谱面的环颜色，轨道颜色不参与混合。
 			if (!ringColor || ringColor.a === 0) return;
@@ -12758,68 +12669,6 @@
 				ctx.beginPath();
 				ctx.strokeStyle = getRGBAString(ringColor);
 				ctx.lineWidth = ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
-				ctx.arc(x, y, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), 0, Math.PI * 2);
-				ctx.stroke();
-			}
-			ctx.restore();
-		}
-
-		drawInstantLineRings(ctx, tick, point, x1, x2, progress, scale) {
-			const glr = this.player._activeGl;
-			if (glr) {
-				const cvs = this.player.canvas;
-				let ringColor = getCurrentLineColor(this.judgeRingColor, tick);
-				if (!ringColor) return;
-				const currentLineColor = getCurrentLineColor(this.lineColor, tick);
-				if (currentLineColor && !(ringColor.a === 0 && isOpaqueWhiteColor(currentLineColor))) {
-					ringColor = mixColor(ringColor, currentLineColor);
-				}
-				if (ringColor.a === 0) return;
-				const alpha = Math.max(0, 1 - progress);
-				if (alpha <= 0) return;
-				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
-				const x = x1 + progress * (x2 - x1);
-				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
-				const rgba = glPackColorAlpha(ringColor, alpha * this.nowAlpha);
-				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
-				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), rgba);
-				return;
-			}
-			const cvs = this.player.canvas;
-			const y = 0;
-
-			let ringColor = getCurrentLineColor(this.judgeRingColor, tick);
-			if (ringColor) {
-				const currentLineColor = getCurrentLineColor(this.lineColor, tick);
-				if (currentLineColor && !(ringColor.a === 0 && isOpaqueWhiteColor(currentLineColor))) {
-					ringColor = mixColor(ringColor, currentLineColor);
-				}
-			} else {
-				return;
-			}
-
-			if (ringColor.a === 0) return;
-
-			const alpha = Math.max(0, 1 - progress);
-			const ringRadius = 0.5 * JUDGE_RING_WORLD_DIAMETER * scale * getSceneUnit(cvs);
-			// 单个判定环沿判定线移动 (与模拟器一致)
-			const x = x1 + progress * (x2 - x1);
-
-			ctx.save();
-			ctx.globalAlpha = alpha;
-			if (this.player.texReady('Ring_40px')) {
-				const sz = ringRadius * 2;
-				const tex = this.player.textures.Ring_40px;
-				const rasterSize = Math.min(
-					tex.naturalWidth || 512,
-					Math.max(128, Math.ceil(sz))
-				);
-				const tinted = tintImgCached(tex, ringColor, rasterSize, rasterSize);
-				ctx.drawImage(tinted, x - sz/2, y - sz/2, sz, sz);
-			} else {
-				ctx.strokeStyle = getRGBAString(ringColor);
-				ctx.lineWidth = ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
-				ctx.beginPath();
 				ctx.arc(x, y, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), 0, Math.PI * 2);
 				ctx.stroke();
 			}
@@ -12859,31 +12708,23 @@
 				}
 			}
 
-			// 查找该音符时间点对应的判定线关键点
-			this.foundPoints = this.findPoints(info.time);
+			// 查找该音符时间点对应的判定线线段（与原版 LevelControl.Start 一致）
 			this.nativeNoteOwner = nativeNoteOwner(this.points, info.time);
 			this.nativeHoldLocalDepth = null;
 			const segment = this.nativeNoteOwner.segmentIndex;
-			const terminal = this.points[segment + 1];
-			// 跨画布的末点仍属于最后一段；原版 floor 与起点画布配对。
-			const terminalFloor = this.nativeNoteOwner.moving && terminal === this.points.at(-1) &&
-				terminal === this.foundPoints[0] && nativeF32(info.time) === nativeF32(terminal.time) &&
-				Number.isFinite(info.floorPosition) && player.canvasInstances[this.points[segment].canvasIndex] &&
-				player.canvasInstances[terminal.canvasIndex] ? nativeF32(info.floorPosition) : null;
-			if (terminalFloor !== null) this.foundPoints = [this.points[segment], terminal];
+			this.foundPoints = this.points.length
+				? [this.points[segment], this.points[segment + 1] || this.points[segment]]
+				: [null, null];
 
-			// 计算 floor 位置
+			// 优先采用谱面预写入的 floorPosition（与原版 LevelControl.Start / SetNotes 一致）
 			const canvasObj = player.canvasInstances[this.foundPoints[0]?.canvasIndex];
-			this.activationTick = Number.isFinite(canvasObj?.activationTick)
-				? canvasObj.activationTick
-				: -Infinity;
-			if (terminalFloor !== null) {
-				this.fp = terminalFloor;
+			if (Number.isFinite(info.floorPosition)) {
+				this.fp = info.floorPosition;
 			} else if (canvasObj) {
 				const timeSeconds = tickToSeconds(info.time, player.chart.bpmShifts, player.chart.bPM);
 				this.fp = canvasObj.speedToFP(timeSeconds);
 			} else {
-				this.fp = info.floorPosition || 0;
+				this.fp = 0;
 			}
 
 			this.frameVisible = false;
@@ -12891,20 +12732,9 @@
 
 		findPoints(tick) {
 			if (this.points.length === 0) return [null, null];
-
-			let targetIndex = 0;
-			for (let i = 0; i < this.points.length; i++) {
-				if (this.points[i].time <= tick) {
-					targetIndex = i;
-				} else {
-					break;
-				}
-			}
-
-			return [
-				this.points[targetIndex],
-				this.points[targetIndex + 1] || this.points[targetIndex]
-			];
+			if (this.points.length === 1) return [this.points[0], this.points[0]];
+			const seg = findActiveRingSegmentIndex(this.points, tick);
+			return [this.points[seg], this.points[seg + 1]];
 		}
 
 		getHitEffectX(hitTick, fallbackX) {
@@ -12943,11 +12773,6 @@
 		prepare(tick, scale, headScale = this.getHoldHeadScale(tick), suppressJudgement = false, timeSeconds) {
 			this.frameVisible = false;
 
-			// 原版 CanvasMove 直到首个移动事件才出现。
-			// 此前先隐藏它的音符，避免开头有未来音符挤到 x=0；
-			// 例如 Crush Alcohol 的 tick 0–16。
-			if (tick < this.activationTick) return;
-
 			// Tap/Drag 自动判定后不再提交本体；跳转标记的已判定音符也不绘制。
 			const isHold = this.info.type === 2;
 			if (!isHold && this.isHit) return;
@@ -12970,9 +12795,14 @@
 
 			if (!canvasObj) return;
 
-			const height = cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale;
+			const floorSpeed = visualFloorSpeed(this.player);
+			const nativeSpeed = floorSpeed * CAMERA_HEIGHT;
+			const height = cvs.height * getSceneScale(cvs) * floorSpeed * scale;
 			let y = -(this.fp - canvasObj.fp) * height;
-			if (tick < this.info.time && !tailDue && y < -cvs.height * 1.5) return;
+			if (tick < this.info.time && !tailDue) {
+				if ((!isHold && !this.nativeNoteOwner.moving && Number.isFinite(nativeSpeed) && nativeSpeed > 0 &&
+					(this.fp - canvasObj.fp) * nativeSpeed >= 8) || y < -cvs.height * 1.5) return;
+			}
 
 			const width = scale * getPlayfieldWidth(cvs);
 			const x1 = points[0].xPosition * width + canvasObj.x;
@@ -13058,11 +12888,11 @@
 
 		rememberNativeHoldDepth(tick, scene, previous, headScale) {
 			if (!this.nativeNoteOwner.moving || this.info.type !== 2 || this.nativeHoldLocalDepth != null ||
-				!(tick >= this.info.time && tick >= this.activationTick) ||
+				!(tick >= this.info.time) ||
 				!Number.isFinite(this.otherInfo[0]) || !((headScale ?? this.getHoldHeadScale(tick)) > 0)) return;
 			// 动态 Hold 命中时保留最后已放置的局部 Z，之后继续跟随同一 Game 根缩放。
 			// 跳转、首次加载和离线导出没有原始帧历史，以音符起点的镜头缩放重建。
-			const placed = previous && previous.tick >= this.activationTick && previous.tick < this.info.time
+			const placed = previous && previous.tick < this.info.time
 				&& this.nativePreviousHoldPlacementAllowed(previous);
 			const zoom = placed ? previous.zoom : this.player.getCameraScale(this.info.time);
 			this.nativeHoldLocalDepth = nativeMovingNoteLocalDepth(2, placed ? previous.scene : scene, zoom);
