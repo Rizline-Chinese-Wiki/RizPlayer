@@ -2748,6 +2748,32 @@
 		return 0;
 	}
 
+	/**
+	 * 严格左极限关键帧求值（对应官方 CameraControl / CanvasControl 的 nowTime > key.time 语义）
+	 */
+	function findValueStrictLeft(tick, events, fallback = 0) {
+		if (!events || events.length === 0) return fallback;
+		if (events.length === 1) return tick >= events[0].time ? events[0].value : fallback;
+		if (tick <= events[0].time) return events[0].value;
+		const last = events[events.length - 1];
+		if (tick > last.time) return last.value;
+		let lo = 0, hi = events.length - 2, seg = 0;
+		while (lo <= hi) {
+			const mid = (lo + hi) >> 1;
+			if (events[mid].time < tick) {
+				seg = mid;
+				lo = mid + 1;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		const a = events[seg], b = events[seg + 1];
+		const span = b.time - a.time;
+		if (Math.abs(span) <= 1e-6) return a.value;
+		const progress = (tick - a.time) / span;
+		return a.value + (b.value - a.value) * getEaseValue(a.easeType, progress);
+	}
+
 	// ============================================================
 	// 4. 颜色函数
 	// ============================================================
@@ -7629,7 +7655,7 @@
 
 		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick, sprayTime) {
 			if (this._watchPhase && !this.exportMode) return;
-			if (!Number.isFinite(x) || (this.canvas && Math.abs(x) >= GAME_VIEW_EDGE * getSceneUnit(this.canvas) * (this.scale || 1))) return;
+			if (!Number.isFinite(x) || (this.canvas && Math.abs(x) > GAME_VIEW_EDGE * getSceneUnit(this.canvas) * (this.scale || 1))) return;
 			const frameTime = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			const exactTime = sprayTime ?? tickToSeconds(sprayTick, this.chart.bpmShifts, this.chart.bPM);
 			const time = Number.isFinite(exactTime) && frameTime >= exactTime && frameTime - exactTime <= 0.05 ? exactTime : frameTime;
@@ -12935,23 +12961,33 @@
 			];
 		}
 
-		getHitEffectX(tick, scale, fallbackX) {
-			const [point, nextPoint] = this.findPoints(tick);
+		getHitEffectX(hitTick, fallbackX) {
+			const [point, nextPoint] = this.findPoints(hitTick);
 			const canvas = this.player.canvasInstances[point?.canvasIndex];
 			const nextCanvas = this.player.canvasInstances[nextPoint?.canvasIndex];
 			if (!canvas || !nextCanvas) return fallbackX;
 
-			// 使用命中帧的活动线段，与 drawJudgeRing 使用同一套投影和交点算法。
-			// 不依赖绘制剔除，以保留实际位于视口外的环心。
+			// 按谱面击打拍 hitTick（而非跨拍后延迟渲染帧）的严格左极限计算相机与画布 X，
+			// 避免如 Pierrot Fixer IN 33.5–35.5 的 1/8 拍镜头瞬闪将中心音符特效移至屏外。
 			const cvs = this.player.canvas;
 			const width = getPlayfieldWidth(cvs);
 			const sceneScale = getSceneScale(cvs);
 			const speed = visualFloorSpeed(this.player);
-			const x1 = point.xPosition * scale * width + canvas.x;
-			const x2 = nextPoint.xPosition * scale * width + nextCanvas.x;
-			const y1 = -(point.fp - canvas.fp) * cvs.height * sceneScale * speed * scale;
-			const y2 = -(nextPoint.fp - nextCanvas.fp) * cvs.height * sceneScale * speed * scale;
-			const x = getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
+			const chart = this.player.chart;
+			const scaleKeys = chart.cameraMove?.scaleKeyPoints;
+			const camXKeys = chart.cameraMove?.xPositionKeyPoints;
+			const camScale = (scaleKeys?.length ? findValueStrictLeft(hitTick, scaleKeys, 1) : 1) * this.player.scale;
+			const camX = camXKeys?.length ? findValueStrictLeft(hitTick, camXKeys, 0) : 0;
+			const hitSec = tickToSeconds(hitTick, chart.bpmShifts, chart.bPM);
+			const c1x = (findValueStrictLeft(hitTick, canvas.xM, 0) - camX) * camScale * width;
+			const c2x = (findValueStrictLeft(hitTick, nextCanvas.xM, 0) - camX) * camScale * width;
+			const c1fp = canvas.speedToFP(hitSec);
+			const c2fp = nextCanvas.speedToFP(hitSec);
+			const x1 = point.xPosition * camScale * width + c1x;
+			const x2 = nextPoint.xPosition * camScale * width + c2x;
+			const y1 = -(point.fp - c1fp) * cvs.height * sceneScale * speed * camScale;
+			const y2 = -(nextPoint.fp - c2fp) * cvs.height * sceneScale * speed * camScale;
+			const x = getLineXAtJudge(point, nextPoint, hitTick, x1, y1, x2, y2);
 			return Number.isFinite(x) ? x : fallbackX;
 		}
 
@@ -13032,7 +13068,7 @@
 				(this.info.type !== 2 || !(tick >= this.otherInfo[0] + .5));
 			// 处理命中状态
 			if (canEmitHit && (!isHold || headScale > 0) && !this.isHit && !this.isPlayHit && tick >= this.info.time) {
-				this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, this.isBad, this.info.time, this.emissionIndex * 2);
+				this.player.addHitEffect(this.getHitEffectX(this.info.time, x), tick, this.isBad, this.info.time, this.emissionIndex * 2);
 				if (!this.isBad && !this.isAudioHit) {
 					this.player.playHitSound(this.info.type);
 				}
@@ -13045,7 +13081,10 @@
 				const fresh = !shortTail || tick < this.shortHoldTailEffectLateTick ||
 					now < this.shortHoldTailEffectTime + .05;
 				if (fresh) {
-					this.player.addHitEffect(this.getHitEffectX(tick, scale, x), tick, false, this.info.time,
+					const tailHitTick = shortTail && Number.isFinite(this.shortHoldTailEffectTime)
+						? secondsToTick(this.shortHoldTailEffectTime, this.player.chart.bpmShifts, this.player.chart.bPM)
+						: this.otherInfo[0];
+					this.player.addHitEffect(this.getHitEffectX(Number.isFinite(tailHitTick) ? tailHitTick : tick, x), tick, false, this.info.time,
 						this.emissionIndex * 2 + 1, this.otherInfo[0], this.shortHoldTailEffectTime);
 				}
 				this.isTailHit = true;
@@ -13989,7 +14028,7 @@
 	// ============================================================
 
 	function initAllPlayers() {
-		const containers = document.querySelectorAll('.rizplayer-container');
+		const containers = document.querySelectorAll('.rizplayer-container:not(.rizplayer-slaved-host)');
 		containers.forEach(container => {
 			if (!container.rizPlayerInstance) {
 				container.rizPlayerInstance = new RizPlayer(container);
@@ -14090,9 +14129,13 @@
 		releaseSharedRenderCaches(true);
 	});
 
+	if (typeof window !== 'undefined' && !window.__RizOriginalPlayerClass) {
+		window.__RizOriginalPlayerClass = RizPlayer;
+	}
+
 	window.__rizPlayerMount = function (root) {
 		const scope = root || document;
-		scope.querySelectorAll('.rizplayer-container').forEach(function (el) {
+		scope.querySelectorAll('.rizplayer-container:not(.rizplayer-slaved-host)').forEach(function (el) {
 			if (!el.rizPlayerInstance) {
 				el.rizPlayerInstance = new RizPlayer(el);
 			}
