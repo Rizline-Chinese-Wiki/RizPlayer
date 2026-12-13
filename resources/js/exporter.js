@@ -1088,6 +1088,43 @@
 			typeof AudioBuffer !== 'undefined' && typeof (window.AudioContext || window.webkitAudioContext) === 'function';
 	}
 
+	function trimExportHitLeadingSilence(audioCtx, buf) {
+		if (!audioCtx || !buf || buf.length <= 64) return buf;
+		const sr = buf.sampleRate || 44100;
+		const scanLen = Math.min(buf.length, Math.round(sr * 0.05));
+		let peak = 0;
+		for (let c = 0; c < buf.numberOfChannels; c++) {
+			const ch = buf.getChannelData(c);
+			for (let i = 0; i < buf.length; i++) {
+				const a = Math.abs(ch[i]);
+				if (a > peak) peak = a;
+			}
+		}
+		if (!(peak > 1e-4)) return buf;
+		const thresh = peak * 0.01;
+		let firstIdx = scanLen;
+		for (let i = 0; i < scanLen; i++) {
+			let hit = false;
+			for (let c = 0; c < buf.numberOfChannels; c++) {
+				if (Math.abs(buf.getChannelData(c)[i]) >= thresh) {
+					hit = true;
+					break;
+				}
+			}
+			if (hit) {
+				firstIdx = i;
+				break;
+			}
+		}
+		if (firstIdx <= 4 || firstIdx >= buf.length - 64) return buf;
+		const outLen = buf.length - firstIdx;
+		const out = audioCtx.createBuffer(buf.numberOfChannels, outLen, sr);
+		for (let c = 0; c < buf.numberOfChannels; c++) {
+			out.getChannelData(c).set(buf.getChannelData(c).subarray(firstIdx));
+		}
+		return out;
+	}
+
 	/**
 	 * 加载导出所需的打击音效缓冲。
 	 */
@@ -1097,17 +1134,33 @@
 		const tempCtx = new (window.AudioContext || window.webkitAudioContext)();
 		try {
 			// 不同音效可以并行加载；每种音效仍保持
-			// 先 WAV、再 OGG 的回退顺序。
+			// 先 WAV、再 OGG、再内嵌 Base64 的回退顺序。
 			await Promise.all(sounds.map(async (sound, index) => {
-				for (const format of formats) {
-					if (signal?.aborted) throw new Error('Export cancelled');
-					try {
-						const response = await fetch(assetsPath + '/audio/' + sound + '.' + format, { signal });
-						if (!response.ok) continue;
-						buffers[index] = await tempCtx.decodeAudioData(await response.arrayBuffer());
-						break;
-					} catch (error) {
+				if (assetsPath) {
+					for (const format of formats) {
 						if (signal?.aborted) throw new Error('Export cancelled');
+						try {
+							const response = await fetch(assetsPath + '/audio/' + sound + '.' + format, { signal });
+							if (!response.ok) continue;
+							const decoded = await tempCtx.decodeAudioData(await response.arrayBuffer());
+							buffers[index] = trimExportHitLeadingSilence(tempCtx, decoded);
+							break;
+						} catch (error) {
+							if (signal?.aborted) throw new Error('Export cancelled');
+						}
+					}
+				}
+				if (!buffers[index]) {
+					const dataUri = typeof window !== 'undefined' ? window.RIZPLAYER_SFX?.[sound] : null;
+					if (typeof dataUri === 'string' && dataUri.length > 16) {
+						try {
+							const clean = dataUri.includes(',') ? dataUri.slice(dataUri.indexOf(',') + 1) : dataUri;
+							const bin = atob(clean);
+							const bytes = new Uint8Array(bin.length);
+							for (let j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);
+							const decoded = await tempCtx.decodeAudioData(bytes.buffer);
+							buffers[index] = trimExportHitLeadingSilence(tempCtx, decoded);
+						} catch (_) {}
 					}
 				}
 			}));
@@ -3550,15 +3603,15 @@
 				const dst = mixedBuffer.getChannelData(c);
 				const n = Math.min(bodySamples, Math.max(0, src.length - startSample));
 				dst.set(src.subarray(startSample, startSample + n), padding);
-				// 保留曲尾样本；只随退场降低音乐增益，不淡化已经触发的打击音。
+				// 保留曲尾样本；按原版 ProgressControl::Update 随退场降低音乐增益，不淡化已经触发的打击音。
 				for (let i = Math.ceil(outroSample); i < n; i++) {
 					const elapsed = (i - outroSample) / sampleRate;
-					dst[padding + i] *= elapsed > 1.5 ? 0 : (2.5 - elapsed) / 2.5;
+					dst[padding + i] *= elapsed > 1.5 ? 0 : (2.5 - elapsed) * 0.5 / 2.5;
 				}
 			}
 
 			// 根据谱面预计算打击音，不依赖播放阶段记录的 hitSoundEvents。
-			if (this.sfxVolume > 0 && this.player.assetsPath && this.player.chart) {
+			if (this.sfxVolume > 0 && this.player.chart) {
 				try {
 					const hitBuffers = await loadHitSoundBuffers(this.player.assetsPath, signal);
 
@@ -3601,10 +3654,22 @@
 						const hitTime = event.time - exportStart;
 						if (!mixHit(hitTime)) continue;
 
-						addBufferSamples(mixedBuffer, sampleRate, buffer, hitTime, this.sfxVolume, padding, soundEnd);
+						addBufferSamples(mixedBuffer, sampleRate, buffer, hitTime, this.sfxVolume * 1.5, padding, soundEnd);
 					}
 				} catch (e) {
 					if (signal?.aborted) throw new Error('Export cancelled');
+				}
+			}
+
+			// 快速原地软限幅，避免高密度多押导出削波破音
+			for (let c = 0; c < mixedBuffer.numberOfChannels; c++) {
+				const ch = mixedBuffer.getChannelData(c);
+				for (let i = 0; i < ch.length; i++) {
+					const v = ch[i];
+					const av = v < 0 ? -v : v;
+					if (av > 0.85) {
+						ch[i] = (v < 0 ? -1 : 1) * (0.85 + 0.14 * Math.tanh((av - 0.85) / 0.14));
+					}
 				}
 			}
 

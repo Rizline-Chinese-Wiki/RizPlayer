@@ -11,9 +11,70 @@
 	'use strict';
 
 	// ============================================================
-	// 1. 缓动函数
+	// 1. 缓动函数 & 音频辅助
 	// ============================================================
 	const { pow, sin, cos, PI, sqrt } = Math;
+
+	// 对齐官方 NoteJudgeControl (0x1D000AC / 0x1CFF6FC): hitFXVolume * 1.5f
+	const NATIVE_HITFX_GAIN_SCALE = 1.5;
+
+	function createZeroLatencySoftClipper(audioCtx) {
+		if (!audioCtx || typeof audioCtx.createWaveShaper !== 'function') return null;
+		try {
+			const ws = audioCtx.createWaveShaper();
+			const n = 2048;
+			const curve = new Float32Array(n);
+			for (let i = 0; i < n; i++) {
+				const x = (i * 2) / (n - 1) - 1;
+				const ax = Math.abs(x);
+				curve[i] = ax <= 0.85
+					? x
+					: Math.sign(x) * (0.85 + 0.14 * Math.tanh((ax - 0.85) / 0.14));
+			}
+			ws.curve = curve;
+			ws.oversample = 'none';
+			return ws;
+		} catch (_) {
+			return null;
+		}
+	}
+
+	function trimAudioBufferLeadingSilence(audioCtx, buf) {
+		if (!audioCtx || !buf || buf.length <= 64) return buf;
+		const sr = buf.sampleRate || 44100;
+		const scanLen = Math.min(buf.length, Math.round(sr * 0.05));
+		let peak = 0;
+		for (let c = 0; c < buf.numberOfChannels; c++) {
+			const ch = buf.getChannelData(c);
+			for (let i = 0; i < buf.length; i++) {
+				const a = Math.abs(ch[i]);
+				if (a > peak) peak = a;
+			}
+		}
+		if (!(peak > 1e-4)) return buf;
+		const thresh = peak * 0.01;
+		let firstIdx = scanLen;
+		for (let i = 0; i < scanLen; i++) {
+			let hit = false;
+			for (let c = 0; c < buf.numberOfChannels; c++) {
+				if (Math.abs(buf.getChannelData(c)[i]) >= thresh) {
+					hit = true;
+					break;
+				}
+			}
+			if (hit) {
+				firstIdx = i;
+				break;
+			}
+		}
+		if (firstIdx <= 4 || firstIdx >= buf.length - 64) return buf;
+		const outLen = buf.length - firstIdx;
+		const out = audioCtx.createBuffer(buf.numberOfChannels, outLen, sr);
+		for (let c = 0; c < buf.numberOfChannels; c++) {
+			out.getChannelData(c).set(buf.getChannelData(c).subarray(firstIdx));
+		}
+		return out;
+	}
 
 	function linear(x) {
 		return x;
@@ -2290,7 +2351,7 @@
 			if (tile) {
 				const idx = stage.tFrameUsed++;
 				const pool = stage.tiles;
-				if (idx < 128) {
+				if (idx < 16) {
 					while (pool.length <= idx) pool.push(makeGuideArcScratchEntry());
 					scratchEntry = pool[idx];
 				} else {
@@ -2299,7 +2360,7 @@
 			} else {
 				const idx = stage.cFrameUsed++;
 				const pool = stage.canvases;
-				if (idx < 32) {
+				if (idx < 8) {
 					while (pool.length <= idx) pool.push(makeGuideArcScratchEntry());
 					scratchEntry = pool[idx];
 				} else {
@@ -2320,7 +2381,7 @@
 		}
 		const lctx = destination
 			? layer.getContext('2d')
-			: (scratchEntry.ctx ||= (layer.getContext('2d', { willReadFrequently: true }) || layer.getContext('2d')));
+			: (scratchEntry.ctx ||= layer.getContext('2d'));
 		if (!lctx || typeof lctx.createImageData !== 'function' || typeof lctx.putImageData !== 'function') return null;
 		return { stage, layer, lctx };
 	}
@@ -2636,11 +2697,26 @@
 		}
 
 		let idx = 0;
-		for (let i = bpmShifts.length - 1; i >= 0; i--) {
-			const fp = Number.isFinite(bpmShifts[i].floorPosition) ? bpmShifts[i].floorPosition : 0;
-			if (fp <= seconds) {
-				idx = i;
-				break;
+		const len = bpmShifts.length;
+		if (len > 8) {
+			let lo = 0, hi = len - 1;
+			while (lo <= hi) {
+				const mid = (lo + hi) >>> 1;
+				const fp = Number.isFinite(bpmShifts[mid].floorPosition) ? bpmShifts[mid].floorPosition : 0;
+				if (fp <= seconds) {
+					idx = mid;
+					lo = mid + 1;
+				} else {
+					hi = mid - 1;
+				}
+			}
+		} else {
+			for (let i = len - 1; i >= 0; i--) {
+				const fp = Number.isFinite(bpmShifts[i].floorPosition) ? bpmShifts[i].floorPosition : 0;
+				if (fp <= seconds) {
+					idx = i;
+					break;
+				}
 			}
 		}
 		const key = bpmShifts[idx];
@@ -2662,10 +2738,24 @@
 		}
 
 		let idx = 0;
-		for (let i = bpmShifts.length - 1; i >= 0; i--) {
-			if (bpmShifts[i].time <= tick) {
-				idx = i;
-				break;
+		const len = bpmShifts.length;
+		if (len > 8) {
+			let lo = 0, hi = len - 1;
+			while (lo <= hi) {
+				const mid = (lo + hi) >>> 1;
+				if (bpmShifts[mid].time <= tick) {
+					idx = mid;
+					lo = mid + 1;
+				} else {
+					hi = mid - 1;
+				}
+			}
+		} else {
+			for (let i = len - 1; i >= 0; i--) {
+				if (bpmShifts[i].time <= tick) {
+					idx = i;
+					break;
+				}
 			}
 		}
 		const key = bpmShifts[idx];
@@ -3107,7 +3197,8 @@
 		return threshold >= tailTime && Number.isFinite(threshold) ? threshold : -Infinity;
 	}
 
-	const watchOutroMusicGain = elapsed => elapsed <= 1.5 ? (2.5 - Math.max(0, elapsed)) / 2.5 : 0;
+	// 对齐原版 ProgressControl::Update (0x1D022BC–0x1D02314): elapsed <= 1.5 时为 (2.5 - elapsed) * 0.5 / 2.5，> 1.5 归 0
+	const watchOutroMusicGain = elapsed => elapsed <= 1.5 ? (2.5 - Math.max(0, elapsed)) * 0.5 / 2.5 : 0;
 	const WATCH_HUD_REVEAL_DURATION = 1, WATCH_HUD_REVEAL_LEAD = .2;
 	const WATCH_CIRCLE_URL = '/extensions/RizPlayer/resources/textures/WatchCircle-apk280.png?v=7793704f';
 	const WATCH_AUTOGRAPH_URL = 'data:image/png;base64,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';
@@ -4058,7 +4149,12 @@
 			this.audioSource = null;
 			this.hitBuffers = {};
 			this.hitGainNode = null;
+			this._hitLimiter = null;
 			this.masterGainNode = null;
+			this._seVoicePools = [new Array(10).fill(null), new Array(10).fill(null)];
+			this._seVoiceCursors = [0, 0];
+			this._audioHitTimeline = null;
+			this._audioHitCursor = 0;
 			this.masterVolume = 1.0;
 			this.playbackRate = 1.0;
 			this.hitVolume = 1.0;  // 预览默认打击音音量 (0–1)
@@ -4094,6 +4190,8 @@
 			this.judgedLineDepthPlan = [];
 			this.noteInstances = [];
 			this.hitEffects = [];
+			this._audioHitTimeline = null;
+			this._audioHitCursor = 0;
 
 			// 贴图缓存
 			this.textures = {};
@@ -4566,11 +4664,16 @@
 		}
 
 		cancelPreviewHitSounds() {
-			if (!this._previewHitSources) return;
-			for (const source of this._previewHitSources) {
-				try { source.stop(); } catch (error) {}
+			if (this._previewHitSources) {
+				for (const source of this._previewHitSources) {
+					try { source.stop(); } catch (error) {}
+				}
+				this._previewHitSources.clear();
 			}
-			this._previewHitSources.clear();
+			if (this._seVoicePools) {
+				this._seVoicePools[0].fill(null);
+				this._seVoicePools[1].fill(null);
+			}
 		}
 
 		isLockedChartInputGuarded() {
@@ -5108,9 +5211,13 @@
 				if (!this.audioContext) {
 					const AudioCtx = window.AudioContext || window.webkitAudioContext;
 					try {
-						this.audioContext = new AudioCtx({ latencyHint: 'interactive' });
+						this.audioContext = new AudioCtx({ latencyHint: 0 });
 					} catch (_) {
-						this.audioContext = new AudioCtx();
+						try {
+							this.audioContext = new AudioCtx({ latencyHint: 'interactive' });
+						} catch (_2) {
+							this.audioContext = new AudioCtx();
+						}
 					}
 				}
 				if (!this.texturesLoaded && this.assetsPath) {
@@ -5659,20 +5766,23 @@
 		}
 
 		async loadHitSounds() {
-			// 创建打击音音量控制用的 GainNode
+			// 创建打击音音量控制用的 GainNode（串联 0ms 软限幅，对齐原版 1.5x 打击响度）
 			if (this.audioContext && !this.hitGainNode) {
-				// 确保 masterGainNode 已创建
 				if (!this.masterGainNode) {
 					this.masterGainNode = this.audioContext.createGain();
 					this.masterGainNode.gain.value = this.masterVolume;
 					this.masterGainNode.connect(this.audioContext.destination);
 				}
+				if (!this._hitLimiter) {
+					this._hitLimiter = createZeroLatencySoftClipper(this.audioContext);
+					if (this._hitLimiter) this._hitLimiter.connect(this.masterGainNode);
+				}
 				this.hitGainNode = this.audioContext.createGain();
-				this.hitGainNode.gain.value = this.hitVolume;
-				this.hitGainNode.connect(this.masterGainNode);
+				this.hitGainNode.gain.value = this.hitVolume * NATIVE_HITFX_GAIN_SCALE;
+				this.hitGainNode.connect(this._hitLimiter || this.masterGainNode);
 			}
 
-			// 解码内嵌 Base64 音效，不走网络，也不受 CDN 跨域限制。
+			// 解码内嵌无损 WAV（或兜底 Base64）并裁去前导静音，实现 0ms 瞬时起振
 			const sfx = window.RIZPLAYER_SFX || {};
 			const names = ['hit', 'drag'];
 			for (let i = 0; i < names.length; i++) {
@@ -5685,14 +5795,15 @@
 					for (let j = 0; j < bin.length; j++) {
 						bytes[j] = bin.charCodeAt(j);
 					}
-					this.hitBuffers[i] = await this.audioContext.decodeAudioData(bytes.buffer);
+					const decoded = await this.audioContext.decodeAudioData(bytes.buffer);
+					this.hitBuffers[i] = trimAudioBufferLeadingSilence(this.audioContext, decoded);
 				} catch (e) {
 					// 打击音保持静音
 				}
 			}
 		}
 
-		playHitSound(type) {
+		playHitSound(type, scheduleCtxTime = 0) {
 			if (this._watchPhase && !this.exportMode) return;
 			// 只处理 Tap、Drag 和 Hold；Drag 使用单独的打击音。
 			if (!isPlayableNoteType(type)) return;
@@ -5711,20 +5822,38 @@
 			const buffer = this.hitBuffers[bufferIndex] || this.hitBuffers[0];
 
 			if (buffer && this.audioContext && this.hitGainNode) {
+				const nowCtx = this.audioContext.currentTime;
+				const startAt = scheduleCtxTime > nowCtx ? scheduleCtxTime : 0;
+				const stopPrevAt = scheduleCtxTime > nowCtx ? scheduleCtxTime : nowCtx;
+
+				// 对齐 SEPlayer::PlaySeWithVolume (0x1D71FCC): 每种音效 10 路轮转声道池，满 10 路按预定时刻优雅顶替最早声道
+				const pools = this._seVoicePools ||= [new Array(10).fill(null), new Array(10).fill(null)];
+				const cursors = this._seVoiceCursors ||= [0, 0];
+				const pool = pools[bufferIndex];
+				const slot = cursors[bufferIndex] = (cursors[bufferIndex] + 1) % 10;
+				const prev = pool[slot];
+				if (prev) {
+					try { prev.stop(stopPrevAt); } catch (_) {}
+				}
+
 				const source = this.audioContext.createBufferSource();
 				source.buffer = buffer;
 				source.connect(this.hitGainNode);
 				const active = this._previewHitSources ||= new Set();
 				active.add(source);
-				source.onended = () => active.delete(source);
-				source.start(0);
+				pool[slot] = source;
+				source.onended = () => {
+					active.delete(source);
+					if (pool[slot] === source) pool[slot] = null;
+				};
+				source.start(startAt);
 			}
 		}
 
 		setHitVolume(volume) {
 			this.hitVolume = Math.max(0, Math.min(1, volume));
 			if (this.hitGainNode) {
-				this.hitGainNode.gain.value = this.hitVolume;
+				this.hitGainNode.gain.value = this.hitVolume * NATIVE_HITFX_GAIN_SCALE;
 			}
 		}
 
@@ -5737,6 +5866,8 @@
 			this.judgedLineDepthPlan = [];
 			this.noteInstances = [];
 			this.hitEffects = [];
+			this._audioHitTimeline = null;
+			this._audioHitCursor = 0;
 
 			// 尚未加载时加载贴图
 			if (!this.texturesLoaded && this.assetsPath) {
@@ -5800,6 +5931,20 @@
 			}
 			this._aliveNotes = this.noteInstances.slice();
 			this._lastNoteCompactTick = 0;
+			const audioTimeline = [];
+			for (let i = 0; i < this.noteInstances.length; i++) {
+				const n = this.noteInstances[i];
+				if (!n || !isPlayableNoteType(n.info.type)) continue;
+				audioTimeline.push({
+					timeSec: tickToSeconds(n.info.time, this.chart.bpmShifts, this.chart.bPM),
+					tick: n.info.time,
+					type: n.info.type,
+					note: n
+				});
+			}
+			audioTimeline.sort((a, b) => (a.timeSec - b.timeSec) || (a.note.emissionIndex - b.note.emissionIndex));
+			this._audioHitTimeline = audioTimeline;
+			this._audioHitCursor = 0;
 			this._prewarmThemeAssets();
 		}
 
@@ -5953,6 +6098,7 @@
 			else this.showControls();
 			this.updateSongProgress(this.pauseTime);
 			this.updateWatchMarkers();
+			this.resetPreviewAudioHitSchedule(this.pauseTime, true);
 
 			this.loop();
 		}
@@ -6082,18 +6228,54 @@
 			return this._smoothedOutLat;
 		}
 
-		advancePreviewAudioHits(audioGenTime) {
-			if (!this.chart || this.exportMode || this._watchPhase || this._progressScrub) return;
-			const tickGen = secondsToTick(audioGenTime, this.chart.bpmShifts, this.chart.bPM);
-			const notesList = this._aliveNotes || this.noteInstances;
-			for (let ni = 0, nLen = notesList.length; ni < nLen; ni++) {
-				const note = notesList[ni];
-				if (note.isAudioHit || note.isPlayHit || note.isHit) continue;
-				if (tickGen >= note.info.time) {
-					note.isAudioHit = true;
-					if (!note.isBad) this.playHitSound(note.info.type);
+		resetPreviewAudioHitSchedule(songTimeSec, cancelPlaying = true) {
+			if (cancelPlaying) this.cancelPreviewHitSounds();
+			const timeline = this._audioHitTimeline;
+			if (!timeline || timeline.length === 0) {
+				this._audioHitCursor = 0;
+				return;
+			}
+			const targetSec = (Number(songTimeSec) || 0) - 0.005;
+			let lo = 0, hi = timeline.length;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (timeline[mid].timeSec < targetSec) lo = mid + 1;
+				else hi = mid;
+			}
+			this._audioHitCursor = lo;
+			for (let i = lo; i < timeline.length; i++) {
+				const note = timeline[i].note;
+				if (!note.isHit && !note.isPlayHit) {
+					note.isAudioHit = false;
 				}
 			}
+		}
+
+		pumpPreviewAudioHits(refSongTime, isHtml5 = false, outLat = 0) {
+			if (!this.chart || this.exportMode || this._watchPhase || this._progressScrub) return;
+			const ac = this.audioContext;
+			const timeline = this._audioHitTimeline;
+			if (!ac || ac.state !== 'running' || !timeline || !timeline.length || !(this.hitVolume > 0)) return;
+
+			const rate = Math.max(0.25, this.playbackRate || 1);
+			const nowCtx = ac.currentTime;
+			const lookAheadCtx = nowCtx + 0.100;
+			let cursor = this._audioHitCursor | 0;
+
+			while (cursor < timeline.length) {
+				const ev = timeline[cursor];
+				const targetCtx = isHtml5
+					? (nowCtx + (ev.timeSec - refSongTime) / rate - outLat)
+					: (this._startCtxTime + (ev.timeSec - this.pauseTime) / rate);
+				if (targetCtx > lookAheadCtx) break;
+				cursor++;
+				const note = ev.note;
+				if (note.isAudioHit || note.isPlayHit || note.isHit || note.isBad) continue;
+				note.isAudioHit = true;
+				if (targetCtx < nowCtx - 0.030) continue;
+				this.playHitSound(ev.type, Math.max(nowCtx, targetCtx));
+			}
+			this._audioHitCursor = cursor;
 		}
 
 		shouldPaintPreviewFrame(timestamp) {
@@ -6173,7 +6355,7 @@
 			if (this.useHtml5Audio && this.html5Audio) {
 				const mediaTime = this.getSmoothedHtml5Time(timestamp);
 				const outLat = this.getAudioOutputLatencySeconds();
-				if (outLat > 0.002) this.advancePreviewAudioHits(mediaTime);
+				this.pumpPreviewAudioHits(mediaTime, true, outLat);
 				currentTime = Math.max(0, mediaTime - outLat * this.playbackRate);
 
 				// 前方缓冲不足 2 秒时，暂停并等待缓冲。
@@ -6196,10 +6378,10 @@
 					}
 				}
 			} else {
-				// 混音游标按音频上下文推进（保证打击音与背景乐零误差混音），画面游标扣除硬件/蓝牙输出延迟以对齐入耳时刻
+				// 混音游标按音频上下文推进（前瞻调度把打击音采样级锚定到 WebAudio 硬件时钟），画面游标扣除输出延迟以对齐入耳时刻
 				const audioGenTime = this.pauseTime + Math.max(0, this.audioContext.currentTime - this._startCtxTime) * this.playbackRate;
 				const outLat = this.getAudioOutputLatencySeconds();
-				if (outLat > 0.002) this.advancePreviewAudioHits(audioGenTime);
+				this.pumpPreviewAudioHits(audioGenTime, false, outLat);
 				currentTime = Math.max(this.pauseTime, audioGenTime - outLat * this.playbackRate);
 			}
 
@@ -6527,6 +6709,13 @@
 				this._aliveNotes = this.noteInstances.slice();
 				this._lastNoteCompactTick = tick;
 			}
+			const noteFrame = this._noteFrameGeom ||= {};
+			noteFrame.cvs = this.canvas;
+			noteFrame.floorSpeed = visualFloorSpeed(this);
+			noteFrame.nativeSpeed = noteFrame.floorSpeed * CAMERA_HEIGHT;
+			noteFrame.height = noteFrame.cvs.height * scene * noteFrame.floorSpeed * zoom;
+			noteFrame.width = zoom * getPlayfieldWidth(noteFrame.cvs);
+			noteFrame.topCull = -noteFrame.cvs.height * 1.5;
 			const activeList = this._aliveNotes || this.noteInstances;
 			let writeIdx = 0;
 			for (let ni = 0, nLen = activeList.length; ni < nLen; ni++) {
@@ -6534,7 +6723,7 @@
 				const isHold = note.info.type === 2;
 				const headScale = isHold ? note.getHoldHeadScale(tick, timeSeconds) : 1;
 				note.rememberNativeHoldDepth(tick, scene, previous, headScale);
-				note.prepare(tick, zoom, headScale, suppressJudgement, timeSeconds);
+				note.prepare(tick, zoom, headScale, suppressJudgement, timeSeconds, noteFrame);
 				if (canCompact) {
 					const dead = !isHold
 						? (note.isHit && note.isPlayHit && tick > note.info.time + 0.5)
@@ -7767,6 +7956,7 @@
 			} else {
 				// 暂停
 				this.isPaused = true;
+				this.cancelPreviewHitSounds();
 				this._exitBuffering();
 				if (this.useHtml5Audio && this.html5Audio) {
 					this.pauseTime = this.html5Audio.currentTime;
@@ -7878,17 +8068,20 @@
 
 				// 播放中则从跳转位置创建新音源
 				if (!this.isPaused && this.isPlaying) {
+					const nowCtx = this.audioContext.currentTime;
 					this.audioSource = this.audioContext.createBufferSource();
 					this.audioSource.buffer = this.audioBuffer;
 					this.audioSource.playbackRate.value = this.playbackRate;
 					this.audioSource.connect(this.previewMusicOutput());
-					this.audioSource.start(0, time);
+					this.audioSource.start(nowCtx, time);
 
 					this.bindBufferEnd(this.audioSource);
+					this.startTime = nowCtx - time;
+					this._startCtxTime = nowCtx;
+				} else {
+					this.startTime = this.audioContext.currentTime - time;
+					this._startCtxTime = this.audioContext.currentTime;
 				}
-
-				this.startTime = this.audioContext.currentTime - time;
-				this._startCtxTime = this.audioContext.currentTime;
 			}
 
 			this.pauseTime = time;
@@ -7896,6 +8089,10 @@
 
 			// 按跳转位置更新音符状态，不重新初始化
 			this.updateNoteStatesForSeek(time);
+			this.resetPreviewAudioHitSchedule(time, true);
+			if (!this.isPaused && this.isPlaying && !this._watchPhase) {
+				this.pumpPreviewAudioHits(time, Boolean(this.useHtml5Audio && this.html5Audio), this.getAudioOutputLatencySeconds());
+			}
 
 			// 渲染当前帧
 			if (this.isPaused || !this.isPlaying) {
@@ -7918,6 +8115,8 @@
 			this.judgedLineDepthPlan = [];
 			this.noteInstances = [];
 			this.hitEffects = [];
+			this._audioHitTimeline = null;
+			this._audioHitCursor = 0;
 			if (this._activeRingLines) this._activeRingLines.length = 0;
 			if (this._nativeNoteCommands) this._nativeNoteCommands.length = 0;
 			releaseSharedRenderCaches(false);
@@ -7950,6 +8149,7 @@
 				this.audioContext = null;
 				this.masterGainNode = null;
 				this.hitGainNode = null;
+				this._hitLimiter = null;
 				this._watchMusicGain = null;
 				this.hitBuffers = {};
 			}
@@ -7958,6 +8158,8 @@
 		stop(reachedEnd = false, preserveWatchControls = false) {
 			this._pendingPreviewPreparation?.abort();
 			this.cancelWatchPhase();
+			this.cancelPreviewHitSounds();
+			this._audioHitCursor = 0;
 			this._watchPlaybackTicket = null;
 			this._watchLateEnd = null;
 			this._watchIntroStarted = false;
@@ -10951,6 +11153,13 @@
 			if (this.useHtml5Audio && this.html5Audio) {
 				this.html5Audio.playbackRate = this.playbackRate;
 			}
+			if (!this._watchPhase && this.isPlaying && !this.isPaused) {
+				const cur = (this.useHtml5Audio && this.html5Audio)
+					? (Number(this.html5Audio.currentTime) || 0)
+					: this.pauseTime;
+				this.resetPreviewAudioHitSchedule(cur, true);
+				this.pumpPreviewAudioHits(cur, Boolean(this.useHtml5Audio && this.html5Audio), this.getAudioOutputLatencySeconds());
+			}
 		}
 
 		/**
@@ -12756,8 +12965,12 @@
 			const hitSec = tickToSeconds(hitTick, chart.bpmShifts, chart.bPM);
 			const c1x = (findValue(hitTick, canvas.xM, 0) - camX) * camScale * width;
 			const c2x = (findValue(hitTick, nextCanvas.xM, 0) - camX) * camScale * width;
+			const c1Cur = canvas._speedCursor;
+			const c2Cur = nextCanvas._speedCursor;
 			const c1fp = canvas.speedToFP(hitSec);
 			const c2fp = nextCanvas.speedToFP(hitSec);
+			canvas._speedCursor = c1Cur;
+			nextCanvas._speedCursor = c2Cur;
 			const x1 = point.xPosition * camScale * width + c1x;
 			const x2 = nextPoint.xPosition * camScale * width + c2x;
 			const y1 = -(point.fp - c1fp) * cvs.height * sceneScale * speed * camScale;
@@ -12771,7 +12984,7 @@
 				? tick >= this.otherInfo[0] : time >= this.shortHoldTailEffectTime;
 		}
 
-		prepare(tick, scale, headScale = this.getHoldHeadScale(tick), suppressJudgement = false, timeSeconds) {
+		prepare(tick, scale, headScale = this.getHoldHeadScale(tick), suppressJudgement = false, timeSeconds, frameGeom = null) {
 			this.frameVisible = false;
 
 			// Tap/Drag 自动判定后不再提交本体；跳转标记的已判定音符也不绘制。
@@ -12785,7 +12998,7 @@
 			// 画面仍按原谱尾点收缩；延迟的尾判定不依赖头部是否还可见。
 			if (isHold && !(headScale > 0) && !(shortTail && tailDue)) return;
 
-			const cvs = this.player.canvas;
+			const cvs = frameGeom ? frameGeom.cvs : this.player.canvas;
 
 			// 查找判定线当前的位置
 			const points = this.foundPoints;
@@ -12796,16 +13009,17 @@
 
 			if (!canvasObj) return;
 
-			const floorSpeed = visualFloorSpeed(this.player);
-			const nativeSpeed = floorSpeed * CAMERA_HEIGHT;
-			const height = cvs.height * getSceneScale(cvs) * floorSpeed * scale;
+			const floorSpeed = frameGeom ? frameGeom.floorSpeed : visualFloorSpeed(this.player);
+			const nativeSpeed = frameGeom ? frameGeom.nativeSpeed : (floorSpeed * CAMERA_HEIGHT);
+			const height = frameGeom ? frameGeom.height : (cvs.height * getSceneScale(cvs) * floorSpeed * scale);
+			const topCull = frameGeom ? frameGeom.topCull : (-cvs.height * 1.5);
 			let y = -(this.fp - canvasObj.fp) * height;
 			if (tick < this.info.time && !tailDue) {
 				if ((!isHold && !this.nativeNoteOwner.moving && Number.isFinite(nativeSpeed) && nativeSpeed > 0 &&
-					(this.fp - canvasObj.fp) * nativeSpeed >= 8) || y < -cvs.height * 1.5) return;
+					(this.fp - canvasObj.fp) * nativeSpeed >= 8) || y < topCull) return;
 			}
 
-			const width = scale * getPlayfieldWidth(cvs);
+			const width = frameGeom ? frameGeom.width : (scale * getPlayfieldWidth(cvs));
 			const x1 = points[0].xPosition * width + canvasObj.x;
 			let x = x1;
 
@@ -12874,7 +13088,7 @@
 			}
 
 			// 在屏幕外则跳过
-			if (y < -cvs.height * 1.5) return;
+			if (y < topCull) return;
 
 			this.frameTick = tick;
 			this.frameCanvas = cvs;
