@@ -7578,7 +7578,8 @@
 
 		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick, sprayTime) {
 			if (this._watchPhase && !this.exportMode) return;
-			if (!Number.isFinite(x) || (this.pcMode && this.canvas && Math.abs(x) > GAME_VIEW_EDGE * getSceneUnit(this.canvas) * (this.scale || 1))) return;
+			const gmScale = pcCanvasGmScale.get(this.canvas) ?? 1;
+			if (!Number.isFinite(x) || (this.pcMode && this.canvas && Math.abs(x) > GAME_VIEW_EDGE * gmScale * (this.canvas.height / CAMERA_HEIGHT) * (this.scale || 1))) return;
 			const frameTime = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			const exactTime = sprayTime ?? tickToSeconds(sprayTick, this.chart.bpmShifts, this.chart.bPM);
 			const time = Number.isFinite(exactTime) && frameTime >= exactTime && frameTime - exactTime <= 0.05 ? exactTime : frameTime;
@@ -13572,7 +13573,7 @@
 				this.drawParticles(ctx, cvs, scale, elapsed, color);
 			}
 			if (this.perfectSpray) {
-				this.drawPerfectSpray(ctx, cvs, time - this.perfectSprayStartTime, tick);
+				this.drawPerfectSpray(ctx, cvs, time - this.perfectSprayStartTime, tick, scale);
 			}
 
 			this.drawSprite(ctx, cvs, scale, elapsed, color);
@@ -13580,11 +13581,12 @@
 
 		drawSprite(ctx, cvs, scale, elapsed, color) {
 			const glr = this.player._activeGl;
+			const gmScale = pcCanvasGmScale.get(cvs) ?? 1;
 			if (glr) {
 				const alpha01 = (color.a ?? 255) / 255;
 				if (alpha01 <= 0) return;
 				const prefabScale = this.isBad ? BAD_HITFX_PREFAB_SCALE : HITFX_PREFAB_SCALE;
-				const spriteSize = HITFX_SPRITE_WORLD_SIZE * prefabScale * (cvs.height / CAMERA_HEIGHT) * scale;
+				const spriteSize = HITFX_SPRITE_WORLD_SIZE * prefabScale * (cvs.height / CAMERA_HEIGHT) * gmScale * scale;
 				const frame = Math.min(HITFX_FRAME_LAST, HITFX_FRAME_FIRST + Math.floor(elapsed * HITFX_FPS));
 				const slot = this.player.exportMode ? this._exportSpriteSource : this._previewSpriteSource;
 				const source = slot === undefined
@@ -13624,9 +13626,9 @@
 				glr.emitRingStrokeCentered(this.x, 0, spriteSize * (0.18 + progress * 0.32), Math.max(1, spriteSize * (1 - progress) / 12), glPackColorAlpha(color, 1));
 				return;
 			}
-			// 效果池是独立的世界节点：以正交相机高度投影，不吃谱面宽高比或镜头缩放。
+			// 效果池是独立的世界节点：以正交相机高度与 PC 整画布缩放投影，不吃谱面宽高比或镜头缩放。
 			const prefabScale = this.isBad ? BAD_HITFX_PREFAB_SCALE : HITFX_PREFAB_SCALE;
-			const spriteSize = HITFX_SPRITE_WORLD_SIZE * prefabScale * (cvs.height / CAMERA_HEIGHT) * scale;
+			const spriteSize = HITFX_SPRITE_WORLD_SIZE * prefabScale * (cvs.height / CAMERA_HEIGHT) * gmScale * scale;
 			const frame = Math.min(
 				HITFX_FRAME_LAST,
 				HITFX_FRAME_FIRST + Math.floor(elapsed * HITFX_FPS)
@@ -13670,10 +13672,11 @@
 
 		drawParticles(ctx, cvs, scale, elapsed, color) {
 			const glr = this.player._activeGl;
+			const gmScale = pcCanvasGmScale.get(cvs) ?? 1;
 			if (glr) {
 				const themeAlpha = (color.a ?? 255) / 255;
 				if (themeAlpha <= 0) return;
-				const unit = (cvs.height / CAMERA_HEIGHT) * HITFX_PREFAB_SCALE * scale;
+				const unit = (cvs.height / CAMERA_HEIGHT) * HITFX_PREFAB_SCALE * gmScale * scale;
 				const cTex = this.player.texReady('Circle') ? glr.getSpriteTex(this.player.textures.Circle, 'Circle', true) : null;
 				for (const particle of this.baseParticles) {
 					const age = elapsed - particle.delay;
@@ -13695,7 +13698,7 @@
 			const themeAlpha = (color.a ?? 255) / 255;
 			if (themeAlpha <= 0) return;
 			// 普通和 MaxPerfect 的公共粒子继承同一个 1.55：距离和直径都按世界单位投影。
-			const unit = (cvs.height / CAMERA_HEIGHT) * HITFX_PREFAB_SCALE * scale;
+			const unit = (cvs.height / CAMERA_HEIGHT) * HITFX_PREFAB_SCALE * gmScale * scale;
 			const tex = this.player.texReady('Circle') ? this.player.textures.Circle : null;
 			const raster = HITFX_PARTICLE_TINT_SIZE;
 			let tinted;
@@ -13723,16 +13726,19 @@
 			ctx.restore();
 		}
 
-		drawPerfectSpray(ctx, cvs, elapsed, tick) {
+		drawPerfectSpray(ctx, cvs, elapsed, tick, scale = this.player.scale) {
+			if (!Number.isFinite(elapsed) || elapsed < -HITFX_PARTICLE_TIME_EPSILON) return;
+			const color = this.player.getThemeColor(tick, 2);
+			const themeAlpha = (color.a ?? 255) / 255;
+			if (!(themeAlpha > 0)) return;
+			const gmScale = pcCanvasGmScale.get(cvs) ?? 1;
+			const pixelsPerUnit = (cvs.height / CAMERA_HEIGHT) * PERFECT_SPRAY_SCALE * gmScale * scale;
 			const glr = this.player._activeGl;
 			if (glr) {
-				const pixelsPerUnit = cvs.height / CAMERA_HEIGHT * PERFECT_SPRAY_SCALE;
 				const rawImg = this.player.exportMode && this.player._exportPerfectCircle !== undefined
 					? this.player._exportPerfectCircle
 					: usablePerfectCircle(this.player._perfectCircleSource?.image);
 				const pTex = rawImg ? glr.getSpriteTex(rawImg, 'perfectCircle', true, 512, 512) : null;
-				const color = this.player.getThemeColor(tick, 2);
-				const themeAlpha = (color.a ?? 255) / 255;
 				for (const particle of this.perfectSpray) {
 					const age = elapsed - particle.delay;
 					if (age < -HITFX_PARTICLE_TIME_EPSILON || age >= PERFECT_PARTICLE_LIFETIME - HITFX_PARTICLE_TIME_EPSILON) continue;
@@ -13754,11 +13760,8 @@
 				}
 				return;
 			}
-			const pixelsPerUnit = cvs.height / CAMERA_HEIGHT * PERFECT_SPRAY_SCALE;
 			const tex = this.player.exportMode ? this.player._exportPerfectCircle
 				: usablePerfectCircle(this.player._perfectCircleSource?.image);
-			const color = this.player.getThemeColor(tick, 2);
-			const themeAlpha = (color.a ?? 255) / 255;
 			const raster = HITFX_PARTICLE_TINT_SIZE;
 			let tinted;
 			ctx.save();
