@@ -2687,91 +2687,37 @@
 	// ============================================================
 
 	/**
-	 * 二分查找事件区间，再按缓动插值
+	 * 二分查找事件区间，再按缓动插值（全局对齐原版 CameraControl / CanvasControl 的 nowTime > key.time 语义）
 	 * @param {number} tick - 当前 tick
 	 * @param {Array} events - 事件数组，含 time、value、easeType
+	 * @param {number} fallback - 空数组时的默认值
 	 * @returns {number} 插值后的数值
 	 */
-	function findValue(tick, events, cameraBoundary = false) {
-		if (!events || events.length === 0) return 0;
-
-		// 只有一项
-		if (events.length === 1) {
-			return tick >= events[0].time ? events[0].value : 0;
-		}
-
-		// 超过最后一个事件
-		const lastEvent = events[events.length - 1];
-		if (tick > lastEvent.time) {
-			return lastEvent.value;
-		}
-
-		// 二分查找所在区间
-		let left = 0;
-		let right = events.length - 1;
-		let event1 = null;
-		let event2 = null;
-
-		while (left <= right) {
-			const mid = Math.floor((left + right) / 2);
-			const midEvent = events[mid];
-
-			if (midEvent.time === tick) {
-				// 相机关键帧有跳变时，恰好到该拍仍取前一段的终点值。
-				// 越过这一拍立即取跳变后的值；其他调用者保留原行为。
-				if (cameraBoundary && mid > 0 && events[mid - 1].time === tick) {
-					let lo = left;
-					let hi = mid;
-					while (lo < hi) {
-						const pivot = Math.floor((lo + hi) / 2);
-						if (events[pivot].time < tick) lo = pivot + 1;
-						else hi = pivot;
-					}
-					return events[lo].value;
-				}
-				return midEvent.value;
-			} else if (midEvent.time < tick) {
-				event1 = midEvent;
-				left = mid + 1;
-			} else {
-				event2 = midEvent;
-				right = mid - 1;
-			}
-		}
-
-		if (event1 && event2) {
-			const progress = (tick - event1.time) / (event2.time - event1.time);
-			const easeValue = getEaseValue(event1.easeType, progress);
-			return event1.value + (event2.value - event1.value) * easeValue;
-		}
-
-		return 0;
-	}
-
-	/**
-	 * 严格左极限关键帧求值（对应官方 CameraControl / CanvasControl 的 nowTime > key.time 语义）
-	 */
-	function findValueStrictLeft(tick, events, fallback = 0) {
+	function findValue(tick, events, fallback = 0) {
 		if (!events || events.length === 0) return fallback;
-		if (events.length === 1) return tick >= events[0].time ? events[0].value : fallback;
-		if (tick <= events[0].time) return events[0].value;
-		const last = events[events.length - 1];
-		if (tick > last.time) return last.value;
-		let lo = 0, hi = events.length - 2, seg = 0;
-		while (lo <= hi) {
-			const mid = (lo + hi) >> 1;
-			if (events[mid].time < tick) {
-				seg = mid;
-				lo = mid + 1;
-			} else {
-				hi = mid - 1;
+		const len = events.length;
+		let seg = 0;
+		if (tick > events[len - 1].time) {
+			seg = len - 1;
+		} else if (tick > events[0].time) {
+			let lo = 0, hi = len - 1;
+			while (lo <= hi) {
+				const mid = (lo + hi) >> 1;
+				if (events[mid].time < tick) {
+					seg = mid;
+					lo = mid + 1;
+				} else {
+					hi = mid - 1;
+				}
 			}
 		}
-		const a = events[seg], b = events[seg + 1];
+		const a = events[seg];
+		const b = seg + 1 < len ? events[seg + 1] : a;
 		const span = b.time - a.time;
 		if (Math.abs(span) <= 1e-6) return a.value;
 		const progress = (tick - a.time) / span;
-		return a.value + (b.value - a.value) * getEaseValue(a.easeType, progress);
+		const ease = Math.max(0, Math.min(1, getEaseValue(a.easeType, progress)));
+		return a.value + (b.value - a.value) * ease;
 	}
 
 	// ============================================================
@@ -7041,12 +6987,12 @@
 		// 相机函数
 		getCameraScale(tick) {
 			const keys = this.chart.cameraMove?.scaleKeyPoints;
-			return (keys?.length ? findValue(tick, keys, true) : 1) * this.scale;
+			return (keys?.length ? findValue(tick, keys, 1) : 1) * this.scale;
 		}
 
 		getCameraMoveX(tick) {
 			if (!this.chart.cameraMove || !this.chart.cameraMove.xPositionKeyPoints) return 0;
-			return findValue(tick, this.chart.cameraMove.xPositionKeyPoints, true);
+			return findValue(tick, this.chart.cameraMove.xPositionKeyPoints, 0);
 		}
 
 		getChallengeTimeIndex(tick) {
@@ -7655,7 +7601,7 @@
 
 		addHitEffect(x, tick, isBad = false, judgementTick = tick, emissionKey = 0, sprayTick = judgementTick, sprayTime) {
 			if (this._watchPhase && !this.exportMode) return;
-			if (!Number.isFinite(x) || (this.canvas && Math.abs(x) > GAME_VIEW_EDGE * getSceneUnit(this.canvas) * (this.scale || 1))) return;
+			if (!Number.isFinite(x) || (this.pcMode && this.canvas && Math.abs(x) > GAME_VIEW_EDGE * getSceneUnit(this.canvas) * (this.scale || 1))) return;
 			const frameTime = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			const exactTime = sprayTime ?? tickToSeconds(sprayTick, this.chart.bpmShifts, this.chart.bPM);
 			const time = Number.isFinite(exactTime) && frameTime >= exactTime && frameTime - exactTime <= 0.05 ? exactTime : frameTime;
@@ -11236,7 +11182,7 @@
 			const cvs = this.player.canvas;
 
 			// 计算 x 坐标
-			const xValue = findValue(tick, this.xM);
+			const xValue = findValue(tick, this.xM, 0);
 			this.nativeCurveX = nativeF32(nativeF32(xValue) * GAME_SCENE_WIDTH);
 			this.x = (xValue - camX) * scale * getPlayfieldWidth(cvs);
 
@@ -12967,8 +12913,6 @@
 			const nextCanvas = this.player.canvasInstances[nextPoint?.canvasIndex];
 			if (!canvas || !nextCanvas) return fallbackX;
 
-			// 按谱面击打拍 hitTick（而非跨拍后延迟渲染帧）的严格左极限计算相机与画布 X，
-			// 避免如 Pierrot Fixer IN 33.5–35.5 的 1/8 拍镜头瞬闪将中心音符特效移至屏外。
 			const cvs = this.player.canvas;
 			const width = getPlayfieldWidth(cvs);
 			const sceneScale = getSceneScale(cvs);
@@ -12976,11 +12920,11 @@
 			const chart = this.player.chart;
 			const scaleKeys = chart.cameraMove?.scaleKeyPoints;
 			const camXKeys = chart.cameraMove?.xPositionKeyPoints;
-			const camScale = (scaleKeys?.length ? findValueStrictLeft(hitTick, scaleKeys, 1) : 1) * this.player.scale;
-			const camX = camXKeys?.length ? findValueStrictLeft(hitTick, camXKeys, 0) : 0;
+			const camScale = (scaleKeys?.length ? findValue(hitTick, scaleKeys, 1) : 1) * this.player.scale;
+			const camX = camXKeys?.length ? findValue(hitTick, camXKeys, 0) : 0;
 			const hitSec = tickToSeconds(hitTick, chart.bpmShifts, chart.bPM);
-			const c1x = (findValueStrictLeft(hitTick, canvas.xM, 0) - camX) * camScale * width;
-			const c2x = (findValueStrictLeft(hitTick, nextCanvas.xM, 0) - camX) * camScale * width;
+			const c1x = (findValue(hitTick, canvas.xM, 0) - camX) * camScale * width;
+			const c2x = (findValue(hitTick, nextCanvas.xM, 0) - camX) * camScale * width;
 			const c1fp = canvas.speedToFP(hitSec);
 			const c2fp = nextCanvas.speedToFP(hitSec);
 			const x1 = point.xPosition * camScale * width + c1x;
