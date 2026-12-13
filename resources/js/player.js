@@ -876,15 +876,22 @@
 		const f = nativeF32, wx = x1 - x0, wy = y1 - y0;
 		mesh.hasPoint = mesh.hasEdge = false;
 		mesh.num = 0;
+		mesh._monotonicY = wy < 0 ? -1 : wy > 0 ? 1 : 0;
+		mesh._triBuiltLen = 0;
+		mesh._localBounds = null;
 		const lengths = mesh.lengths ||= [], edges = mesh.edges ||= [];
-		let total = 0, prevX, prevY;
+		let total = 0, prevX, prevY, minChord = Infinity;
 		for (let j = 0; ; j = Math.min(j + stride, EASE_SAMPLES)) {
 			const index = j / EASE_SAMPLES, v = f(index), u = table[j];
 			// 静态点计算夹紧 ease；动态点直接使用缓动表。
 			const nativeU = spans.dynamic ? u : Math.max(0, Math.min(1, u));
 			const x = f(f(f(f(nativeU * spans.dx) / spans.scene) / spans.camera) * spans.zoom);
 			const y = f(f(f(f(v * spans.dy) / spans.scene) / spans.camera) * spans.zoom);
-			if (j) total = f(total + nativeSpanLength(prevX, prevY, 0, x, y, 0));
+			if (j) {
+				const segLen = nativeSpanLength(prevX, prevY, 0, x, y, 0);
+				if (segLen < minChord) minChord = segLen;
+				total = f(total + segLen);
+			}
 			prevX = x; prevY = y;
 			const px = x0 + wx * u, py = y0 + wy * index;
 			const oldCount = mesh.num;
@@ -897,12 +904,18 @@
 		const inv = f(1 / total), last = mesh.num - 1;
 		for (let j = 0; j < mesh.num; j++) edges[j] = Math.min(1, f(lengths[j] * inv));
 		edges[last] = 1;
+		let minChordPx = Infinity;
+		for (let j = 1; j < mesh.num; j++) {
+			const c = Math.hypot(mesh.xs[j] - mesh.xs[j - 1], mesh.ys[j] - mesh.ys[j - 1]);
+			if (c < minChordPx) minChordPx = c;
+		}
+		mesh.minChordLen1 = minChordPx;
 		return true;
 	}
 
 	// 静态段只缓存几何，不缓存随屏幕像素相位变化的光栅结果。
-	function getStaticGuideArc(player, scratch, table, ease, stride, dx, dy, radius, input) {
-		const key = [ease, stride, dx, dy, radius, input.dx, input.dy, input.zoom]
+	function getStaticGuideArc(player, scratch, table, ease, stride, dx, dy, radius, input, xyScale = input.zoom) {
+		const key = [ease, stride, dx, dy, radius, input.dx, input.dy, xyScale]
 			.map(value => Object.is(value, -0) ? '-0' : value).join('/');
 		const cache = player.guideArcGeometry ||= new Map();
 		let mesh = cache.get(key);
@@ -911,8 +924,12 @@
 			cache.set(key, mesh);
 		} else {
 			mesh = { xs: [], ys: [], nxs: [], nys: [] };
-			if (!buildGuideArcMesh(mesh, table, stride, 0, 0, dx, dy, radius, input)) return null;
-			if (cache.size >= 128) cache.delete(cache.keys().next().value);
+			const unitInput = xyScale === input.zoom ? input : {
+				dx: input.dx, dy: input.dy, dynamic: false,
+				unit: xyScale, zoom: xyScale, scene: 1, camera: 1
+			};
+			if (!buildGuideArcMesh(mesh, table, stride, 0, 0, dx, dy, radius, unitInput)) return null;
+			if (cache.size >= 512) cache.delete(cache.keys().next().value);
 			cache.set(key, mesh);
 		}
 		// 共用绘制临时数组，缓存项只保留顶点和渐变进度。
@@ -1020,11 +1037,17 @@
 		}
 		edges[count - 1] = 1;
 		mesh.num = count;
+		mesh.radius = radius;
+		mesh.unitPx = unitPx;
+		mesh.minChordLen1 = sec.minChordLen;
+		mesh._monotonicY = wy < 0 ? -1 : wy > 0 ? 1 : 0;
+		mesh._glTemplate = null;
+		mesh._zoomNormals = null;
 		return true;
 	}
 
-	function getGlStaticGuideArc(player, table, ease, stride, dx, dy, radius, input) {
-		const key = [ease, stride, dx, dy, radius, input.dx, input.dy, input.zoom]
+	function getGlStaticGuideArc(player, table, ease, stride, dx, dy, radius, input, xyScale = input.zoom) {
+		const key = [ease, stride, dx, dy, radius, input.dx, input.dy, xyScale]
 			.map(value => Object.is(value, -0) ? '-0' : value).join('/');
 		const cache = player._glGuideArcGeometry ||= new Map();
 		let mesh = cache.get(key);
@@ -1033,11 +1056,100 @@
 			cache.set(key, mesh);
 		} else {
 			mesh = { xs: [], ys: [], nxs: [], nys: [], edges: [] };
-			if (!buildGlGuideArcMesh(mesh, table, stride, 0, 0, dx, dy, radius, input)) return null;
-			if (cache.size >= 256) cache.delete(cache.keys().next().value);
+			const unitInput = xyScale === input.zoom ? input : {
+				dx: input.dx, dy: input.dy, dynamic: false,
+				unit: xyScale, zoom: xyScale, scene: 1, camera: 1
+			};
+			if (!buildGlGuideArcMesh(mesh, table, stride, 0, 0, dx, dy, radius, unitInput)) return null;
+			if (cache.size >= 512) cache.delete(cache.keys().next().value);
 			cache.set(key, mesh);
 		}
 		return mesh;
+	}
+
+	const _monoYRangeOut = [0, 0];
+	function findMonotonicYRange(ys, num, arcScale, oy, dir, clipLo, clipHi) {
+		if (num < 2 || !dir) {
+			_monoYRangeOut[0] = 0; _monoYRangeOut[1] = num - 1;
+			return _monoYRangeOut;
+		}
+		const y0 = ys[0] * arcScale + oy;
+		const yN = ys[num - 1] * arcScale + oy;
+		if (dir < 0) {
+			if (y0 < clipLo || yN > clipHi) return null;
+			let iStart = 0;
+			if (y0 > clipHi) {
+				let lo = 0, hi = num - 2;
+				while (lo < hi) {
+					const mid = (lo + hi + 1) >>> 1;
+					if (ys[mid] * arcScale + oy >= clipHi) lo = mid;
+					else hi = mid - 1;
+				}
+				iStart = lo;
+			}
+			let iEnd = num - 1;
+			if (yN < clipLo) {
+				let lo = iStart + 1, hi = num - 1;
+				while (lo < hi) {
+					const mid = (lo + hi) >>> 1;
+					if (ys[mid] * arcScale + oy <= clipLo) hi = mid;
+					else lo = mid + 1;
+				}
+				iEnd = lo;
+			}
+			_monoYRangeOut[0] = iStart;
+			_monoYRangeOut[1] = iEnd;
+			return _monoYRangeOut;
+		}
+		if (yN < clipLo || y0 > clipHi) return null;
+		let iStart = 0;
+		if (y0 < clipLo) {
+			let lo = 0, hi = num - 2;
+			while (lo < hi) {
+				const mid = (lo + hi + 1) >>> 1;
+				if (ys[mid] * arcScale + oy <= clipLo) lo = mid;
+				else hi = mid - 1;
+			}
+			iStart = lo;
+		}
+		let iEnd = num - 1;
+		if (yN > clipHi) {
+			let lo = iStart + 1, hi = num - 1;
+			while (lo < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (ys[mid] * arcScale + oy >= clipHi) hi = mid;
+				else lo = mid + 1;
+			}
+			iEnd = lo;
+		}
+		_monoYRangeOut[0] = iStart;
+		_monoYRangeOut[1] = iEnd;
+		return _monoYRangeOut;
+	}
+
+	function getGlZoomArcNormals(mesh, scale) {
+		const qScale = Math.max(0.05, Math.round(scale * 64) / 64);
+		let zn = mesh._zoomNormals;
+		if (zn && zn.qScale === qScale) return zn;
+		const count = mesh.num, unitPx = mesh.unitPx;
+		const scaleOverUnit = qScale / unitPx;
+		const xs = mesh.xs, ys = mesh.ys;
+		for (let i = 0; i < count; i++) {
+			_glArcWxs[i] = xs[i] * scaleOverUnit;
+			_glArcWys[i] = ys[i] * scaleOverUnit;
+		}
+		const scratchOut = zn || { qScale, nxs: new Float32Array(count), nys: new Float32Array(count) };
+		if (scratchOut.nxs.length < count) {
+			scratchOut.nxs = new Float32Array(count);
+			scratchOut.nys = new Float32Array(count);
+		}
+		nativeStaticGuideSections(_glArcWxs.subarray(0, count), _glArcWys.subarray(0, count), scratchOut);
+		for (let i = 0; i < count; i++) {
+			scratchOut.nxs[i] *= unitPx;
+			scratchOut.nys[i] *= unitPx;
+		}
+		scratchOut.qScale = qScale;
+		return (mesh._zoomNormals = scratchOut);
 	}
 
 	function buildLocalGlTriTemplate(xs, ys, nxs, nys, num) {
@@ -1753,12 +1865,88 @@
 			pushLineCap(r, px, py, 0, pr, 1, rgba);
 		}
 
-		function emitLineStraight(x1, y1, x2, y2, radius, c1, c2, fadeAlpha = 1) {
+		const _clipPolyX1 = new Float64Array(8), _clipPolyY1 = new Float64Array(8), _clipPolyV1 = new Float64Array(8);
+		const _clipPolyR1 = new Float64Array(8), _clipPolyG1 = new Float64Array(8), _clipPolyB1 = new Float64Array(8), _clipPolyA1 = new Float64Array(8);
+		const _clipPolyX2 = new Float64Array(8), _clipPolyY2 = new Float64Array(8), _clipPolyV2 = new Float64Array(8);
+		const _clipPolyR2 = new Float64Array(8), _clipPolyG2 = new Float64Array(8), _clipPolyB2 = new Float64Array(8), _clipPolyA2 = new Float64Array(8);
+
+		function clipPolyPlaneY(inLen, inX, inY, inV, inR, inG, inB, inA, outX, outY, outV, outR, outG, outB, outA, boundY, keepAbove) {
+			if (inLen < 3) return 0;
+			let outLen = 0;
+			let px = inX[inLen - 1], py = inY[inLen - 1], pv = inV[inLen - 1];
+			let pr = inR[inLen - 1], pg = inG[inLen - 1], pb = inB[inLen - 1], pa = inA[inLen - 1];
+			let pIn = keepAbove ? (py >= boundY) : (py <= boundY);
+			for (let i = 0; i < inLen; i++) {
+				const cx = inX[i], cy = inY[i], cv = inV[i];
+				const cr = inR[i], cg = inG[i], cb = inB[i], ca = inA[i];
+				const cIn = keepAbove ? (cy >= boundY) : (cy <= boundY);
+				if (cIn !== pIn) {
+					const dy = cy - py;
+					const t = dy !== 0 ? (boundY - py) / dy : 0;
+					outX[outLen] = px + (cx - px) * t;
+					outY[outLen] = boundY;
+					outV[outLen] = pv + (cv - pv) * t;
+					outR[outLen] = pr + (cr - pr) * t;
+					outG[outLen] = pg + (cg - pg) * t;
+					outB[outLen] = pb + (cb - pb) * t;
+					outA[outLen] = pa + (ca - pa) * t;
+					outLen++;
+				}
+				if (cIn) {
+					outX[outLen] = cx; outY[outLen] = cy; outV[outLen] = cv;
+					outR[outLen] = cr; outG[outLen] = cg; outB[outLen] = cb; outA[outLen] = ca;
+					outLen++;
+				}
+				px = cx; py = cy; pv = cv; pr = cr; pg = cg; pb = cb; pa = ca; pIn = cIn;
+			}
+			return outLen;
+		}
+
+		function emitClippedLineTri(r, x0, y0, v0, c0, x1, y1, v1, c1, x2, y2, v2, c2, pyLo, pyHi) {
+			if ((y0 < pyLo && y1 < pyLo && y2 < pyLo) || (y0 > pyHi && y1 > pyHi && y2 > pyHi)) return;
+			if (y0 >= pyLo && y0 <= pyHi && y1 >= pyLo && y1 <= pyHi && y2 >= pyLo && y2 <= pyHi) {
+				ensureVerts(3);
+				let o = vertCount * 5;
+				f32[o]=x0; f32[o+1]=y0; f32[o+2]=0.5; f32[o+3]=v0; u32[o+4]=c0;
+				f32[o+5]=x1; f32[o+6]=y1; f32[o+7]=0.5; f32[o+8]=v1; u32[o+9]=c1;
+				f32[o+10]=x2; f32[o+11]=y2; f32[o+12]=0.5; f32[o+13]=v2; u32[o+14]=c2;
+				vertCount += 3;
+				r.count += 3;
+				return;
+			}
+			_clipPolyX1[0]=x0; _clipPolyY1[0]=y0; _clipPolyV1[0]=v0;
+			_clipPolyR1[0]=c0&255; _clipPolyG1[0]=(c0>>>8)&255; _clipPolyB1[0]=(c0>>>16)&255; _clipPolyA1[0]=(c0>>>24)&255;
+			_clipPolyX1[1]=x1; _clipPolyY1[1]=y1; _clipPolyV1[1]=v1;
+			_clipPolyR1[1]=c1&255; _clipPolyG1[1]=(c1>>>8)&255; _clipPolyB1[1]=(c1>>>16)&255; _clipPolyA1[1]=(c1>>>24)&255;
+			_clipPolyX1[2]=x2; _clipPolyY1[2]=y2; _clipPolyV1[2]=v2;
+			_clipPolyR1[2]=c2&255; _clipPolyG1[2]=(c2>>>8)&255; _clipPolyB1[2]=(c2>>>16)&255; _clipPolyA1[2]=(c2>>>24)&255;
+			let n = clipPolyPlaneY(3, _clipPolyX1, _clipPolyY1, _clipPolyV1, _clipPolyR1, _clipPolyG1, _clipPolyB1, _clipPolyA1,
+				_clipPolyX2, _clipPolyY2, _clipPolyV2, _clipPolyR2, _clipPolyG2, _clipPolyB2, _clipPolyA2, pyLo, true);
+			n = clipPolyPlaneY(n, _clipPolyX2, _clipPolyY2, _clipPolyV2, _clipPolyR2, _clipPolyG2, _clipPolyB2, _clipPolyA2,
+				_clipPolyX1, _clipPolyY1, _clipPolyV1, _clipPolyR1, _clipPolyG1, _clipPolyB1, _clipPolyA1, pyHi, false);
+			if (n < 3) return;
+			const tris = n - 2;
+			ensureVerts(tris * 3);
+			const col0 = glPackRGBA(Math.round(_clipPolyR1[0]), Math.round(_clipPolyG1[0]), Math.round(_clipPolyB1[0]), Math.round(_clipPolyA1[0]));
+			let colPrev = glPackRGBA(Math.round(_clipPolyR1[1]), Math.round(_clipPolyG1[1]), Math.round(_clipPolyB1[1]), Math.round(_clipPolyA1[1]));
+			let o = vertCount * 5;
+			for (let k = 1; k <= tris; k++) {
+				const next = k + 1;
+				const colNext = glPackRGBA(Math.round(_clipPolyR1[next]), Math.round(_clipPolyG1[next]), Math.round(_clipPolyB1[next]), Math.round(_clipPolyA1[next]));
+				f32[o]=_clipPolyX1[0]; f32[o+1]=_clipPolyY1[0]; f32[o+2]=0.5; f32[o+3]=_clipPolyV1[0]; u32[o+4]=col0;
+				f32[o+5]=_clipPolyX1[k]; f32[o+6]=_clipPolyY1[k]; f32[o+7]=0.5; f32[o+8]=_clipPolyV1[k]; u32[o+9]=colPrev;
+				f32[o+10]=_clipPolyX1[next]; f32[o+11]=_clipPolyY1[next]; f32[o+12]=0.5; f32[o+13]=_clipPolyV1[next]; u32[o+14]=colNext;
+				o += 15;
+				colPrev = colNext;
+			}
+			vertCount += tris * 3;
+			r.count += tris * 3;
+		}
+
+		function emitLineStraight(x1, y1, x2, y2, radius, c1, c2, fadeAlpha = 1, visTop = -Infinity, visBot = Infinity) {
 			const dx = x2 - x1, dy = y2 - y1;
 			const len = Math.hypot(dx, dy);
 			if (!(len > 0) || !Number.isFinite(len + radius)) return;
-			ensureVerts(30);
-			const r = selectRun(texLine);
 			const pnx = (-dy / len) * radius * trScale, pny = (dx / len) * radius * trScale;
 			const px1 = x1 * trScale + trOX, py1 = y1 * trScale + trOY;
 			const px2 = x2 * trScale + trOX, py2 = y2 * trScale + trOY;
@@ -1766,6 +1954,27 @@
 			const rgba2 = c1 === c2 ? rgba1 : glPackColorAlpha(c2, fadeAlpha);
 			const ax0 = px1 + pnx, ay0 = py1 + pny, ax1 = px1 - pnx, ay1 = py1 - pny;
 			const bx0 = px2 + pnx, by0 = py2 + pny, bx1 = px2 - pnx, by1 = py2 - pny;
+			const guardLo = -4096, guardHi = outH + 4096;
+			if (ay0 < guardLo || ay0 > guardHi || by0 < guardLo || by0 > guardHi ||
+				ay1 < guardLo || ay1 > guardHi || by1 < guardLo || by1 > guardHi) {
+				const pyLo = Math.max(-64, Number.isFinite(visTop) ? visTop * trScale + trOY - 64 : -64);
+				const pyHi = Math.min(outH + 64, Number.isFinite(visBot) ? visBot * trScale + trOY + 64 : outH + 64);
+				const rClip = selectRun(texLine);
+				emitClippedLineTri(rClip, ax0, ay0, 1, rgba1, bx0, by0, 1, rgba2, bx1, by1, 0, rgba2, pyLo, pyHi);
+				emitClippedLineTri(rClip, ax0, ay0, 1, rgba1, bx1, by1, 0, rgba2, ax1, ay1, 0, rgba1, pyLo, pyHi);
+				const capPad = radius * trScale * 2 + 4;
+				if (py1 + capPad >= pyLo && py1 - capPad <= pyHi) {
+					ensureVerts(12);
+					pushLineCap(rClip, px1, py1, pnx, pny, -1, rgba1);
+				}
+				if (py2 + capPad >= pyLo && py2 - capPad <= pyHi) {
+					ensureVerts(12);
+					pushLineCap(rClip, px2, py2, pnx, pny, 1, rgba2);
+				}
+				return;
+			}
+			ensureVerts(30);
+			const r = selectRun(texLine);
 			let o = vertCount * 5;
 			f32[o]=ax0; f32[o+1]=ay0; f32[o+2]=0.5; f32[o+3]=1; u32[o+4]=rgba1;
 			f32[o+5]=bx0; f32[o+6]=by0; f32[o+7]=0.5; f32[o+8]=1; u32[o+9]=rgba2;
@@ -1825,15 +2034,33 @@
 			pushLineCap(r, xEnd, yEnd, nxEnd, nyEnd, 1, rgba);
 		}
 
-		function emitLineArcMesh(mesh, ox, oy, color0, color1, isStatic, fadeAlpha = 1) {
-			const { xs, ys, nxs, nys, edges, num } = mesh;
+		function emitLineArcMesh(mesh, ox, oy, color0, color1, isStatic, fadeAlpha = 1, arcScale = 1, visTop = -Infinity, visBot = Infinity, customNxs = null, customNys = null) {
+			const { xs, ys, edges, num } = mesh;
 			if (!(num >= 2)) return;
+			const nxs = customNxs || mesh.nxs;
+			const nys = customNys || mesh.nys;
+			const hasVis = Number.isFinite(visTop) && Number.isFinite(visBot);
+			const pad = (mesh.radius || 8) * 4 + 4;
+			const clipLo = visTop - pad, clipHi = visBot + pad;
+			let iStart = 0, iEnd = num - 1;
+			if (hasVis && mesh._monotonicY) {
+				const range = findMonotonicYRange(ys, num, arcScale, oy, mesh._monotonicY, clipLo, clipHi);
+				if (!range) return;
+				iStart = range[0];
+				iEnd = range[1];
+			}
+			const yStart = ys[0] * arcScale + oy, yEnd = ys[num - 1] * arcScale + oy;
+			const startCapVis = iStart === 0 && (!hasVis || (yStart >= clipLo && yStart <= clipHi));
+			const endCapVis = iEnd === num - 1 && (!hasVis || (yEnd >= clipLo && yEnd <= clipHi));
 			const uniform = color0.r === color1.r && color0.g === color1.g && color0.b === color1.b && color0.a === color1.a;
-			if (isStatic) {
+			const uniformRgba = uniform ? glPackColorAlpha(color0, fadeAlpha) : 0;
+
+			if (isStatic && iStart === 0 && iEnd === num - 1 && Math.abs(arcScale - 1) < 1e-6 &&
+				Math.max(Math.abs(yStart), Math.abs(yEnd)) <= 4096) {
 				let cached = mesh._glTemplate;
-				if (!cached) cached = mesh._glTemplate = buildLocalGlTriTemplate(xs, ys, nxs, nys, num);
+				if (!cached) cached = mesh._glTemplate = buildLocalGlTriTemplate(xs, ys, mesh.nxs, mesh.nys, num);
 				if (uniform) {
-					emitLineTemplate(cached.tpl, cached.nVerts, ox, oy, glPackColorAlpha(color0, fadeAlpha));
+					emitLineTemplate(cached.tpl, cached.nVerts, ox, oy, uniformRgba);
 					return;
 				}
 				const { tpl, vIdx, nVerts } = cached;
@@ -1870,46 +2097,85 @@
 				return;
 			}
 
-			const nVerts = (num - 1) * 6 + 24;
-			ensureVerts(nVerts);
-			const r = selectRun(texLine);
-			let cols = _glDynColU32;
-			if (cols.length < num) cols = new Uint32Array(num * 2);
-			if (uniform) {
-				cols.fill(glPackColorAlpha(color0, fadeAlpha), 0, num);
-			} else {
-				const r0 = color0.r, g0 = color0.g, b0 = color0.b, a0 = color0.a;
-				const dr = color1.r - r0, dg = color1.g - g0, db = color1.b - b0, da = color1.a - a0;
-				for (let i = 0; i < num; i++) {
-					const p = edges ? edges[i] : (i / (num - 1));
-					cols[i] = glPackRGBA(
-						Math.round(r0 + dr * p),
-						Math.round(g0 + dg * p),
-						Math.round(b0 + db * p),
-						Math.round((a0 + da * p) * fadeAlpha)
-					);
+			let cols = null;
+			if (!uniform) {
+				if (isStatic) {
+					const colSig = fadeAlpha + '|' + color0.r + ',' + color0.g + ',' + color0.b + ',' + color0.a + '|' + color1.r + ',' + color1.g + ',' + color1.b + ',' + color1.a;
+					cols = mesh._glColU32;
+					if (!cols || mesh._glColSig !== colSig) {
+						cols = mesh._glColU32 = new Uint32Array(num);
+						const r0 = color0.r, g0 = color0.g, b0 = color0.b, a0 = color0.a;
+						const dr = color1.r - r0, dg = color1.g - g0, db = color1.b - b0, da = color1.a - a0;
+						for (let i = 0; i < num; i++) {
+							const p = edges[i];
+							cols[i] = glPackRGBA(
+								Math.round(r0 + dr * p),
+								Math.round(g0 + dg * p),
+								Math.round(b0 + db * p),
+								Math.round((a0 + da * p) * fadeAlpha)
+							);
+						}
+						mesh._glColSig = colSig;
+					}
+				} else {
+					cols = _glDynColU32;
+					if (cols.length < num) cols = new Uint32Array(num * 2);
+					const r0 = color0.r, g0 = color0.g, b0 = color0.b, a0 = color0.a;
+					const dr = color1.r - r0, dg = color1.g - g0, db = color1.b - b0, da = color1.a - a0;
+					for (let i = iStart; i <= iEnd; i++) {
+						const p = edges ? edges[i] : (i / (num - 1));
+						cols[i] = glPackRGBA(
+							Math.round(r0 + dr * p),
+							Math.round(g0 + dg * p),
+							Math.round(b0 + db * p),
+							Math.round((a0 + da * p) * fadeAlpha)
+						);
+					}
 				}
 			}
-			const s = trScale, pox = ox * s + trOX, poy = oy * s + trOY;
-			let o = vertCount * 5;
-			for (let i = 1; i < num; i++) {
+
+			const s = trScale, pMul = arcScale * s, pox = ox * s + trOX, poy = oy * s + trOY;
+			const guardLo = -4096, guardHi = outH + 4096;
+			const pyVisLo = Math.max(-64, hasVis ? visTop * s + trOY - 64 : -64);
+			const pyVisHi = Math.min(outH + 64, hasVis ? visBot * s + trOY + 64 : outH + 64);
+			const r = selectRun(texLine);
+			const quads = Math.max(0, iEnd - iStart);
+			const needsReserve = quads * 6 + (startCapVis ? 12 : 0) + (endCapVis ? 12 : 0);
+			if (needsReserve > 0) ensureVerts(needsReserve);
+			for (let i = iStart + 1; i <= iEnd; i++) {
 				const j = i - 1;
-				const ax = xs[j] * s + pox, ay = ys[j] * s + poy;
-				const bx = xs[i] * s + pox, by = ys[i] * s + poy;
+				const ax = xs[j] * pMul + pox, ay = ys[j] * pMul + poy;
+				const bx = xs[i] * pMul + pox, by = ys[i] * pMul + poy;
 				const an = nxs[j] * s, aq = nys[j] * s, bn = nxs[i] * s, bq = nys[i] * s;
-				const cj = cols[j], ci = cols[i];
-				f32[o]=ax+an; f32[o+1]=ay+aq; f32[o+2]=0.5; f32[o+3]=1; u32[o+4]=cj;
-				f32[o+5]=bx+bn; f32[o+6]=by+bq; f32[o+7]=0.5; f32[o+8]=1; u32[o+9]=ci;
-				f32[o+10]=bx-bn; f32[o+11]=by-bq; f32[o+12]=0.5; f32[o+13]=0; u32[o+14]=ci;
-				f32[o+15]=ax+an; f32[o+16]=ay+aq; f32[o+17]=0.5; f32[o+18]=1; u32[o+19]=cj;
-				f32[o+20]=bx-bn; f32[o+21]=by-bq; f32[o+22]=0.5; f32[o+23]=0; u32[o+24]=ci;
-				f32[o+25]=ax-an; f32[o+26]=ay-aq; f32[o+27]=0.5; f32[o+28]=0; u32[o+29]=cj;
-				o += 30;
+				const cj = uniform ? uniformRgba : cols[j];
+				const ci = uniform ? uniformRgba : cols[i];
+				const ax0 = ax + an, ay0 = ay + aq, ax1 = ax - an, ay1 = ay - aq;
+				const bx0 = bx + bn, by0 = by + bq, bx1 = bx - bn, by1 = by - bq;
+				if (ay0 < guardLo || ay0 > guardHi || by0 < guardLo || by0 > guardHi ||
+					ay1 < guardLo || ay1 > guardHi || by1 < guardLo || by1 > guardHi) {
+					emitClippedLineTri(r, ax0, ay0, 1, cj, bx0, by0, 1, ci, bx1, by1, 0, ci, pyVisLo, pyVisHi);
+					emitClippedLineTri(r, ax0, ay0, 1, cj, bx1, by1, 0, ci, ax1, ay1, 0, cj, pyVisLo, pyVisHi);
+				} else {
+					ensureVerts(6);
+					let o = vertCount * 5;
+					f32[o]=ax0; f32[o+1]=ay0; f32[o+2]=0.5; f32[o+3]=1; u32[o+4]=cj;
+					f32[o+5]=bx0; f32[o+6]=by0; f32[o+7]=0.5; f32[o+8]=1; u32[o+9]=ci;
+					f32[o+10]=bx1; f32[o+11]=by1; f32[o+12]=0.5; f32[o+13]=0; u32[o+14]=ci;
+					f32[o+15]=ax0; f32[o+16]=ay0; f32[o+17]=0.5; f32[o+18]=1; u32[o+19]=cj;
+					f32[o+20]=bx1; f32[o+21]=by1; f32[o+22]=0.5; f32[o+23]=0; u32[o+24]=ci;
+					f32[o+25]=ax1; f32[o+26]=ay1; f32[o+27]=0.5; f32[o+28]=0; u32[o+29]=cj;
+					vertCount += 6;
+					r.count += 6;
+				}
 			}
-			vertCount += (num - 1) * 6;
-			r.count += (num - 1) * 6;
-			pushLineCap(r, xs[0] * s + pox, ys[0] * s + poy, nxs[0] * s, nys[0] * s, -1, cols[0]);
-			pushLineCap(r, xs[num - 1] * s + pox, ys[num - 1] * s + poy, nxs[num - 1] * s, nys[num - 1] * s, 1, cols[num - 1]);
+			if (startCapVis) {
+				ensureVerts(12);
+				pushLineCap(r, xs[0] * pMul + pox, ys[0] * pMul + poy, nxs[0] * s, nys[0] * s, -1, uniform ? uniformRgba : cols[0]);
+			}
+			if (endCapVis) {
+				ensureVerts(12);
+				pushLineCap(r, xs[num - 1] * pMul + pox, ys[num - 1] * pMul + poy, nxs[num - 1] * s, nys[num - 1] * s, 1, uniform ? uniformRgba : cols[num - 1]);
+			}
 		}
 
 		// Minimal 2D-compatible stub for external setRatio / translate calls on player.ctx
@@ -2129,19 +2395,134 @@
 			if (cacheKey) mesh._localBounds = [l, r, t, b];
 		}
 		if (!Number.isFinite(l) || !Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(b)) return false;
+		const origL = l, origR = r, origT = t, origB = b;
 		const tileBase = cacheKey;
 		const needsTile = (w, h) => w*h > GUIDE_ARC_SINGLE_PIXELS || w > 2048 || h > 2048;
 		// 超大局部图只放弃整张缓存；裁剪显示区以后继续用完整弧长着色。
 		let tiled = Boolean(cacheKey && needsTile(Math.ceil(r+pad)-Math.floor(l-pad),Math.ceil(b+pad)-Math.floor(t-pad)));
 		if (tiled) cacheKey = null;
-		const tx=cacheKey?(mesh.anglePhaseX||0):tr.e*tr.a+ox, ty=cacheKey?(mesh.anglePhaseY||0):tr.f*tr.d+oy;
+		let tx=cacheKey?(mesh.anglePhaseX||0):tr.e*tr.a+ox, ty=cacheKey?(mesh.anglePhaseY||0):tr.f*tr.d+oy;
 		l = Math.max(cacheKey?-Infinity:screenLeft, Math.floor(l + tx - pad));
 		t = Math.max(cacheKey?-Infinity:screenTop, Math.floor(t + ty - pad));
 		r = Math.min(cacheKey?Infinity:screenRight, Math.ceil(r + tx + pad));
 		b = Math.min(cacheKey?Infinity:screenBottom, Math.ceil(b + ty + pad));
-		const w = r - l, h = b - t;
+		let w = r - l, h = b - t;
 		if (!(w > 0 && h > 0)) return true;
 		tiled ||= needsTile(w,h);
+		if (tiled && cacheKey) {
+			cacheKey = null;
+			tx = tr.e * tr.a + ox; ty = tr.f * tr.d + oy;
+			l = Math.max(screenLeft, Math.floor(origL + tx - pad));
+			t = Math.max(screenTop, Math.floor(origT + ty - pad));
+			r = Math.min(screenRight, Math.ceil(origR + tx + pad));
+			b = Math.min(screenBottom, Math.ceil(origB + ty + pad));
+			w = r - l; h = b - t;
+			if (!(w > 0 && h > 0)) return true;
+		}
+		let hasSubRange = false, subStart = 0, subEnd = last, startCapVis = true, endCapVis = true;
+		if ((tiled || !cacheKey) && mesh._monotonicY) {
+			const scrTx = tr.e * tr.a + ox, scrTy = tr.f * tr.d + oy;
+			const padSub = (mesh.radius || 4) * 3.5 + 2;
+			const clipLo = screenTop - padSub - scrTy, clipHi = screenBottom + padSub - scrTy;
+			const range = findMonotonicYRange(ys, num, 1, 0, mesh._monotonicY, clipLo, clipHi);
+			if (!range) return true;
+			hasSubRange = true;
+			subStart = range[0];
+			subEnd = range[1];
+			const iStart = subStart, iEnd = subEnd;
+			startCapVis = iStart === 0 && ys[0] >= clipLo && ys[0] <= clipHi;
+			endCapVis = iEnd === last && ys[last] >= clipLo && ys[last] <= clipHi;
+			if (iEnd > iStart && !startCapVis && !endCapVis && mesh.radius > 0) {
+				const dir = mesh._monotonicY;
+				const mLo = screenTop - mesh.radius * 3 - 4 - scrTy;
+				const mHi = screenBottom + mesh.radius * 3 + 4 - scrTy;
+				const yFrom = dir < 0 ? mHi : mLo;
+				const yTo = dir < 0 ? mLo : mHi;
+				let q0 = iStart;
+				while (q0 + 1 < iEnd && (dir < 0 ? ys[q0 + 1] > yFrom : ys[q0 + 1] < yFrom)) q0++;
+				let q1 = iEnd;
+				while (q1 - 1 > q0 && (dir < 0 ? ys[q1 - 1] < yTo : ys[q1 - 1] > yTo)) q1--;
+				const dy0 = ys[q0 + 1] - ys[q0], dy1 = ys[q1] - ys[q1 - 1];
+				if (Math.abs(dy0) > 1e-3 && Math.abs(dy1) > 1e-3 && dy0 * dir > 0 && dy1 * dir > 0) {
+					let normsOk = true;
+					const nxBase = nxs[q0], nyBase = nys[q0];
+					for (let k = q0 + 1; k <= q1; k++) {
+						if (Math.hypot(nxs[k] - nxBase, nys[k] - nyBase) >= 0.05) {
+							normsOk = false;
+							break;
+						}
+					}
+					if (normsOk) {
+						const t0 = Math.max(0, Math.min(1, (yFrom - ys[q0]) / dy0));
+						const t1 = Math.max(0, Math.min(1, (yTo - ys[q1 - 1]) / dy1));
+						if (q1 > q0 + 1 || t1 > t0 + 1e-9) {
+							const lx0 = xs[q0] + (xs[q0 + 1] - xs[q0]) * t0;
+							const ly0 = ys[q0] + dy0 * t0;
+							const lx1 = xs[q1 - 1] + (xs[q1] - xs[q1 - 1]) * t1;
+							const ly1 = ys[q1 - 1] + dy1 * t1;
+							const cdx = lx1 - lx0, cdy = ly1 - ly0;
+							const cLen = Math.hypot(cdx, cdy);
+							if (cLen > 1e-3) {
+								const p0 = edges[q0] + (edges[q0 + 1] - edges[q0]) * t0;
+								const p1 = edges[q1 - 1] + (edges[q1] - edges[q1 - 1]) * t1;
+								const r0 = color0.r, g0 = color0.g, b0 = color0.b, a0 = color0.a;
+								const dr = color1.r - r0, dg = color1.g - g0, db = color1.b - b0, da = color1.a - a0;
+								const maxChDelta = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db), Math.abs(da));
+								const cLenSq = cLen * cLen;
+								let linearOk = true;
+								for (let k = q0 + 1; k < q1; k++) {
+									const vx = xs[k] - lx0, vy = ys[k] - ly0;
+									if (Math.abs(vx * cdy - vy * cdx) / cLen >= 0.25) {
+										linearOk = false;
+										break;
+									}
+									const u = (vx * cdx + vy * cdy) / cLenSq;
+									const pLin = p0 + (p1 - p0) * u;
+									if (Math.abs(edges[k] - pLin) * maxChDelta > 0.5) {
+										linearOk = false;
+										break;
+									}
+								}
+								if (linearOk) {
+									const cx0 = ox + lx0, cy0 = oy + ly0, cx1 = ox + lx1, cy1 = oy + ly1;
+									const colA = {
+										r: Math.round(r0 + dr * p0),
+										g: Math.round(g0 + dg * p0),
+										b: Math.round(b0 + db * p0),
+										a: Math.round(a0 + da * p0)
+									};
+									const colB = {
+										r: Math.round(r0 + dr * p1),
+										g: Math.round(g0 + dg * p1),
+										b: Math.round(b0 + db * p1),
+										a: Math.round(a0 + da * p1)
+									};
+									if (colA.a === 0 && colB.a === 0) return true;
+									if (sameJudgedLineColor(colA, colB)) {
+										ctx.fillStyle = getRGBAString(colA);
+										fillStraightJudgedLine(ctx, cx0, cy0, cx1, cy1, mesh.radius, colA);
+										return true;
+									}
+									if (paintGradientStraightGuide(ctx, canvas, cx0, cy0, cx1, cy1, mesh.radius, cx0, cy0, cx1, cy1, colA, colB)) {
+										return true;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			let lSub = Infinity, rSub = -Infinity;
+			for (let i = iStart; i <= iEnd; i++) {
+				const anx = Math.abs(nxs[i]);
+				if (xs[i] - anx < lSub) lSub = xs[i] - anx;
+				if (xs[i] + anx > rSub) rSub = xs[i] + anx;
+			}
+			l = Math.max(screenLeft, Math.floor(lSub + scrTx - pad));
+			r = Math.min(screenRight, Math.ceil(rSub + scrTx + pad));
+			w = r - l;
+			if (!(w > 0)) return true;
+		}
 		const layer = cacheKey ? document.createElement('canvas') : null;
 		const colorSig = tileBase ? (color0.r + ',' + color0.g + ',' + color0.b + ',' + color0.a + '|' + color1.r + ',' + color1.g + ',' + color1.b + ',' + color1.a) : null;
 		const colors = mesh.vertexColors ||= [];
@@ -2200,18 +2581,34 @@
 			const cols = Math.ceil(w / step);
 			const colBins = paintGuideArc._colBins ||= [];
 			while (colBins.length < cols) colBins.push([]);
+			const quadTiStart = hasSubRange ? subStart * 24 : 0;
+			const quadTiEnd = hasSubRange ? subEnd * 24 : triLen;
+			const capStartOff = (num - 1) * 24, capEndOff = capStartOff + 48;
+			const binTri = (ti, py, pyEnd) => {
+				const extent = guideArcTileExtent(triBuf, ti, ty, py, pyEnd);
+				if (!extent) return false;
+				const start = Math.max(0, Math.floor((extent[0] + tx - l - 1) / step));
+				const end = Math.min(cols - 1, Math.floor((extent[1] + tx - l + 1) / step));
+				for (let k = start; k <= end; k++) colBins[k].push(ti);
+				return end >= start;
+			};
 			for(let py=t;py<b;py+=step) {
-				const th=Math.min(step,b-py);
+				const th=Math.min(step,b-py), pyEnd = py + th;
 				for (let c = 0; c < cols; c++) colBins[c].length = 0;
 				let anyBin = false;
-				for(let ti=0;ti<triLen;ti+=12) {
-					const extent=guideArcTileExtent(triBuf,ti,ty,py,py+th);
-					if (!extent) continue;
-					const start=Math.max(0,Math.floor((extent[0]+tx-l-1)/step));
-					const end=Math.min(cols-1,Math.floor((extent[1]+tx-l+1)/step));
-					for(let k=start;k<=end;k++){
-						colBins[k].push(ti);
-						anyBin = true;
+				for (let ti = quadTiStart; ti < quadTiEnd; ti += 12) {
+					if (binTri(ti, py, pyEnd)) anyBin = true;
+				}
+				if (hasSubRange) {
+					if (startCapVis) {
+						for (let ti = capStartOff; ti < capEndOff && ti < triLen; ti += 12) {
+							if (binTri(ti, py, pyEnd)) anyBin = true;
+						}
+					}
+					if (endCapVis) {
+						for (let ti = capEndOff; ti < triLen; ti += 12) {
+							if (binTri(ti, py, pyEnd)) anyBin = true;
+						}
 					}
 				}
 				if (!anyBin) continue;
@@ -2271,7 +2668,18 @@
 			}
 			return true;
 		}
-		const raster=rasterize(triBuf,triLen,colors,tx-l,ty-t,w,h,layer,false);
+		let triSpec = triLen;
+		if (hasSubRange && (subStart > 0 || subEnd < last || !startCapVis || !endCapVis)) {
+			const subTris = paintGuideArc._subTris ||= [];
+			subTris.length = 0;
+			const quadTiStart = subStart * 24, quadTiEnd = subEnd * 24;
+			const capStartOff = (num - 1) * 24, capEndOff = capStartOff + 48;
+			for (let ti = quadTiStart; ti < quadTiEnd; ti += 12) subTris.push(ti);
+			if (startCapVis) for (let ti = capStartOff; ti < capEndOff && ti < triLen; ti += 12) subTris.push(ti);
+			if (endCapVis) for (let ti = capEndOff; ti < triLen; ti += 12) subTris.push(ti);
+			triSpec = subTris;
+		}
+		const raster=rasterize(triBuf,triSpec,colors,tx-l,ty-t,w,h,layer,false);
 		if (raster===false) return false;
 		if (!raster) return true;
 		const pixels=w*h;
@@ -5859,6 +6267,7 @@
 
 		initRenderObjects() {
 			this.guideArcGeometry = null; this._glGuideArcGeometry = null;
+			this._glJoinedBaseCache = null; this._glJoinedScaledCache = null; this._nativeJoinedGeomCache = null;
 			this._nativeNoteDepthPrevious = null;
 			this._hasMovingNoteDepth = false;
 			this.canvasInstances = [];
@@ -6419,7 +6828,13 @@
 			}
 
 			this.render(currentTime, this.exportMode ? undefined : delta);
-			if (this._watchHud || this.watchOption('hud')) this.paintWatchDisplay();
+			if (this._watchHud || this.watchOption('hud')) {
+				const revealTime = Math.max(0, Number(currentTime) || 0) + (this.watchOption('intro') ? WATCH_HUD_REVEAL_LEAD : 0);
+				if (!this._watchHud || !this._watchLayoutCache || revealTime < WATCH_HUD_REVEAL_DURATION + 0.05 || this._watchHudNeedsPaint) {
+					this._watchHudNeedsPaint = false;
+					this.paintWatchDisplay();
+				}
+			}
 
 			this.animationId = requestAnimationFrame(now => this.loop(now));
 		}
@@ -6490,6 +6905,8 @@
 			const tick = secondsToTick(time, this.chart.bpmShifts, this.chart.bPM);
 			const frameTimeSeconds = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			const frameScale = this.getCameraScale(tick);
+			this._cameraScaleSteady = this._prevRenderScale === frameScale;
+			this._prevRenderScale = frameScale;
 			const frameCamX = this.getCameraMoveX(tick);
 			nativeCurveFrame(this.nativeCurveFrame ||= {}, cvs, this.speed, this.realSpeed, frameScale, frameCamX);
 			const judgeOffset = this.getJudgeLineOffset();
@@ -6558,6 +6975,7 @@
 			lineFrame.fieldWidth = getPlayfieldWidth(cvs);
 			lineFrame.sceneScale = getSceneScale(cvs);
 			lineFrame.speed = visualFloorSpeed(this);
+			lineFrame.floorUnit = lineFrame.height * lineFrame.sceneScale * lineFrame.speed;
 			lineFrame.lastRearDepthOrder = -1;
 			lineFrame.rejectable = Number.isFinite(lineFrame.topCull) && lineFrame.height > 0
 				&& Number.isFinite(lineFrame.sceneScale) && lineFrame.sceneScale > 0
@@ -8029,6 +8447,7 @@
 
 		seekTo(time) {
 			if (!this.chart || this._progressScrub) return;
+			this._watchHudNeedsPaint = true;
 			this.resetPreviewFrameClock();
 
 			// 把时间限制在有效范围内
@@ -8106,6 +8525,7 @@
 			this._aliveNotes = null;
 			this._activePlanWords = null;
 			this.guideArcGeometry = null; this._glGuideArcGeometry = null;
+			this._glJoinedBaseCache = null; this._glJoinedScaledCache = null; this._nativeJoinedGeomCache = null;
 			this._rearMaskTimeline = null;
 			this._riztimeThemeStateCache = null;
 			this._watchOutroNoteEnds = null;
@@ -8446,6 +8866,7 @@
 			// A paused phase has no paint loop. Observe settled layout independently of audio.
 			const invalidateWatchLayout = () => {
 				this._watchLayoutCache = null;
+				this._watchHudNeedsPaint = true;
 				this.scheduleWatchGeometry();
 			};
 			if (typeof ResizeObserver === 'function') {
@@ -8462,6 +8883,7 @@
 
 		scheduleWatchGeometry() {
 			this._watchLayoutCache = null;
+			this._watchHudNeedsPaint = true;
 			if (this._watchGeometryFrame != null ||
 				(!this._watchPhase && !this._watchScrubVisual &&
 					(!this._watchHud || (!this.isPlaying && !this.isPaused)))) return;
@@ -8813,6 +9235,13 @@
 				if (!this._watchHud) {
 					this._watchHud = makeWatchHud(stage);
 					if (this._watchOverlay?.node?.parentNode === stage) stage.insertBefore(this._watchHud.node, this._watchOverlay.node);
+					const docFonts = stage.ownerDocument?.fonts;
+					if (docFonts && !this._watchHudFontHooked) {
+						this._watchHudFontHooked = true;
+						const markDirty = () => { this._watchHudNeedsPaint = true; };
+						docFonts.ready?.then?.(markDirty);
+						docFonts.addEventListener?.('loadingdone', markDirty);
+					}
 				}
 				place(this._watchHud.node);
 				// 片头至正片使用同一淡入时间轴；暂停、跳转或重绘不重新启动淡入。
@@ -11727,6 +12156,22 @@
 		});
 	}
 
+	function getStaticJoinedShapeKey(points, group, speed) {
+		if (group._shapeSig && group._shapeSigSpeed === speed) return group._shapeSig;
+		const f = nativeF32;
+		const parts = [speed, group.nativeCircUV ? 1 : 0];
+		for (let i = group.first; i <= group.last; i++) {
+			const p = points[i], q = points[i + 1];
+			const px = f(f(p.xPosition) * GAME_SCENE_WIDTH), qx = f(f(q.xPosition) * GAME_SCENE_WIDTH);
+			const py = f(speed * f(p.fp)), qy = f(speed * f(q.fp));
+			if (![px, qx, py, qy].every(Number.isFinite)) return null;
+			const stride = nativeCurveStride(nativeSpanLength(px, py, 0, qx, qy, 0), false);
+			parts.push(p.easeType, stride, f(qx - px), f(py - qy));
+		}
+		group._shapeSigSpeed = speed;
+		return (group._shapeSig = parts.join('/'));
+	}
+
 	function nativeStaticGuidePoints(points, first, last, speed) {
 		const f = nativeF32, xs = [], ys = [];
 		let x = 0, y = 0;
@@ -11750,17 +12195,26 @@
 		return { xs, ys };
 	}
 
-	function nativeStaticGuideSections(xs, ys) {
-		const count = xs.length, nx = new Float32Array(count), ny = new Float32Array(count);
-		const lengths = new Float32Array(count), f = nativeF32;
+	let _guideSecNx = new Float32Array(256), _guideSecNy = new Float32Array(256), _guideSecLen = new Float32Array(256);
+
+	function nativeStaticGuideSections(xs, ys, out = null) {
+		const count = xs.length;
+		if (count > _guideSecNx.length) {
+			const nextCap = Math.max(count, _guideSecNx.length * 2);
+			_guideSecNx = new Float32Array(nextCap);
+			_guideSecNy = new Float32Array(nextCap);
+			_guideSecLen = new Float32Array(nextCap);
+		}
+		const nx = _guideSecNx, ny = _guideSecNy, lengths = _guideSecLen, f = nativeF32;
 		const width = GAME_LINE_WIDTH, radius = width / 2;
 		// 保留重复顶点：过短边借用后一条边或上次有效边的方向。
-		let lastDx = -1, lastDy = 0;
+		let lastDx = -1, lastDy = 0, minChordLen = Infinity;
 		for (let i = 0; i < count; i++) {
 			const k = Math.max(1, i);
 			let dx = xs[k] - xs[k - 1], dy = ys[k] - ys[k - 1];
 			let ls = dx * dx + dy * dy;
 			const length = lengths[i] = f(Math.sqrt(ls));
+			if (i && length < minChordLen) minChordLen = length;
 			if (ls < 1e-5 && k + 1 < count) {
 				dx = xs[k + 1] - xs[k];
 				dy = ys[k + 1] - ys[k];
@@ -11791,7 +12245,8 @@
 			}
 		}
 
-		const nxs = new Float32Array(count), nys = new Float32Array(count);
+		const nxs = out?.nxs?.length >= count ? out.nxs : new Float32Array(count);
+		const nys = out?.nys?.length >= count ? out.nys : new Float32Array(count);
 		nxs[0] = nx[1] * radius;
 		nys[0] = ny[1] * radius;
 		for (let i = 1; i < count - 1; i++) {
@@ -11816,7 +12271,7 @@
 		}
 		nxs[count - 1] = nx[count - 1] * radius;
 		nys[count - 1] = ny[count - 1] * radius;
-		return { nxs, nys };
+		return { nxs, nys, minChordLen };
 	}
 
 	function appendNativeStaticGuide(path, mesh, profile = 1) {
@@ -11848,6 +12303,9 @@
 			this.points = info.linePoints || [];
 			this.lineColor = info.lineColor || [];
 			this.judgeRingColor = info.judgeRingColor || [];
+			this._hasNonZeroRing = Array.isArray(this.judgeRingColor) && this.judgeRingColor.some(
+				k => ((k?.startColor?.a ?? 255) > 0) || ((k?.endColor?.a ?? 255) > 0)
+			);
 
 			// 优化：记录颜色索引 (与游戏的 nowLineColorIndex / nowColorIndex 一致)
 			this.lineColorIndex = { index: 0 };
@@ -12029,7 +12487,7 @@
 			const canvases = this.player.canvasInstances;
 			const firstPoint = this.points[0], finalPoint = this.points[this.points.length - 1];
 			const ringTick = nativeF32(tick);
-			const inRingLife = !!(firstPoint && finalPoint &&
+			const inRingLife = this._hasNonZeroRing && !!(firstPoint && finalPoint &&
 				!(firstPoint.fTime > ringTick) && !(ringTick > finalPoint.fTime));
 			const activeRingSeg = inRingLife ? findActiveRingSegmentIndex(this.points, tick) : -1;
 			const outer = judgedLineWindowOverlaps(firstPoint, finalPoint,
@@ -12226,19 +12684,29 @@
 			if (color.a === 0) return true;
 			let geometry = group.nativeGeometry;
 			if (!geometry || geometry.speed !== speed) {
-				const mesh = nativeStaticGuidePoints(this.points, group.first, group.last, speed);
-				if (!mesh) return false;
-				Object.assign(mesh, nativeStaticGuideSections(mesh.xs, mesh.ys));
-				let left = Infinity, right = -Infinity, low = Infinity, high = -Infinity;
-				for (let i = 0; i < mesh.xs.length; i++) {
-					left = Math.min(left, mesh.xs[i]);
-					right = Math.max(right, mesh.xs[i]);
-					low = Math.min(low, mesh.ys[i]);
-					high = Math.max(high, mesh.ys[i]);
+				const shapeKey = getStaticJoinedShapeKey(this.points, group, speed);
+				const gCache = shapeKey ? (this.player._nativeJoinedGeomCache ||= new Map()) : null;
+				geometry = gCache?.get(shapeKey) || null;
+				if (!geometry) {
+					const mesh = nativeStaticGuidePoints(this.points, group.first, group.last, speed);
+					if (!mesh) return false;
+					Object.assign(mesh, nativeStaticGuideSections(mesh.xs, mesh.ys));
+					let left = Infinity, right = -Infinity, low = Infinity, high = -Infinity;
+					for (let i = 0; i < mesh.xs.length; i++) {
+						left = Math.min(left, mesh.xs[i]);
+						right = Math.max(right, mesh.xs[i]);
+						low = Math.min(low, mesh.ys[i]);
+						high = Math.max(high, mesh.ys[i]);
+					}
+					const path = typeof Path2D === 'function' ? new Path2D() : null;
+					if (path) appendNativeStaticGuide(path, mesh);
+					geometry = { speed, mesh, path, left, right, low, high, shapeKey };
+					if (gCache) {
+						if (gCache.size >= 512) gCache.delete(gCache.keys().next().value);
+						gCache.set(shapeKey, geometry);
+					}
 				}
-				const path = typeof Path2D === 'function' ? new Path2D() : null;
-				if (path) appendNativeStaticGuide(path, mesh);
-				group.nativeGeometry = geometry = { speed, mesh, path, left, right, low, high };
+				group.nativeGeometry = geometry;
 			}
 
 			const anchor = this.points[group.first];
@@ -12254,7 +12722,7 @@
 
 			const spanW = (geometry.right - geometry.left) * xUnit + fullWidth * 2;
 			const spanH = (geometry.high - geometry.low) * yUnit + fullWidth * 2;
-			const allowRaster2D = color.a === 255 && (group.nativeCircUV || (geometry.mesh.xs.length <= 384 && spanW * spanH <= 786432));
+			const allowRaster2D = color.a === 255 && (group.nativeCircUV || (geometry.mesh.xs.length <= 384 && spanW <= 2048 && spanH <= 2048 && spanW * spanH <= GUIDE_ARC_SINGLE_PIXELS));
 			if (allowRaster2D) {
 				const sxScale = xUnit / camUnit, syScale = yUnit / camUnit;
 				let mesh = geometry.textured;
@@ -12276,7 +12744,8 @@
 					}
 					keep.push(nRaw - 1);
 					const num = keep.length;
-					const key = (group.nativeCircUV ? 'staticCircUV|' : 'staticJoin|') + [speed, sxScale, syScale, camUnit, group.order].join('/');
+					const sig = geometry.shapeKey || group.order;
+					const key = (group.nativeCircUV ? 'staticCircUV|' : 'staticJoin|') + [sxScale, syScale, camUnit, sig].join('/');
 					mesh = geometry.textured = { key, num, sxScale, syScale, camUnit, radius: fullWidth / 2,
 						xs: keep.map(idx => wxs[idx] * camUnit), ys: keep.map(idx => wys[idx] * camUnit),
 						nxs: keep.map(idx => sec.nxs[idx] * camUnit), nys: keep.map(idx => sec.nys[idx] * camUnit),
@@ -12344,15 +12813,25 @@
 
 			let basePts = group._glBasePoints;
 			if (!basePts || basePts.speed !== speed) {
-				const raw = nativeStaticGuidePoints(this.points, group.first, group.last, speed);
-				if (!raw || raw.xs.length < 2) return false;
-				let rMinX = Infinity, rMaxX = -Infinity, rMinY = Infinity, rMaxY = -Infinity;
-				for (let k = 0; k < raw.xs.length; k++) {
-					const x = raw.xs[k], y = raw.ys[k];
-					if (x < rMinX) rMinX = x; if (x > rMaxX) rMaxX = x;
-					if (y < rMinY) rMinY = y; if (y > rMaxY) rMaxY = y;
+				const shapeKey = getStaticJoinedShapeKey(this.points, group, speed);
+				const baseCache = shapeKey ? (this.player._glJoinedBaseCache ||= new Map()) : null;
+				basePts = baseCache?.get(shapeKey) || null;
+				if (!basePts) {
+					const raw = nativeStaticGuidePoints(this.points, group.first, group.last, speed);
+					if (!raw || raw.xs.length < 2) return false;
+					let rMinX = Infinity, rMaxX = -Infinity, rMinY = Infinity, rMaxY = -Infinity;
+					for (let k = 0; k < raw.xs.length; k++) {
+						const x = raw.xs[k], y = raw.ys[k];
+						if (x < rMinX) rMinX = x; if (x > rMaxX) rMaxX = x;
+						if (y < rMinY) rMinY = y; if (y > rMaxY) rMaxY = y;
+					}
+					basePts = { speed, shapeKey, xs: raw.xs, ys: raw.ys, rMinX, rMaxX, rMinY, rMaxY };
+					if (baseCache) {
+						if (baseCache.size >= 512) baseCache.delete(baseCache.keys().next().value);
+						baseCache.set(shapeKey, basePts);
+					}
 				}
-				basePts = group._glBasePoints = { speed, xs: raw.xs, ys: raw.ys, rMinX, rMaxX, rMinY, rMaxY };
+				group._glBasePoints = basePts;
 				group._glScaledMesh = null;
 			}
 
@@ -12371,46 +12850,57 @@
 			const baseSx = (xUnit * invScale) / unit, baseSy = (yUnit * invScale) / unit;
 			let uMesh = group._glScaledMesh;
 			if (!uMesh || uMesh.baseSx !== baseSx || uMesh.baseSy !== baseSy || uMesh.unit !== unit) {
-				const rxs = basePts.xs, rys = basePts.ys, nRaw = rxs.length;
-				const wxs = new Float64Array(nRaw), wys = new Float64Array(nRaw);
-				for (let k = 0; k < nRaw; k++) {
-					wxs[k] = rxs[k] * baseSx;
-					wys[k] = rys[k] * baseSy;
-				}
-				const sec = nativeStaticGuideSections(wxs, wys);
-				const keep = [0];
-				for (let j = 1; j + 1 < nRaw; j++) {
-					const k = keep[keep.length - 1], l = j + 1;
-					const ux = wxs[j] - wxs[k], uy = wys[j] - wys[k];
-					const vx = wxs[l] - wxs[j], vy = wys[l] - wys[j];
-					if (sec.nxs[k] !== sec.nxs[j] || sec.nxs[j] !== sec.nxs[l] ||
-						sec.nys[k] !== sec.nys[j] || sec.nys[j] !== sec.nys[l] ||
-						ux * vx + uy * vy <= 0 ||
-						Math.abs(ux * vy - uy * vx) > 1e-11 * (ux * ux + uy * uy + vx * vx + vy * vy)) {
-						keep.push(j);
+				const shapeKey = basePts.shapeKey;
+				const scaledKey = shapeKey ? (shapeKey + '|' + baseSx + '|' + baseSy + '|' + unit) : null;
+				const scaledCache = scaledKey ? (this.player._glJoinedScaledCache ||= new Map()) : null;
+				uMesh = scaledCache?.get(scaledKey) || null;
+				if (!uMesh) {
+					const rxs = basePts.xs, rys = basePts.ys, nRaw = rxs.length;
+					const wxs = new Float64Array(nRaw), wys = new Float64Array(nRaw);
+					for (let k = 0; k < nRaw; k++) {
+						wxs[k] = rxs[k] * baseSx;
+						wys[k] = rys[k] * baseSy;
+					}
+					const sec = nativeStaticGuideSections(wxs, wys);
+					const keep = [0];
+					for (let j = 1; j + 1 < nRaw; j++) {
+						const k = keep[keep.length - 1], l = j + 1;
+						const ux = wxs[j] - wxs[k], uy = wys[j] - wys[k];
+						const vx = wxs[l] - wxs[j], vy = wys[l] - wys[j];
+						if (sec.nxs[k] !== sec.nxs[j] || sec.nxs[j] !== sec.nxs[l] ||
+							sec.nys[k] !== sec.nys[j] || sec.nys[j] !== sec.nys[l] ||
+							ux * vx + uy * vy <= 0 ||
+							Math.abs(ux * vy - uy * vx) > 1e-11 * (ux * ux + uy * uy + vx * vx + vy * vy)) {
+							keep.push(j);
+						}
+					}
+					keep.push(nRaw - 1);
+					const mLen = keep.length;
+					const pxs = new Float32Array(mLen), pys = new Float32Array(mLen);
+					const pnxs = new Float32Array(mLen), pnys = new Float32Array(mLen);
+					let minX1 = Infinity, maxX1 = -Infinity, minY1 = Infinity, maxY1 = -Infinity;
+					for (let i = 0; i < mLen; i++) {
+						const idx = keep[i];
+						const px = wxs[idx] * unit, py = wys[idx] * unit;
+						const nx = sec.nxs[idx] * unit, ny = sec.nys[idx] * unit;
+						pxs[i] = px; pys[i] = py; pnxs[i] = nx; pnys[i] = ny;
+						if (px < minX1) minX1 = px; if (px > maxX1) maxX1 = px;
+						if (py < minY1) minY1 = py; if (py > maxY1) maxY1 = py;
+					}
+					const built = buildLocalGlTriTemplate(pxs, pys, pnxs, pnys, mLen);
+					const pad = GAME_LINE_WIDTH * unit * 2 + 4;
+					uMesh = {
+						baseSx, baseSy, unit, mLen,
+						pxs, pys, pnxs, pnys,
+						tpl: built.tpl, nVerts: built.nVerts,
+						minX1, maxX1, minY1, maxY1, pad
+					};
+					if (scaledCache) {
+						if (scaledCache.size >= 512) scaledCache.delete(scaledCache.keys().next().value);
+						scaledCache.set(scaledKey, uMesh);
 					}
 				}
-				keep.push(nRaw - 1);
-				const mLen = keep.length;
-				const pxs = new Float32Array(mLen), pys = new Float32Array(mLen);
-				const pnxs = new Float32Array(mLen), pnys = new Float32Array(mLen);
-				let minX1 = Infinity, maxX1 = -Infinity, minY1 = Infinity, maxY1 = -Infinity;
-				for (let i = 0; i < mLen; i++) {
-					const idx = keep[i];
-					const px = wxs[idx] * unit, py = wys[idx] * unit;
-					const nx = sec.nxs[idx] * unit, ny = sec.nys[idx] * unit;
-					pxs[i] = px; pys[i] = py; pnxs[i] = nx; pnys[i] = ny;
-					if (px < minX1) minX1 = px; if (px > maxX1) maxX1 = px;
-					if (py < minY1) minY1 = py; if (py > maxY1) maxY1 = py;
-				}
-				const built = buildLocalGlTriTemplate(pxs, pys, pnxs, pnys, mLen);
-				const pad = GAME_LINE_WIDTH * unit * 2 + 4;
-				uMesh = group._glScaledMesh = {
-					baseSx, baseSy, unit, mLen,
-					pxs, pys, pnxs, pnys,
-					tpl: built.tpl, nVerts: built.nVerts,
-					minX1, maxX1, minY1, maxY1, pad
-				};
+				group._glScaledMesh = uMesh;
 			}
 
 			if (ox + uMesh.maxX1 * scale + uMesh.pad < -halfWidth || ox + uMesh.minX1 * scale - uMesh.pad > halfWidth ||
@@ -12606,7 +13096,7 @@
 						lastGroup = group;
 						lastIndex = seg.index;
 					} else {
-						this.drawCurve(ctx, point, x1, y1, x2, y2, mixedColor1, mixedColor2, scale, 1, stride, nextPoint, padding);
+						this.drawCurve(ctx, point, x1, y1, x2, y2, mixedColor1, mixedColor2, scale, 1, stride, nextPoint, padding, top, bottom);
 					}
 				}
 			}
@@ -12620,7 +13110,7 @@
 			if (saved) ctx.restore();
 		}
 
-		drawCurve(ctx, point, x1, y1, x2, y2, color1, color2, scale, fadeAlpha = 1, stride = 1, nextPoint = null, activeRadius) {
+		drawCurve(ctx, point, x1, y1, x2, y2, color1, color2, scale, fadeAlpha = 1, stride = 1, nextPoint = null, activeRadius, visTop = -Infinity, visBot = Infinity) {
 			const glr = this.player._activeGl;
 			if (glr) {
 				const width = activeRadius ?? getGuideLineWidth(this.player.canvas) / 2;
@@ -12637,7 +13127,7 @@
 				const table = easeTable[easeType] || easeTable[0];
 				const straight = dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14;
 				if (straight) {
-					glr.emitLineStraight(easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2, width, color1, color2, fadeAlpha);
+					glr.emitLineStraight(easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2, width, color1, color2, fadeAlpha, visTop, visBot);
 					return;
 				}
 				if (nextPoint) {
@@ -12647,12 +13137,25 @@
 					if (input) {
 						const scratch = this.player._glDynArcScratch ||= { xs: [], ys: [], nxs: [], nys: [], edges: [] };
 						const isStatic = !input.dynamic;
+						const fGeom = this.player._lineProjectionFrame;
+						const unitDx = isStatic && fGeom ? (nextPoint.xPosition - point.xPosition) * fGeom.fieldWidth : dx;
+						const unitDy = isStatic && fGeom ? -(nextPoint.fp - point.fp) * fGeom.floorUnit : (y2 - y1);
 						const ox = isStatic ? x1 : 0, oy = isStatic ? y1 : 0;
 						const arc = isStatic
-							? getGlStaticGuideArc(this.player, table, easeType, stride, dx, y2 - y1, width, input)
+							? getGlStaticGuideArc(this.player, table, easeType, stride, unitDx, unitDy, width, input, fGeom ? this.player.nativeCurveFrame.xyScale : input.zoom)
 							: (buildGlGuideArcMesh(scratch, table, stride, x1, y1, x2, y2, width, input) ? scratch : null);
 						if (arc) {
-							glr.emitLineArcMesh(arc, ox, oy, color1, color2, isStatic, fadeAlpha);
+							let arcScale = 1, customNxs = null, customNys = null;
+							if (isStatic && fGeom && Math.abs(scale - 1) >= 1e-6) {
+								arcScale = scale;
+								const minC = arc.minChordLen1 ?? Infinity;
+								if (minC < 2 * GAME_LINE_WIDTH || minC * scale < 2 * GAME_LINE_WIDTH) {
+									const zn = getGlZoomArcNormals(arc, scale);
+									customNxs = zn.nxs;
+									customNys = zn.nys;
+								}
+							}
+							glr.emitLineArcMesh(arc, ox, oy, color1, color2, isStatic, fadeAlpha, arcScale, visTop, visBot, customNxs, customNys);
 							return;
 						}
 					}
@@ -12663,7 +13166,7 @@
 				this.appendJudgedLineCurve(mesh, point, x1, y1, x2, y2, width, stride);
 				if (mesh.hasEdge) {
 					saveJudgedLineCrossSection(mesh, mesh.x, mesh.y, mesh.nx * mesh.radius, mesh.ny * mesh.radius);
-					glr.emitLineArcMesh(mesh, 0, 0, color1, color2, false, fadeAlpha);
+					glr.emitLineArcMesh(mesh, 0, 0, color1, color2, false, fadeAlpha, 1, visTop, visBot);
 				}
 				return;
 			}
@@ -12709,11 +13212,45 @@
 					cv?.[point.canvasIndex], cv?.[nextPoint.canvasIndex]);
 				if (input) {
 					const scratch = this.player.guideArcMesh ||= { xs: [], ys: [], nxs: [], nys: [] };
-					const key = !input.dynamic && guideArcCacheKey(input, easeType, stride, dx, y2-y1, width, color1, color2);
-					const ox=key?x1:0, oy=key?y1:0;
-					const arc = key ? (guideArcCache.has(key) ? scratch :
-						getStaticGuideArc(this.player, scratch, table, easeType, stride, dx, y2-y1, width, input)) :
-						(buildGuideArcMesh(scratch, table, stride, x1-ox, y1-oy, x2-ox, y2-oy, width, input) ? scratch : null);
+					const isStatic = !input.dynamic;
+					const fGeom = this.player._lineProjectionFrame;
+					const useScaledCache = isStatic && fGeom && Math.abs(scale - 1) >= 1e-6;
+					const canRasterCache = isStatic && (Math.abs(scale - 1) < 1e-6 || this.player._cameraScaleSteady);
+					const key = canRasterCache && guideArcCacheKey(input, easeType, stride, dx, y2-y1, width, color1, color2);
+					const ox = isStatic ? x1 : 0, oy = isStatic ? y1 : 0;
+					let arc = null;
+					if (key && guideArcCache.has(key)) {
+						arc = scratch;
+					} else if (useScaledCache) {
+						const unitDx = (nextPoint.xPosition - point.xPosition) * fGeom.fieldWidth;
+						const unitDy = -(nextPoint.fp - point.fp) * fGeom.floorUnit;
+						const unitArc = getStaticGuideArc(this.player, scratch, table, easeType, stride, unitDx, unitDy, width, input, this.player.nativeCurveFrame.xyScale);
+						if (unitArc && (unitArc.minChordLen1 ?? 0) >= 4 * width && (unitArc.minChordLen1 ?? 0) * scale >= 4 * width) {
+							const n = unitArc.num;
+							scratch.xs.length = n; scratch.ys.length = n;
+							scratch.nxs.length = n; scratch.nys.length = n;
+							for (let i = 0; i < n; i++) {
+								scratch.xs[i] = unitArc.xs[i] * scale;
+								scratch.ys[i] = unitArc.ys[i] * scale;
+								scratch.nxs[i] = unitArc.nxs[i];
+								scratch.nys[i] = unitArc.nys[i];
+							}
+							scratch.edges = unitArc.edges;
+							scratch.num = n;
+							scratch.radius = unitArc.radius;
+							scratch._monotonicY = unitArc._monotonicY;
+							scratch._localBounds = null;
+							scratch._triBuiltLen = 0;
+							scratch._colorSig = null;
+							arc = scratch;
+						} else {
+							arc = getStaticGuideArc(this.player, scratch, table, easeType, stride, dx, y2-y1, width, input);
+						}
+					} else if (isStatic) {
+						arc = getStaticGuideArc(this.player, scratch, table, easeType, stride, dx, y2-y1, width, input);
+					} else {
+						arc = buildGuideArcMesh(scratch, table, stride, x1-ox, y1-oy, x2-ox, y2-oy, width, input) ? scratch : null;
+					}
 					if (arc) {
 						if (activeRadius === undefined) { ctx.save(); ctx.globalAlpha = fadeAlpha; }
 						const canvas = this.player.canvas;
