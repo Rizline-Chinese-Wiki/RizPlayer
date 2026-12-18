@@ -1456,10 +1456,20 @@
 				}
 				if (typeof dialog.showModal !== 'function') this.placeLegacyExportDialog(dialog);
 				if (!viewport || !(viewport.width > 0 && viewport.height > 0)) return;
-				dialog.style.setProperty('--riz-export-viewport-top', viewport.offsetTop + 'px');
-				dialog.style.setProperty('--riz-export-viewport-left', viewport.offsetLeft + 'px');
-				dialog.style.setProperty('--riz-export-viewport-width', viewport.width + 'px');
-				dialog.style.setProperty('--riz-export-viewport-height', viewport.height + 'px');
+				const zoomed = viewport.scale > 1.01;
+				const keyboardOpen = !zoomed && window.innerHeight > 0 && viewport.height < window.innerHeight - 40;
+				if (zoomed) {
+					dialog.style.setProperty('--riz-export-viewport-top', viewport.offsetTop + 'px');
+					dialog.style.setProperty('--riz-export-viewport-left', viewport.offsetLeft + 'px');
+					dialog.style.setProperty('--riz-export-viewport-width', viewport.width + 'px');
+					dialog.style.setProperty('--riz-export-viewport-height', viewport.height + 'px');
+				} else {
+					dialog.style.setProperty('--riz-export-viewport-top', '0px');
+					dialog.style.setProperty('--riz-export-viewport-left', '0px');
+					dialog.style.setProperty('--riz-export-viewport-width', '100%');
+					if (keyboardOpen) dialog.style.setProperty('--riz-export-viewport-height', viewport.height + 'px');
+					else dialog.style.removeProperty('--riz-export-viewport-height');
+				}
 				const focused = document.activeElement;
 				if (lastHeight && lastHeight > viewport.height && body.contains(focused) && focused.matches('input[type="text"]')) {
 					const inputBox = focused.getBoundingClientRect();
@@ -1541,6 +1551,17 @@
 
 		syncExportSettings(dialog) {
 			const lookup = selector => dialog.querySelector(selector);
+			const badge = lookup('.rizplayer-export-chart-badge');
+			if (badge) {
+				const diffLabel = typeof this.player.getEffectiveDiffDisplay === 'function'
+					? this.player.getEffectiveDiffDisplay()
+					: (this.player.normalDiffs?.[this.player.currentDiffIndex] || '');
+				badge.textContent = diffLabel;
+				badge.hidden = !diffLabel;
+				const isVar = Boolean(this.player.anomalyOn && this.player.hasAnomaly);
+				badge.classList.toggle('is-variant', isVar && this.player.declaredVariant !== 'cn');
+				badge.classList.toggle('is-variant-cn', isVar && this.player.declaredVariant === 'cn');
+			}
 			const ratioSelect = lookup('.rizplayer-export-ratio');
 			const customOption = ratioSelect.querySelector('option[value="custom"]');
 			const independent = this.supportsIndependentCustomRatio();
@@ -1596,6 +1617,13 @@
 			if (opener?.isConnected) opener.focus({ preventScroll: true });
 		}
 
+		getExportFileDiffSuffix() {
+			const diffStr = this.player.normalDiffs?.[this.player.currentDiffIndex] || '';
+			const parsed = typeof this.player.parseDiff === 'function' ? this.player.parseDiff(diffStr) : { variant: null, base: diffStr };
+			const effVariant = parsed.variant || (this.player.anomalyOn && this.player.declaredVariant ? this.player.declaredVariant : null);
+			return effVariant ? `_${effVariant}_${parsed.base || 'IN'}` : '';
+		}
+
 		/**
 		 * 创建导出对话框。
 		 */
@@ -1612,7 +1640,10 @@
 			dialog.innerHTML = `
 				<div class="rizplayer-export-content">
 					<div class="rizplayer-export-header">
-						<span>导出视频</span>
+						<div class="rizplayer-export-header-title">
+							<span>导出视频</span>
+							<span class="rizplayer-export-chart-badge" hidden></span>
+						</div>
 						<button class="rizplayer-export-close" aria-label="关闭导出窗口" autofocus>&times;</button>
 					</div>
 					<div class="rizplayer-export-body">
@@ -2160,8 +2191,9 @@
 				return;
 			}
 			// 先在用户点击的上下文中获取保存文件句柄。
+			const diffTag = this.getExportFileDiffSuffix();
 			const codecSuffix = videoCodec === 'vp9' ? '_vp9' : '';
-			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps${codecSuffix}.mp4`;
+			const suggestedName = `${this.player.songName}${diffTag}_${this.resolution}_${this.fps}fps${codecSuffix}.mp4`;
 			let saveFileHandle = null;
 
 			if (window.showSaveFilePicker) {
@@ -3505,7 +3537,8 @@
 			const file = await waits.run(() => fileHandle.getFile());
 			waits.check();
 
-			const suggestedName = `${this.player.songName}_${this.resolution}_${this.fps}fps${vp9Config ? '_vp9' : ''}.mp4`;
+			const diffTag = this.getExportFileDiffSuffix();
+			const suggestedName = `${this.player.songName}${diffTag}_${this.resolution}_${this.fps}fps${vp9Config ? '_vp9' : ''}.mp4`;
 			const output = await this.saveExportOutput(file, suggestedName, this.abortController.signal, async () => {
 				// 标记只在临时文件已写好、必须交给浏览器下载时创建。
 				downloadMarker = fileName + OPFS_DOWNLOAD_MARKER;

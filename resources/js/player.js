@@ -4666,12 +4666,23 @@
 				this.difficulties = ['IN'];
 			}
 
-			// mr_/cn_ 项只用于启用变体切换，不参与难度轮换。
+			// mr_/cn_ 项用于启用变体切换，并建立按基础难度（EZ/HD/IN/AT/SP）的映射以防无变体难度 404。
 			this.normalDiffs = this.difficulties.filter(d => !/^(mr|cn)[_ ]?[A-Za-z]/i.test(String(d)));
-			const mrDeclared = this.difficulties.some(d => /^mr[_ ]?[A-Za-z]/i.test(String(d)));
-			const cnDeclared = this.difficulties.some(d => /^cn[_ ]?[A-Za-z]/i.test(String(d)));
-			this.declaredVariant = mrDeclared ? 'mr' : (cnDeclared ? 'cn' : null);
-			this.hasAnomaly = this.declaredVariant !== null;
+			const mrEntries = [];
+			const cnEntries = [];
+			for (let i = 0; i < this.difficulties.length; i++) {
+				const raw = String(this.difficulties[i]);
+				const parsed = this.parseDiff(raw);
+				if (parsed.variant === 'mr') mrEntries.push({ raw, base: parsed.base, slot: String(i + 1) });
+				else if (parsed.variant === 'cn') cnEntries.push({ raw, base: parsed.base, slot: String(i + 1) });
+			}
+			this.declaredVariant = mrEntries.length ? 'mr' : (cnEntries.length ? 'cn' : null);
+			this.variantEntries = this.declaredVariant === 'mr' ? mrEntries : (this.declaredVariant === 'cn' ? cnEntries : []);
+			this.variantBaseMap = new Map();
+			for (const entry of this.variantEntries) {
+				if (!this.variantBaseMap.has(entry.base)) this.variantBaseMap.set(entry.base, entry);
+			}
+			this.hasAnomaly = this.declaredVariant !== null && !(this.chartUrl && this.audioUrl);
 			if (!this.normalDiffs.length) {
 				this.normalDiffs = ['IN'];
 			}
@@ -4790,6 +4801,8 @@
 
 		init() {
 			this.bindEvents();
+			this.initDiffBar();
+			this.probeAnomalyChart();
 			this.setRatio(this.ratio);
 			this.bindInlineControlsLayout();
 			this.bindControlsFocusRetention();
@@ -4826,10 +4839,13 @@
 			window.addEventListener('blur', () => this.clearPreviewCursor(true));
 			document.addEventListener('visibilitychange', () => { if (document.hidden) this.clearPreviewCursor(true); });
 
-			// 点击难度栏切换难度
+			// 兼容旧缓存纯文本难度栏的回退点击（升级成胶囊后由各按钮独立响应）
 			const diffBar = this.container.querySelector('.rizplayer-diff-bar');
 			if (diffBar) {
-				diffBar.addEventListener('click', () => this.switchDifficulty());
+				diffBar.addEventListener('click', (event) => {
+					if (event.target.closest('.rizplayer-diff-bar-inner')) return;
+					this.switchDifficulty();
+				});
 			}
 
 			// 点击比例栏循环切换比例
@@ -5799,10 +5815,7 @@
 
 				const diff = this.normalDiffs[this.currentDiffIndex];
 				const urls = this.getUrls(diff);
-				if (this.header) {
-					this.header.style.backgroundColor = this.getDiffColor(diff);
-					this.header.textContent = diff;
-				}
+				this.syncDiffBarUI();
 
 				if (earlyChart && earlyChart.url !== urls.chart) {
 					earlyChart.lookahead.abort();
@@ -6244,20 +6257,162 @@
 
 		_colorSlotFor(diffStr) {
 			// 找到 diffStr 对应的 colorN 位置 (从 1 开始)：
-			// - 启用异象/CN 时，取与当前变体匹配的第一个 mr_/cn_ 项
+			// - 启用异象/CN 时，优先匹配同一基础难度的变体槽位（如 mr_IN13），再回退到首个同变体项
 			// - 否则取普通难度的准确位置
 			const diffs = this.difficulties || [];
-			const { variant } = this.parseDiff(diffStr);
+			const { variant, base } = this.parseDiff(diffStr);
 			const effVariant = variant || (this.anomalyOn ? this.declaredVariant : null);
 			if (effVariant) {
+				let firstMatch = null;
 				for (let i = 0; i < diffs.length; i++) {
-					const v = this.parseDiff(diffs[i]).variant;
-					if (v && v.toLowerCase() === effVariant.toLowerCase()) return String(i + 1);
+					const parsed = this.parseDiff(diffs[i]);
+					if (parsed.variant && parsed.variant.toLowerCase() === effVariant.toLowerCase()) {
+						if (firstMatch === null) firstMatch = String(i + 1);
+						if (parsed.base === base) return String(i + 1);
+					}
 				}
-				return null;
+				return firstMatch;
 			}
 			const idx = diffs.indexOf(diffStr);
 			return idx >= 0 ? String(idx + 1) : null;
+		}
+
+		getVariantLabel() {
+			return this.declaredVariant === 'cn' ? '国服谱' : '异象谱';
+		}
+
+		getVariantShortPrefix() {
+			return this.declaredVariant === 'cn' ? '国服' : '异象';
+		}
+
+		hasVariantForDiff(diffStr) {
+			if (!this.hasAnomaly) return false;
+			if (!this.variantBaseMap || this.variantBaseMap.size === 0) return true;
+			return this.variantBaseMap.has(this.parseDiff(diffStr).base);
+		}
+
+		findFallbackVariantDiffIndex() {
+			for (let i = this.normalDiffs.length - 1; i >= 0; i--) {
+				if (this.hasVariantForDiff(this.normalDiffs[i])) return i;
+			}
+			return this.currentDiffIndex;
+		}
+
+		getEffectiveDiffDisplay() {
+			const diff = this.normalDiffs[this.currentDiffIndex] || 'IN';
+			return (this.anomalyOn && this.hasAnomaly) ? `${this.getVariantShortPrefix()} ${diff}` : diff;
+		}
+
+		getEffectiveWatchCreditKey() {
+			const diff = this.normalDiffs?.[this.currentDiffIndex];
+			if (this.anomalyOn && this.hasAnomaly && this.variantBaseMap) {
+				const entry = this.variantBaseMap.get(this.parseDiff(diff).base);
+				if (entry?.raw) return watchChartCreditKey(entry.raw);
+			}
+			return watchChartCreditKey(diff);
+		}
+
+		initDiffBar() {
+			if (!this.header) return;
+			const doc = this.container.ownerDocument || document;
+			let inner = this.header.querySelector('.rizplayer-diff-bar-inner');
+			if (!inner) {
+				// 兼容 MediaWiki 解析缓存中的旧纯文本顶栏，在客户端无感升级为直观胶囊顶栏
+				this.header.textContent = '';
+				inner = doc.createElement('div');
+				inner.className = 'rizplayer-diff-bar-inner';
+				const pillsWrap = doc.createElement('div');
+				pillsWrap.className = 'rizplayer-diff-pills';
+				pillsWrap.setAttribute('role', 'group');
+				pillsWrap.setAttribute('aria-label', '谱面难度');
+				for (let i = 0; i < this.normalDiffs.length; i++) {
+					const pill = doc.createElement('button');
+					pill.type = 'button';
+					pill.className = 'rizplayer-diff-pill';
+					pill.dataset.diffIndex = String(i);
+					pill.textContent = this.normalDiffs[i];
+					pillsWrap.appendChild(pill);
+				}
+				inner.appendChild(pillsWrap);
+				if (this.hasAnomaly) {
+					const vBtn = doc.createElement('button');
+					vBtn.type = 'button';
+					vBtn.className = 'rizplayer-diff-variant-btn';
+					vBtn.dataset.variant = this.declaredVariant || 'mr';
+					const ns = 'http://www.w3.org/2000/svg';
+					const svg = doc.createElementNS(ns, 'svg');
+					svg.setAttribute('viewBox', '0 0 24 24');
+					svg.setAttribute('fill', 'currentColor');
+					svg.setAttribute('aria-hidden', 'true');
+					const path = doc.createElementNS(ns, 'path');
+					path.setAttribute('d', 'M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z');
+					svg.appendChild(path);
+					const span = doc.createElement('span');
+					span.textContent = this.getVariantLabel();
+					vBtn.append(svg, span);
+					inner.appendChild(vBtn);
+				}
+				this.header.appendChild(inner);
+			}
+			this._diffPills = Array.from(inner.querySelectorAll('.rizplayer-diff-pill'));
+			for (const pill of this._diffPills) {
+				if (pill.dataset.rizBound) continue;
+				pill.dataset.rizBound = '1';
+				pill.addEventListener('click', (event) => {
+					event.stopPropagation();
+					const idx = Number.parseInt(pill.dataset.diffIndex, 10);
+					if (Number.isInteger(idx)) this.selectDifficulty(idx);
+				});
+			}
+			this._diffVariantBtn = inner.querySelector('.rizplayer-diff-variant-btn');
+			if (this._diffVariantBtn && !this._diffVariantBtn.dataset.rizBound) {
+				this._diffVariantBtn.dataset.rizBound = '1';
+				this._diffVariantBtn.addEventListener('click', (event) => {
+					event.stopPropagation();
+					this.toggleAnomaly();
+				});
+			}
+			// 隐藏旧模板抽屉里重复的异象按钮行，避免与顶栏胶囊重复
+			const legacyAnomalyBtn = this.container.querySelector('.rizplayer-drawer-panel .rizplayer-anomaly-btn');
+			if (legacyAnomalyBtn) {
+				const legacyRow = legacyAnomalyBtn.closest('.rizplayer-mixer-row');
+				if (legacyRow) legacyRow.style.display = 'none';
+				else legacyAnomalyBtn.classList.add('hidden');
+			}
+			this.syncDiffBarUI();
+		}
+
+		syncDiffBarUI() {
+			if (!this.header) return;
+			const curDiff = this.normalDiffs[this.currentDiffIndex] || 'IN';
+			this.header.style.backgroundColor = this.getDiffColor(curDiff);
+			this.header.classList.toggle('has-variant', this.hasAnomaly);
+			this.header.classList.toggle('is-variant-active', Boolean(this.anomalyOn && this.hasAnomaly));
+			if (this._diffPills?.length) {
+				const variantLabel = this.getVariantLabel();
+				for (let i = 0; i < this._diffPills.length; i++) {
+					const pill = this._diffPills[i];
+					const idx = Number.parseInt(pill.dataset.diffIndex, 10);
+					const nd = this.normalDiffs[idx];
+					const active = idx === this.currentDiffIndex;
+					const noVar = Boolean(this.anomalyOn && this.hasAnomaly && nd && !this.hasVariantForDiff(nd));
+					pill.classList.toggle('active', active);
+					pill.classList.toggle('no-variant', noVar);
+					pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+					if (noVar) pill.title = `该难度无${variantLabel}，点击切回普通谱`;
+					else pill.removeAttribute('title');
+				}
+			} else {
+				this.header.textContent = this.getEffectiveDiffDisplay();
+			}
+			if (this._diffVariantBtn) {
+				const active = Boolean(this.anomalyOn && this.hasAnomaly);
+				const label = this.getVariantLabel();
+				this._diffVariantBtn.hidden = !this.hasAnomaly;
+				this._diffVariantBtn.classList.toggle('active', active);
+				this._diffVariantBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+				this._diffVariantBtn.title = active ? `当前为${label}，点击切回普通谱` : `切换至${label}`;
+			}
 		}
 
 		getUrls(diffStr) {
@@ -6293,15 +6448,18 @@
 		}
 
 		toggleAnomaly() {
+			if (!this.hasAnomaly) return;
+			const wasPlaying = this.isPlaying && !this.isPaused;
 			this.anomalyOn = !this.anomalyOn;
-			const btn = this.container.querySelector('.rizplayer-anomaly-btn');
-			if (btn) btn.classList.toggle('active', this.anomalyOn);
 
-			// 更新难度栏颜色，反映当前变体。
-			if (this.header) {
-				const diffStr = this.normalDiffs[this.currentDiffIndex];
-				this.header.style.backgroundColor = this.getDiffColor(diffStr);
+			// 若当前难度（如 Dot-Line 的 SP III）无对应异象谱，自动落到最高阶有效变体难度，避免 404。
+			if (this.anomalyOn && !this.hasVariantForDiff(this.normalDiffs[this.currentDiffIndex])) {
+				this.currentDiffIndex = this.findFallbackVariantDiffIndex();
 			}
+
+			const legacyBtn = this.container.querySelector('.rizplayer-anomaly-btn');
+			if (legacyBtn) legacyBtn.classList.toggle('active', this.anomalyOn);
+			this.syncDiffBarUI();
 
 			if (this.loadingController) {
 				this.loadingController.abort();
@@ -6312,22 +6470,31 @@
 					this.loadingDiv.classList.remove('is-error');
 					this.loadingDiv.style.display = 'none';
 				}
+			} else if (this.loadingDiv?.classList.contains('is-error')) {
+				this.loadingDiv.classList.remove('is-error');
+				this.loadingDiv.style.display = 'none';
 			}
 			if (this.chart) {
 				this.stop();
 				this.releaseChartMemory();
 			}
+			if (wasPlaying) {
+				void this.load();
+			}
 		}
 
 		probeAnomalyChart() {
-			// 仅在声明了 mr_/cn_ 且未显式提供 URL 时显示开关。
-			const btn = this.container.querySelector('.rizplayer-anomaly-btn');
-			if (!btn) return;
-			if ((this.chartUrl && this.audioUrl) || !this.hasAnomaly) {
-				btn.classList.add('hidden');
-			} else {
-				btn.classList.remove('hidden');
+			// 仅在声明了 mr_/cn_ 且未显式提供 URL 时启用变体切换（已在 init 阶段立即可见）。
+			this.hasAnomaly = this.declaredVariant !== null && !(this.chartUrl && this.audioUrl);
+			if (this._diffVariantBtn) {
+				this._diffVariantBtn.hidden = !this.hasAnomaly;
 			}
+			const btn = this.container.querySelector('.rizplayer-anomaly-btn');
+			if (btn) {
+				if (this._diffVariantBtn || !this.hasAnomaly) btn.classList.add('hidden');
+				else btn.classList.remove('hidden');
+			}
+			this.syncDiffBarUI();
 		}
 
 		async loadHitSounds() {
@@ -9107,14 +9274,20 @@
 			if (this.loadingDiv) this.loadingDiv.style.display = 'none';
 		}
 
-		switchDifficulty() {
-			this.currentDiffIndex = (this.currentDiffIndex + 1) % this.normalDiffs.length;
-			const newDiff = this.normalDiffs[this.currentDiffIndex];
-
-			if (this.header) {
-				this.header.style.backgroundColor = this.getDiffColor(newDiff);
-				this.header.textContent = newDiff;
+		selectDifficulty(targetIndex) {
+			if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= this.normalDiffs.length) return;
+			const targetDiff = this.normalDiffs[targetIndex];
+			let variantChanged = false;
+			if (this.anomalyOn && this.hasAnomaly && !this.hasVariantForDiff(targetDiff)) {
+				// 点击无异象谱的难度（如 SP III）时，平滑退回普通谱并选中该难度。
+				this.anomalyOn = false;
+				variantChanged = true;
 			}
+			if (targetIndex === this.currentDiffIndex && !variantChanged) return;
+
+			const wasPlaying = this.isPlaying && !this.isPaused;
+			this.currentDiffIndex = targetIndex;
+			this.syncDiffBarUI();
 
 			if (this.loadingController) {
 				this.loadingController.abort();
@@ -9134,6 +9307,24 @@
 				this.stop();
 				this.releaseChartMemory();
 			}
+			if (wasPlaying) {
+				void this.load();
+			}
+		}
+
+		switchDifficulty() {
+			const total = this.normalDiffs.length;
+			if (total <= 1) return;
+			if (this.anomalyOn && this.hasAnomaly) {
+				for (let step = 1; step <= total; step++) {
+					const cand = (this.currentDiffIndex + step) % total;
+					if (this.hasVariantForDiff(this.normalDiffs[cand])) {
+						this.selectDifficulty(cand);
+						return;
+					}
+				}
+			}
+			this.selectDifficulty((this.currentDiffIndex + 1) % total);
 		}
 
 
@@ -9371,21 +9562,39 @@
 
 		layoutWatchSettings() {
 			const ui = this._watchSettings, parent = this.container;
-			if (!ui || !this.watchEligible() || !ui.group?.classList.contains('open')) return;
+			if (!ui || !this.watchEligible()) return;
+			const isOpen = !!ui.group?.classList.contains('open');
+			if (!isOpen) {
+				ui.panel.classList.remove('rizplayer-drawer-sheet', 'riz-watch-drawer-compact', 'riz-watch-drawer-below');
+				this._drawerBackdrop?.classList.remove('open');
+				this.container.classList.remove('rizplayer-drawer-sheet-open');
+				return;
+			}
 			const player = parent.getBoundingClientRect(), edge = ui.group.getBoundingClientRect();
 			const viewport = window.visualViewport;
+			const viewWidth = viewport?.width || window.innerWidth || 0;
+			const viewHeight = viewport?.height || window.innerHeight || 0;
 			const viewLeft = viewport?.offsetLeft || 0, viewTop = viewport?.offsetTop || 0;
 			const left = Math.max(player.left, viewLeft);
-			const right = Math.min(player.right, viewLeft + (viewport?.width || window.innerWidth));
+			const right = Math.min(player.right, viewLeft + viewWidth);
 			const top = Math.max(player.top, viewTop);
-			const bottom = Math.min(player.bottom, viewTop + (viewport?.height || window.innerHeight));
-			const width = Math.min(272, Math.max(0, right - left - 16));
-			const wantedRight = Math.min(Math.max(edge.right, left + width + 8), right - 8);
+			const bottom = Math.min(player.bottom, viewTop + viewHeight);
 			const upper = Math.min(edge.top, bottom), lower = Math.max(edge.bottom, top);
 			const above = Math.max(0, upper - top - 16), below = Math.max(0, bottom - lower - 16);
+			// 移动端、触屏窄屏或内嵌上方空间不足 260px 时，切为视口级 Bottom Sheet，彻底脱离容器 overflow:hidden 裁切。
+			const useSheet = viewWidth <= 600 || this.isCoarseInputDevice() || (!this.isOwnedFullscreen() && above < 260);
+			ui.panel.classList.toggle('rizplayer-drawer-sheet', useSheet);
+			this._drawerBackdrop?.classList.toggle('open', useSheet);
+			this.container.classList.toggle('rizplayer-drawer-sheet-open', useSheet);
+			if (useSheet) {
+				ui.panel.classList.remove('riz-watch-drawer-compact', 'riz-watch-drawer-below');
+				return;
+			}
+			const width = Math.min(272, Math.max(0, right - left - 16));
+			const wantedRight = Math.min(Math.max(edge.right, left + width + 8), right - 8);
 			const space = Math.max(0, bottom - top - 16);
 			const compact = Math.max(above, below) < 104 && space >= Math.max(above, below) + 24;
-			const down = !compact && above < 168 && below > above;
+			const down = !compact && this.isOwnedFullscreen() && above < 168 && below > above;
 			const offset = compact ? top + 8 - edge.top : down ? lower - edge.bottom : edge.top - upper;
 			ui.panel.classList.toggle('riz-watch-drawer-compact', compact);
 			ui.panel.classList.toggle('riz-watch-drawer-below', down);
@@ -9705,7 +9914,7 @@
 			const meta = this.getWatchMetadata(!!phase || this.watchOption('outro') || this.watchOption('intro'));
 			const cover = this._watchCoverEntry;
 			const displayMeta = { ...meta, coverUrl: cover?.state === 'ready' ? cover.url : '',
-				designer: meta?.chartDesigners?.[watchChartCreditKey(this.normalDiffs[this.currentDiffIndex])] };
+				designer: meta?.chartDesigners?.[this.getEffectiveWatchCreditKey()] || meta?.chartDesigners?.[watchChartCreditKey(this.normalDiffs[this.currentDiffIndex])] };
 			const accent = this.chart?.themes?.length ? this.getStaticSongThemeColor() : undefined;
 			const introTick = phase?.type === 'intro' && this.chart
 				? secondsToTick(watchIntroSceneTime(phase.elapsed) - getChartDelaySeconds(this.chart), this.chart.bpmShifts, this.chart.bPM)
@@ -10666,8 +10875,18 @@
 				this.setControlPopup(null, { focus: button, immediate: true });
 				this.showExportDialog(button);
 			});
-			panel.appendChild(exportAction);
 			this._settingsExport = exportAction;
+			if (!this._drawerBackdrop) {
+				const backdrop = doc.createElement('div');
+				backdrop.className = 'rizplayer-drawer-backdrop';
+				backdrop.setAttribute('aria-hidden', 'true');
+				backdrop.addEventListener('click', (event) => {
+					event.stopPropagation();
+					this.setControlPopup(null, { focus: button, immediate: true });
+				});
+				group.insertBefore(backdrop, panel);
+				this._drawerBackdrop = backdrop;
+			}
 			button.setAttribute('aria-label', '播放设置');
 			this.container.classList.add('rizplayer-preplay-settings');
 			// 只在普通内嵌菜单内部接管 Esc；不阻止全屏/浏览器的退出。
@@ -10698,9 +10917,13 @@
 			});
 			button.addEventListener('click', sync);
 			label.append(text, select);
+			// 置顶「导出视频」行紧贴标题下方，移动端与播放前第一眼可见不被挤沉底。
 			const heading = panel.querySelector('.riz-watch-drawer-heading');
-			if (heading) heading.after(label);
-			else panel.prepend(label);
+			if (heading) {
+				heading.after(exportAction, label);
+			} else {
+				panel.prepend(exportAction, label);
+			}
 		}
 
 		notePreviewPointer(event) {
@@ -11214,7 +11437,7 @@
 			const scope = this.container;
 			const doc = scope.ownerDocument || document;
 			const chart = this.chart;
-			const key = watchChartCreditKey(this.normalDiffs?.[this.currentDiffIndex]);
+			const key = this.getEffectiveWatchCreditKey() || watchChartCreditKey(this.normalDiffs?.[this.currentDiffIndex]);
 			const signal = options.signal;
 			const platform = options.pcMode ? 'pc' : 'pe';
 			const metaOpts = { root: this._watchMetadataRoot, platform };
@@ -11370,13 +11593,19 @@
 				popup.panel.setAttribute('aria-hidden', 'true');
 				if (next || immediate) popup.panel.hidden = true;
 			}
-			if (previous?.name === 'drawer' && previous !== next) this.clearCustomSettingsLayout();
+			if (previous?.name === 'drawer' && previous !== next) {
+				this.clearCustomSettingsLayout();
+				previous.panel.classList.remove('rizplayer-drawer-sheet', 'riz-watch-drawer-compact', 'riz-watch-drawer-below');
+				this._drawerBackdrop?.classList.remove('open');
+				this.container.classList.remove('rizplayer-drawer-sheet-open');
+			}
 			if (next) {
 				next.panel.hidden = false;
 				next.panel.inert = false;
 				next.panel.removeAttribute('aria-hidden');
 				next.button.setAttribute('aria-expanded', 'true');
 				next.group.classList.add('open');
+				if (next.name === 'drawer') this.layoutWatchSettings();
 			}
 			if (previous !== next && (previous || next)) this.showControls();
 		}
@@ -11439,7 +11668,6 @@
 				if (this.stage) this._inlineControlObserver.observe(this.stage);
 				this._inlineControlObserver.observe(wrapper);
 				if (this._inlineControlRow) this._inlineControlObserver.observe(this._inlineControlRow);
-				this._inlineControlObserver.observe(this.timeDisplay);
 			}
 			queue();
 		}
@@ -11502,15 +11730,43 @@
 			if (!row || !/flex/.test(window.getComputedStyle(row).getPropertyValue('display'))) return;
 			const available = wrapper.clientWidth;
 			if (!available) return; // 折叠或隐藏时不测量，等播放器显示后再量。
-			if (available > 420) {
+			const viewWidth = window.visualViewport?.width || window.innerWidth || available;
+			const hideToolbarExport = this.isCoarseInputDevice() || viewWidth <= 600 || available <= 600;
+			this.container.classList.toggle('rizplayer-mobile-export-in-drawer', hideToolbarExport);
+
+			const full = this.isOwnedFullscreen();
+			const key = [available, row.clientWidth, full, this.isLocked, hideToolbarExport].join(':');
+			if (key === this._toolbarFitKey) return;
+			this._toolbarFitKey = key;
+
+			const focusedProxy = (this._toolbarActions || []).find(action => action.proxy === document.activeElement)?.proxy;
+			this.resetToolbarActions({ keepFocus: true });
+
+			// 按控件分组测量，不依赖每秒抖动的时间文本宽度触发反复吞吐。
+			const children = [...row.children];
+			const measureNeeded = (gapVal) => {
+				let total = 0, count = 0;
+				for (const el of children) {
+					const width = el.offsetWidth;
+					if (!width) continue;
+					const css = window.getComputedStyle(el);
+					total += width + (parseFloat(css.getPropertyValue('margin-left')) || 0)
+						+ (parseFloat(css.getPropertyValue('margin-right')) || 0);
+					count++;
+				}
+				const css = window.getComputedStyle(row);
+				return total + gapVal * Math.max(0, count - 1)
+					+ (parseFloat(css.getPropertyValue('padding-left')) || 0)
+					+ (parseFloat(css.getPropertyValue('padding-right')) || 0);
+			};
+
+			if (!hideToolbarExport && available > 600 && measureNeeded(2) <= row.clientWidth) {
 				this.restoreSavedStyles(this._toolbarStyles);
 				this._toolbarStyles = null;
-				this.resetToolbarActions();
-				this._toolbarFitKey = null;
 				return;
 			}
+
 			const save = this._toolbarStyles ||= new Map();
-			const full = this.isOwnedFullscreen();
 			const padding = side => full ? 'max(6px, env(safe-area-inset-' + side + ', 0px))' : '6px';
 			this.setSavedStyles(save, wrapper, { 'padding-left': padding('left'), 'padding-right': padding('right') });
 			this.setSavedStyles(save, this.timeDisplay, {
@@ -11526,11 +11782,6 @@
 				}
 			}
 
-			const key = [available, row.clientWidth, this.timeDisplay.offsetWidth, full, this.isLocked].join(':');
-			if (key === this._toolbarFitKey) return;
-			this._toolbarFitKey = key;
-			const focusedProxy = (this._toolbarActions || []).find(action => action.proxy === document.activeElement)?.proxy;
-			this.resetToolbarActions({ keepFocus: true });
 			let gap = 3;
 			const setGap = value => {
 				gap = value;
@@ -11542,24 +11793,7 @@
 				}
 			};
 			setGap(3);
-			// 按控件分组测量，不用 scrollWidth。
-			// 绝对定位的设置菜单可越过触发按钮，但不占控制栏的行宽。
-			const children = [...row.children];
-			const needed = () => {
-				let total = 0, count = 0;
-				for (const el of children) {
-					const width = el.offsetWidth;
-					if (!width) continue;
-					const css = window.getComputedStyle(el);
-					total += width + (parseFloat(css.getPropertyValue('margin-left')) || 0)
-						+ (parseFloat(css.getPropertyValue('margin-right')) || 0);
-					count++;
-				}
-				const css = window.getComputedStyle(row);
-				return total + gap * Math.max(0, count - 1)
-					+ (parseFloat(css.getPropertyValue('padding-left')) || 0)
-					+ (parseFloat(css.getPropertyValue('padding-right')) || 0);
-			};
+			const needed = () => measureNeeded(gap);
 			if (needed() > row.clientWidth) setGap(1);
 			for (const action of this._toolbarActions || []) {
 				if (needed() <= row.clientWidth) break;

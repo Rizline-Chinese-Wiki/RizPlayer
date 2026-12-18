@@ -219,23 +219,27 @@ class Hooks implements ParserFirstCallInitHook {
 		}
 		$currentDiff = end( $normalDiffs );
 
-		// Variant toggle label: mr_ -> 异象谱, cn_ -> 国服谱
+		// Variant toggle: mr_ -> 异象谱, cn_ -> 国服谱
+		$variantType = '';
 		$variantLabel = '';
 		foreach ( $diffArray as $d ) {
 			if ( preg_match( '/^mr[_ ]?[A-Za-z]/i', $d ) ) {
+				$variantType = 'mr';
 				$variantLabel = '异象谱';
 				break;
 			}
 		}
-		if ( $variantLabel === '' ) {
+		if ( $variantType === '' ) {
 			foreach ( $diffArray as $d ) {
 				if ( preg_match( '/^cn[_ ]?[A-Za-z]/i', $d ) ) {
+					$variantType = 'cn';
 					$variantLabel = '国服谱';
 					break;
 				}
 			}
 		}
 		$variantLabel = $variantLabel !== '' ? $variantLabel : '异象谱';
+		$hasVariant = $variantType !== '' && !( $chartUrl !== '' && $audioUrl !== '' );
 		preg_match( '/^([A-Za-z]+)/', $currentDiff, $matches );
 		$prefix = strtoupper( $matches[1] ?? 'IN' );
 
@@ -299,6 +303,7 @@ class Hooks implements ParserFirstCallInitHook {
 			$chartUrl,
 			$audioUrl,
 			$diffArray,
+			$normalDiffs,
 			$speed,
 			$scale,
 			$ratio,
@@ -307,7 +312,9 @@ class Hooks implements ParserFirstCallInitHook {
 			$assetsPath,
 			$mappedChartName,
 			$mappedAudioName,
+			$variantType,
 			$variantLabel,
+			$hasVariant,
 			$barColors
 		);
 
@@ -323,6 +330,7 @@ class Hooks implements ParserFirstCallInitHook {
 		string $chartUrl,
 		string $audioUrl,
 		array $diffArray,
+		array $normalDiffs,
 		float $speed,
 		float $scale,
 		string $ratio,
@@ -331,7 +339,9 @@ class Hooks implements ParserFirstCallInitHook {
 		string $assetsPath,
 		?string $mappedChartName = null,
 		?string $mappedAudioName = null,
+		string $variantType = '',
 		string $variantLabel = '异象谱',
+		bool $hasVariant = false,
 		array $barColors = []
 	): string {
 		$songNameEsc = htmlspecialchars( $songName, ENT_QUOTES );
@@ -368,9 +378,26 @@ class Hooks implements ParserFirstCallInitHook {
 		// BMV-style table layout
 		$html .= '<table class="rizplayer-table"><tbody>';
 
-		// Row 1: Difficulty bar (colspan=2)
-		$html .= '<tr><td class="rizplayer-diff-bar" colspan="2" style="background-color: ' . $headerColorEsc . ';">';
-		$html .= $currentDiffEsc;
+		// Row 1: Difficulty bar (colspan=2) — direct difficulty pills + optional anomaly/CN variant toggle
+		$html .= '<tr><td class="rizplayer-diff-bar' . ( $hasVariant ? ' has-variant' : '' ) . '" colspan="2" style="background-color: ' . $headerColorEsc . ';">';
+		$html .= '<div class="rizplayer-diff-bar-inner">';
+		$html .= '<div class="rizplayer-diff-pills" role="group" aria-label="谱面难度">';
+		$lastNormalIdx = count( $normalDiffs ) - 1;
+		foreach ( $normalDiffs as $idx => $nd ) {
+			$isActive = ( $idx === $lastNormalIdx );
+			$ndEsc = htmlspecialchars( $nd, ENT_QUOTES );
+			$html .= '<button type="button" class="rizplayer-diff-pill' . ( $isActive ? ' active' : '' ) . '" data-diff-index="' . $idx . '" aria-pressed="' . ( $isActive ? 'true' : 'false' ) . '">' . $ndEsc . '</button>';
+		}
+		$html .= '</div>';
+		if ( $hasVariant ) {
+			$variantLabelEsc = htmlspecialchars( $variantLabel, ENT_QUOTES );
+			$variantTypeEsc = htmlspecialchars( $variantType, ENT_QUOTES );
+			$html .= '<button type="button" class="rizplayer-diff-variant-btn" data-variant="' . $variantTypeEsc . '" aria-pressed="false" title="切换' . $variantLabelEsc . '">';
+			$html .= '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/></svg>';
+			$html .= '<span>' . $variantLabelEsc . '</span>';
+			$html .= '</button>';
+		}
+		$html .= '</div>';
 		$html .= '</td></tr>';
 
 		// Row 2: Ratio cell + Stage cell
@@ -454,14 +481,12 @@ class Hooks implements ParserFirstCallInitHook {
 			$html .= '<div class="rizplayer-mixer-row"><span>打击音</span><input type="range" class="rizplayer-hit-vol" min="0" max="100" step="5" value="100"><span class="rizplayer-mixer-val">100</span></div>';
 			$html .= '</div>';
 			$html .= '</div>';
-			// Settings drawer: anomaly toggle + speed + rate
+			// Settings drawer: speed + rate (anomaly/CN toggle lives prominently in the top difficulty bar)
 			$html .= '<div class="rizplayer-drawer-group">';
 			$html .= '<button class="rizplayer-btn rizplayer-drawer-btn" title="设置">';
 			$html .= '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>';
 			$html .= '</button>';
 			$html .= '<div class="rizplayer-drawer-panel">';
-			$variantLabelEsc = htmlspecialchars( $variantLabel, ENT_QUOTES );
-			$html .= '<div class="rizplayer-mixer-row"><button type="button" class="rizplayer-anomaly-btn hidden" title="切换' . $variantLabelEsc . '"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg><span>' . $variantLabelEsc . '</span></button></div>';
 			$html .= '<div class="rizplayer-mixer-row"><span>流速</span><input type="range" class="rizplayer-speed-slider" min="1" max="10" step="0.1" value="' . $speed . '"><span class="rizplayer-mixer-val">' . $speed . '</span></div>';
 			$html .= '<div class="rizplayer-mixer-row"><span>倍速</span><input type="range" class="rizplayer-rate-slider" min="0.25" max="2" step="0.25" value="1"><span class="rizplayer-mixer-val">1</span></div>';
 			$html .= '</div>';
