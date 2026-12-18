@@ -244,9 +244,13 @@
 		return Math.max(0.5, GAME_LINE_WIDTH * getSceneUnit(canvas) * scale);
 	}
 
+	function getGuideLineWorldWidth(canvas) {
+		return GAME_LINE_WIDTH * (pcCanvasGmScale.get(canvas) ?? 1);
+	}
+
 	function getGuideLineWidth(canvas) {
-		// 引导线先变换中心顶点，再用正交相机的屏幕比例展开宽度，不乘谱面镜头变焦。
-		return GAME_LINE_WIDTH * canvas.height / CAMERA_HEIGHT;
+		// 引导线先变换中心顶点，再用正交相机的屏幕比例展开宽度（PC 模式同步乘 GameManager.Scale），不乘谱面镜头变焦。
+		return getGuideLineWorldWidth(canvas) * canvas.height / CAMERA_HEIGHT;
 	}
 
 	// ============================================================
@@ -768,7 +772,7 @@
 
 	function nativeMovingNoteLocalDepth(type, scene, zoom) {
 		const scale = nativeF32(nativeF32(scene) * nativeF32(zoom));
-		return scale > 0 && Number.isFinite(scale) ? nativeF32(NOTE_TYPE_DEPTH[type] / scale) : NOTE_TYPE_DEPTH[type];
+		return scale !== 0 && Number.isFinite(scale) ? nativeF32(NOTE_TYPE_DEPTH[type] / scale) : NOTE_TYPE_DEPTH[type];
 	}
 
 	function compareNativeNoteParts(a, b) {
@@ -867,7 +871,7 @@
 		if (!Number.isFinite(x0 + x1 + y0 + y1)) return null;
 		// 两端的 Transform.Z 决定动态段采样档位；提交给引擎的逐顶点 Z 均为 0。
 		const zoom = f(state.xyScale * state.cameraScale);
-		if (!(zoom > 0) || !Number.isFinite(zoom)) return null;
+		if (zoom === 0 || !Number.isFinite(zoom)) return null;
 		return { dx: f(x1 - x0), dy: f(y1 - y0), dynamic, unit: zoom, zoom,
 			scene: dynamic ? state.xyScale : 1, camera: dynamic ? state.cameraScale : 1 };
 	}
@@ -1004,9 +1008,9 @@
 	const _glArcWys = new Float64Array(EASE_SAMPLES + 1);
 	const _glArcCum = new Float32Array(EASE_SAMPLES + 1);
 
-	function buildGlGuideArcMesh(mesh, table, stride, x0, y0, x1, y1, radius, spans) {
+	function buildGlGuideArcMesh(mesh, table, stride, x0, y0, x1, y1, radius, spans, worldWidth = GAME_LINE_WIDTH) {
 		const f = nativeF32, wx = x1 - x0, wy = y1 - y0;
-		const unitPx = radius / (GAME_LINE_WIDTH * 0.5);
+		const unitPx = radius / (worldWidth * 0.5);
 		if (!(unitPx > 0) || !Number.isFinite(wx + wy + unitPx)) return false;
 		const invUnit = 1 / unitPx;
 		let count = 0, total = 0, prevX = 0, prevY = 0;
@@ -1024,7 +1028,7 @@
 			if (j === EASE_SAMPLES) break;
 		}
 		if (count < 2 || !(total > 0) || !Number.isFinite(total)) return false;
-		const sec = nativeStaticGuideSections(_glArcWxs.subarray(0, count), _glArcWys.subarray(0, count));
+		const sec = nativeStaticGuideSections(_glArcWxs.subarray(0, count), _glArcWys.subarray(0, count), null, worldWidth);
 		const xs = mesh.xs, ys = mesh.ys, nxs = mesh.nxs, nys = mesh.nys;
 		const edges = mesh.edges ||= [];
 		const invTotal = f(1 / total);
@@ -1039,6 +1043,7 @@
 		mesh.num = count;
 		mesh.radius = radius;
 		mesh.unitPx = unitPx;
+		mesh.worldWidth = worldWidth;
 		mesh.minChordLen1 = sec.minChordLen;
 		mesh._monotonicY = wy < 0 ? -1 : wy > 0 ? 1 : 0;
 		mesh._glTemplate = null;
@@ -1046,8 +1051,8 @@
 		return true;
 	}
 
-	function getGlStaticGuideArc(player, table, ease, stride, dx, dy, radius, input, xyScale = input.zoom) {
-		const key = [ease, stride, dx, dy, radius, input.dx, input.dy, xyScale]
+	function getGlStaticGuideArc(player, table, ease, stride, dx, dy, radius, input, xyScale = input.zoom, worldWidth = GAME_LINE_WIDTH) {
+		const key = [ease, stride, dx, dy, radius, input.dx, input.dy, xyScale, worldWidth]
 			.map(value => Object.is(value, -0) ? '-0' : value).join('/');
 		const cache = player._glGuideArcGeometry ||= new Map();
 		let mesh = cache.get(key);
@@ -1060,7 +1065,7 @@
 				dx: input.dx, dy: input.dy, dynamic: false,
 				unit: xyScale, zoom: xyScale, scene: 1, camera: 1
 			};
-			if (!buildGlGuideArcMesh(mesh, table, stride, 0, 0, dx, dy, radius, unitInput)) return null;
+			if (!buildGlGuideArcMesh(mesh, table, stride, 0, 0, dx, dy, radius, unitInput, worldWidth)) return null;
 			if (cache.size >= 512) cache.delete(cache.keys().next().value);
 			cache.set(key, mesh);
 		}
@@ -1128,10 +1133,12 @@
 	}
 
 	function getGlZoomArcNormals(mesh, scale) {
-		const qScale = Math.max(0.05, Math.round(scale * 64) / 64);
+		const sign = scale < 0 ? -1 : 1;
+		const qScale = sign * Math.max(0.05, Math.round(Math.abs(scale) * 64) / 64);
 		let zn = mesh._zoomNormals;
 		if (zn && zn.qScale === qScale) return zn;
 		const count = mesh.num, unitPx = mesh.unitPx;
+		const worldWidth = mesh.worldWidth || GAME_LINE_WIDTH;
 		const scaleOverUnit = qScale / unitPx;
 		const xs = mesh.xs, ys = mesh.ys;
 		for (let i = 0; i < count; i++) {
@@ -1143,7 +1150,7 @@
 			scratchOut.nxs = new Float32Array(count);
 			scratchOut.nys = new Float32Array(count);
 		}
-		nativeStaticGuideSections(_glArcWxs.subarray(0, count), _glArcWys.subarray(0, count), scratchOut);
+		nativeStaticGuideSections(_glArcWxs.subarray(0, count), _glArcWys.subarray(0, count), scratchOut, worldWidth);
 		for (let i = 0; i < count; i++) {
 			scratchOut.nxs[i] *= unitPx;
 			scratchOut.nys[i] *= unitPx;
@@ -1855,14 +1862,17 @@
 			r.count += 12;
 		}
 
-		function emitLineDot(x, y, radius, color, fadeAlpha = 1) {
+		function emitLineDot(x, y, radius, color, fadeAlpha = 1, color2 = color) {
 			if (!(radius > 0) || !Number.isFinite(x + y + radius)) return;
+			const a1 = color?.a ?? 255, a2 = color2?.a ?? 255;
+			if (a1 === 0 && a2 === 0) return;
 			ensureVerts(24);
 			const r = selectRun(texLine);
-			const rgba = glPackColorAlpha(color, fadeAlpha);
+			const rgba1 = glPackColorAlpha(color, fadeAlpha);
+			const rgba2 = color2 === color ? rgba1 : glPackColorAlpha(color2, fadeAlpha);
 			const px = x * trScale + trOX, py = y * trScale + trOY, pr = radius * trScale;
-			pushLineCap(r, px, py, 0, pr, -1, rgba);
-			pushLineCap(r, px, py, 0, pr, 1, rgba);
+			if (a1 > 0) pushLineCap(r, px, py, 0, pr, -1, rgba1);
+			if (a2 > 0) pushLineCap(r, px, py, 0, pr, 1, rgba2);
 		}
 
 		const _clipPolyX1 = new Float64Array(8), _clipPolyY1 = new Float64Array(8), _clipPolyV1 = new Float64Array(8);
@@ -2044,7 +2054,8 @@
 			const clipLo = visTop - pad, clipHi = visBot + pad;
 			let iStart = 0, iEnd = num - 1;
 			if (hasVis && mesh._monotonicY) {
-				const range = findMonotonicYRange(ys, num, arcScale, oy, mesh._monotonicY, clipLo, clipHi);
+				const dirY = arcScale < 0 ? -mesh._monotonicY : mesh._monotonicY;
+				const range = findMonotonicYRange(ys, num, arcScale, oy, dirY, clipLo, clipHi);
 				if (!range) return;
 				iStart = range[0];
 				iEnd = range[1];
@@ -3065,11 +3076,8 @@
 	function getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2) {
 		if (x1 === x2) return x1;
 
-		// 水平线段与判定线没有唯一交点。
-		const dt = nextPoint.time - point.time;
-		const progress = y1 !== y2
-			? -y1 / (y2 - y1)
-			: (dt !== 0 ? (tick - point.time) / dt : 0);
+		// 对齐官方 LineControl.SetRing / GetEaseWithProgress：水平线段 y1 === y2 时除零回退至 table[0]（仅 easeType 14 为 1，其余为 0）。
+		const progress = y1 !== y2 ? -y1 / (y2 - y1) : 0;
 		return x1 + getEaseValue(point.easeType, progress) * (x2 - x1);
 	}
 
@@ -3555,9 +3563,20 @@
 	const FULLSCREEN_MODE_HISTORY = 'rizplayerWebFullscreen';
 	let fullscreenMode, webFullscreenPlayer = null, webFullscreenBackPending = false, webFullscreenSequence = 0;
 
+	// Steam PC Chart.get_ChartDelay (VA 0x1803D0350)：仅读取 chartDelayMs / 1000；APK 2.8.0 LevelControl.Start 忽略旧版 chart.offset。
+	function getChartDelaySeconds(chart) {
+		const ms = chart?.chartDelayMs;
+		if (ms === undefined || ms === null || ms === '') return 0;
+		const value = Number(ms);
+		return Number.isFinite(value) ? value / 1000 : 0;
+	}
+
 	const WATCH_PREF = 'rizplayer-watch-display';
+	const NATIVE_PRE_ROLL_SECONDS = 3.0;
 	const WATCH_INTRO_REVEAL = 2.5, WATCH_INTRO_SLIDE = 2.5, WATCH_OUTRO = 1.7;
 	const WATCH_INTRO = WATCH_INTRO_REVEAL + WATCH_INTRO_SLIDE;
+	const WATCH_POST_INTRO_PRE_ROLL = Math.max(0, NATIVE_PRE_ROLL_SECONDS - WATCH_INTRO_SLIDE);
+	const watchIntroSceneTime = elapsed => -NATIVE_PRE_ROLL_SECONDS + Math.max(0, Math.min(WATCH_INTRO_SLIDE, (Number(elapsed) || 0) - WATCH_INTRO_REVEAL));
 	const watchOutroAudioGate = duration => Math.fround(Math.fround(duration) - Math.fround(.1));
 	const watchJudgeFloat = new Float32Array(1), watchJudgeBits = new Uint32Array(watchJudgeFloat.buffer);
 	const watchJudgeWindows = { EZ: [.14, .18], HD: [.115, .145], fallback: [.09, .11] };
@@ -5017,7 +5036,11 @@
 			if (this.timeDisplay) {
 				this.timeDisplay.textContent = `${this.formatTime(time)} / ${this.formatTime(this.audioDuration)}`;
 			}
-			if (moved) {
+			if (this._progressScrub && point?.visual?.type === 'intro') {
+				const renderT = watchIntroSceneTime(point.visual.elapsed);
+				this.updateNoteStatesForSeek(renderT);
+				this.render(renderT, undefined, false, true);
+			} else if (moved) {
 				this.updateNoteStatesForSeek(time);
 				this.render(time);
 			}
@@ -5733,7 +5756,11 @@
 			const skip = skipIntro || this._watchSkipIntroOnce;
 			this._watchSkipIntroOnce = false;
 			this._watchIntroStarted = false;
-			if (!skip && this.pauseTime === 0 && this.beginWatchPhase('intro')) return;
+			if (!skip && this.pauseTime <= 0 && this.beginWatchPhase('intro')) return;
+			if (this.pauseTime === 0) {
+				this.pauseTime = -NATIVE_PRE_ROLL_SECONDS;
+				this.updateNoteStatesForSeek(this.pauseTime);
+			}
 			this.start();
 		}
 
@@ -6291,10 +6318,13 @@
 			if (!this.chart.lines) this.chart.lines = [];
 			if (!this.chart.bpmShifts) this.chart.bpmShifts = [];
 
-			// 创建 Canvas 实例并标记单调正流速画布（允许安全前向淘汰已过屏幕底部的静态判定线）
+			// 创建 Canvas 实例（按真实 canvasMoves[k].index 索引，兼容稀疏/乱序 ID）并标记单调正流速画布
+			this._canvasList = [];
 			for (let i = 0; i < this.chart.canvasMoves.length; i++) {
-				const co = new CanvasObject(this, i);
-				const sk = this.chart.canvasMoves[i]?.speedKeyPoints;
+				const move = this.chart.canvasMoves[i];
+				const idx = Number.isInteger(move?.index) && move.index >= 0 ? move.index : i;
+				const co = new CanvasObject(this, idx, move);
+				const sk = co.sK;
 				let mono = true;
 				if (Array.isArray(sk)) {
 					for (let k = 0; k < sk.length; k++) {
@@ -6302,7 +6332,8 @@
 					}
 				}
 				co._monotonicFloor = mono;
-				this.canvasInstances.push(co);
+				this.canvasInstances[idx] = co;
+				this._canvasList.push(co);
 			}
 
 			const { base } = this.parseDiff(this.normalDiffs?.[this.currentDiffIndex]);
@@ -6319,7 +6350,7 @@
 					for (let j = 0; j < lineInfo.notes.length; j++) {
 						const note = lineInfo.notes[j];
 						if (!isPlayableNoteType(note?.type)) continue;
-						const instance = new NoteObject(this, j, note, lineInfo, this.noteInstances.length, holdProfile);
+						const instance = new NoteObject(this, j, note, lineInfo, this.noteInstances.length, holdProfile, line);
 						this.noteInstances.push(instance);
 						if (instance.nativeNoteOwner.moving) this._hasMovingNoteDepth = true;
 					}
@@ -6340,12 +6371,13 @@
 			}
 			this._aliveNotes = this.noteInstances.slice();
 			this._lastNoteCompactTick = 0;
+			const chartDelay = getChartDelaySeconds(this.chart);
 			const audioTimeline = [];
 			for (let i = 0; i < this.noteInstances.length; i++) {
 				const n = this.noteInstances[i];
 				if (!n || !isPlayableNoteType(n.info.type)) continue;
 				audioTimeline.push({
-					timeSec: tickToSeconds(n.info.time, this.chart.bpmShifts, this.chart.bPM),
+					timeSec: tickToSeconds(n.info.time, this.chart.bpmShifts, this.chart.bPM) + chartDelay,
 					tick: n.info.time,
 					type: n.info.type,
 					note: n
@@ -6403,7 +6435,8 @@
 		 */
 		updateNoteStatesForSeek(time) {
 			this._nativeNoteDepthPrevious = null;
-			const tick = secondsToTick(time, this.chart.bpmShifts, this.chart.bPM);
+			const chartTime = time - getChartDelaySeconds(this.chart);
+			const tick = secondsToTick(chartTime, this.chart.bpmShifts, this.chart.bPM);
 
 			// 清理视觉特效
 			this.hitEffects = [];
@@ -6412,23 +6445,25 @@
 			this._lastLineCompactTick = 0;
 			this._aliveNotes = this.noteInstances.slice();
 			this._lastNoteCompactTick = 0;
-			// 更新各音符的命中状态，同时丢弃之前一轮的动态 Hold 深度。
+			// 更新各音符的命中状态，同时丢弃之前一轮的动态 Hold 深度与单向激活锁存。
 			for (const note of this.noteInstances) {
 				note.nativeHoldLocalDepth = null;
-				if (tick >= note.info.time) {
+				if (tick > note.info.time) {
 					// 音符应已命中
 					note.isHit = true;
 					note.isAudioHit = true;
 					note.isPlayHit = true;
+					note._nativeActivated = note.info.type === 2;
 
 					// 长按音符另行检查尾部是否也已命中
-					if (note.info.type === 2) note.isTailHit = note.isHoldTailDue(tick, time);
+					if (note.info.type === 2) note.isTailHit = note.isHoldTailDue(tick, chartTime);
 				} else {
 					// 音符尚未命中
 					note.isHit = false;
 					note.isAudioHit = false;
 					note.isPlayHit = false;
 					note.isTailHit = false;
+					note._nativeActivated = false;
 				}
 			}
 		}
@@ -6450,32 +6485,59 @@
 				this.masterGainNode.connect(this.audioContext.destination);
 			}
 
+			this._preRollActive = false;
 			// 创建音频源
 			if (this.useHtml5Audio && this.html5Audio) {
 				// HTML5 Audio 模式。新元素也沿用本播放器已有的试听音量。
 				try { this.html5Audio.volume = this.masterVolume; } catch (_) {}
-				this.html5Audio.currentTime = this.pauseTime;
 				this.html5Audio.playbackRate = this.playbackRate;
 				const element = this.html5Audio;
-				element.play().catch(() => {
-					if (this._watchIntroStarted && this._watchPlaybackTicket === ticket && this.html5Audio === element) {
-						this._watchSkipIntroOnce = true;
-						this.stop();
-					}
-				});
 				element.onended = () => {
 					if (this.html5Audio === element && element.ended) this.completePreviewAudio(ticket);
 				};
 				this.html5Audio.onwaiting = () => {
-					if (this.html5Audio === element && this.isPlaying && !this.isPaused) this._enterBuffering();
+					if (this.html5Audio === element && !this._preRollActive && this.isPlaying && !this.isPaused) this._enterBuffering();
 				};
 				this.html5Audio.onplaying = () => {
 					if (this.html5Audio === element && this.isPlaying && !this.isPaused) this._exitBuffering();
 				};
+				if (this.pauseTime < 0) {
+					this._preRollActive = true;
+					this._preRollWallStart = performance.now();
+					this._preRollStartSongTime = this.pauseTime;
+					element.pause();
+					element.currentTime = 0;
+					// 在用户交互手势内静音解锁 HTML5 音频播放权限，确保前滚结束自动起播。
+					const wasMuted = element.muted;
+					element.muted = true;
+					try {
+						Promise.resolve(element.play()).then(() => {
+							if (this._watchPlaybackTicket === ticket && this._preRollActive && this.html5Audio === element) {
+								element.pause();
+								element.currentTime = 0;
+								element.muted = wasMuted;
+							} else if (this.html5Audio === element) {
+								element.muted = wasMuted;
+							}
+						}, () => {
+							if (this.html5Audio === element) element.muted = wasMuted;
+						});
+					} catch (_) {
+						element.muted = wasMuted;
+					}
+				} else {
+					element.currentTime = this.pauseTime;
+					element.play().catch(() => {
+						if (this._watchIntroStarted && this._watchPlaybackTicket === ticket && this.html5Audio === element) {
+							this._watchSkipIntroOnce = true;
+							this.stop();
+						}
+					});
+				}
 
 				this.audioStartTimestamp = performance.now() / 1000 - this.pauseTime;
 			} else if (this.audioBuffer) {
-				// Web Audio API 低延迟模式
+				// Web Audio API 低延迟模式（对齐官方 ProgressControl.ResumeScheduled：负时间前滚精确排程音频起播）
 				if (this.audioContext.state === 'suspended' || this.audioContext.state === 'interrupted') {
 					this.audioContext.resume().catch(() => {});
 				}
@@ -6484,7 +6546,8 @@
 				this.audioSource.playbackRate.value = this.playbackRate;
 				this.audioSource.connect(this.previewMusicOutput());
 				const nowCtx = this.audioContext.currentTime;
-				this.audioSource.start(nowCtx, this.pauseTime);
+				const preRoll = Math.max(0, -this.pauseTime);
+				this.audioSource.start(nowCtx + preRoll / this.playbackRate, Math.max(0, this.pauseTime));
 
 				this.bindBufferEnd(this.audioSource);
 
@@ -6704,13 +6767,14 @@
 		}
 
 		advancePreviewJudgements(time) {
-			const tick = secondsToTick(time, this.chart.bpmShifts, this.chart.bPM);
+			const chartTime = time - getChartDelaySeconds(this.chart);
+			const tick = secondsToTick(chartTime, this.chart.bpmShifts, this.chart.bPM);
 			const due = this._previewDueNotes ||= [];
 			const notesList = this._aliveNotes || this.noteInstances;
 			for (let ni = 0; ni < notesList.length; ni++) {
 				const note = notesList[ni];
-				if ((!note.isHit && !note.isPlayHit && tick >= note.info.time) ||
-					(note.info.type === 2 && !note.isTailHit && note.isHoldTailDue(tick, time))) {
+				if ((!note.isHit && !note.isPlayHit && tick > note.info.time) ||
+					(note.info.type === 2 && !note.isTailHit && note.isHoldTailDue(tick, chartTime))) {
 					due.push(note);
 				}
 			}
@@ -6729,11 +6793,14 @@
 				const frameTime = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 				const scale = depthScale ?? this.getCameraScale(tick);
 				const camX = this.getCameraMoveX(tick);
-				for (const field of this.canvasInstances) field.update(tick, frameTime, scale, camX);
+				const canvasList = this._canvasList || this.canvasInstances;
+				for (const field of canvasList) {
+					if (field) field.update(tick, frameTime, scale, camX);
+				}
 				for (const note of due) {
-					const headScale = note.info.type === 2 ? note.getHoldHeadScale(tick, time) : 1;
+					const headScale = note.info.type === 2 ? note.getHoldHeadScale(tick, chartTime) : 1;
 					note.rememberNativeHoldDepth(tick, depthScene, previousDepth, headScale);
-					note.prepare(tick, scale, headScale, false, time);
+					note.prepare(tick, scale, headScale, false, chartTime);
 				}
 			} finally {
 				due.length = 0;
@@ -6762,28 +6829,54 @@
 
 			let currentTime;
 			if (this.useHtml5Audio && this.html5Audio) {
-				const mediaTime = this.getSmoothedHtml5Time(timestamp);
-				const outLat = this.getAudioOutputLatencySeconds();
-				this.pumpPreviewAudioHits(mediaTime, true, outLat);
-				currentTime = Math.max(0, mediaTime - outLat * this.playbackRate);
-
-				// 前方缓冲不足 2 秒时，暂停并等待缓冲。
-				const buf = this.html5Audio.buffered;
-				if (buf.length > 0 && currentTime < this.audioDuration - 2) {
-					let bufferedAhead = 0;
-					for (let i = 0; i < buf.length; i++) {
-						if (buf.start(i) <= currentTime && buf.end(i) > currentTime) {
-							bufferedAhead = buf.end(i) - currentTime;
-							break;
-						}
+				if (this._preRollActive) {
+					const wallNow = performance.now();
+					const preTime = this._preRollStartSongTime + Math.max(0, (wallNow - this._preRollWallStart) / 1000) * this.playbackRate;
+					const outLat = this.getAudioOutputLatencySeconds();
+					if (preTime < 0) {
+						this.pumpPreviewAudioHits(preTime, true, outLat);
+						currentTime = Math.max(this._preRollStartSongTime, preTime - outLat * this.playbackRate);
+					} else {
+						this._preRollActive = false;
+						this._html5SmoothTime = null;
+						const element = this.html5Audio;
+						const ticket = this._watchPlaybackTicket;
+						element.muted = false;
+						element.currentTime = 0;
+						element.play().catch(() => {
+							if (this._watchIntroStarted && this._watchPlaybackTicket === ticket && this.html5Audio === element) {
+								this._watchSkipIntroOnce = true;
+								this.stop();
+							}
+						});
+						const mediaTime = this.getSmoothedHtml5Time(timestamp);
+						this.pumpPreviewAudioHits(mediaTime, true, outLat);
+						currentTime = Math.max(0, mediaTime - outLat * this.playbackRate);
 					}
-					if (bufferedAhead < 0.5) {
-						this._enterBuffering();
-						this.html5Audio.pause();
-						this._waitForBuffer();
-						this.resetPreviewFrameClock();
-						this.animationId = requestAnimationFrame(now => this.loop(now));
-						return;
+				} else {
+					const mediaTime = this.getSmoothedHtml5Time(timestamp);
+					const outLat = this.getAudioOutputLatencySeconds();
+					this.pumpPreviewAudioHits(mediaTime, true, outLat);
+					currentTime = Math.max(0, mediaTime - outLat * this.playbackRate);
+
+					// 前方缓冲不足 2 秒时，暂停并等待缓冲。
+					const buf = this.html5Audio.buffered;
+					if (buf.length > 0 && currentTime < this.audioDuration - 2) {
+						let bufferedAhead = 0;
+						for (let i = 0; i < buf.length; i++) {
+							if (buf.start(i) <= currentTime && buf.end(i) > currentTime) {
+								bufferedAhead = buf.end(i) - currentTime;
+								break;
+							}
+						}
+						if (bufferedAhead < 0.5) {
+							this._enterBuffering();
+							this.html5Audio.pause();
+							this._waitForBuffer();
+							this.resetPreviewFrameClock();
+							this.animationId = requestAnimationFrame(now => this.loop(now));
+							return;
+						}
 					}
 				}
 			} else {
@@ -6829,8 +6922,10 @@
 
 			this.render(currentTime, this.exportMode ? undefined : delta);
 			if (this._watchHud || this.watchOption('hud')) {
-				const revealTime = Math.max(0, Number(currentTime) || 0) + (this.watchOption('intro') ? WATCH_HUD_REVEAL_LEAD : 0);
-				if (!this._watchHud || !this._watchLayoutCache || revealTime < WATCH_HUD_REVEAL_DURATION + 0.05 || this._watchHudNeedsPaint) {
+				const revealClock = this.watchOption('intro')
+					? Math.max(0, (Number(currentTime) || 0) + WATCH_POST_INTRO_PRE_ROLL) + WATCH_HUD_REVEAL_LEAD
+					: Math.max(0, (Number(currentTime) || 0) + NATIVE_PRE_ROLL_SECONDS);
+				if (!this._watchHud || !this._watchLayoutCache || revealClock < WATCH_HUD_REVEAL_DURATION + 0.05 || this._watchHudNeedsPaint) {
 					this._watchHudNeedsPaint = false;
 					this.paintWatchDisplay();
 				}
@@ -6902,7 +6997,8 @@
 
 			const cvs = this.canvas;
 			const ctx = this.ctx;
-			const tick = secondsToTick(time, this.chart.bpmShifts, this.chart.bPM);
+			const chartTime = time - getChartDelaySeconds(this.chart);
+			const tick = secondsToTick(chartTime, this.chart.bpmShifts, this.chart.bPM);
 			const frameTimeSeconds = tickToSeconds(tick, this.chart.bpmShifts, this.chart.bPM);
 			const frameScale = this.getCameraScale(tick);
 			this._cameraScaleSteady = this._prevRenderScale === frameScale;
@@ -6920,18 +7016,39 @@
 				const bgBase = bgState.transition
 					? this._getThemeColorByIndex(bgState.transition.outsideThemeIndex, 0)
 					: this._getThemeColorByIndex(bgState.activeThemeIndex, 0);
-				glr.beginFrame(outW, outH, bgBase);
 				const scaleR = this.pcMode ? (outH / cvs.height) : 1;
 				const gameW = this.pcMode ? (cvs.width * scaleR) : outW;
 				const gameX = this.pcMode ? ((outW - gameW) / 2) : 0;
 				const trans = bgState.transition ? this.getTransitionInfo(tick) : null;
-				if (trans) {
-					glr.setMaskCircle(outW / 2, (trans.type === 'entering' ? outH : 0), trans.circleR * scaleR);
-					const bgIn = this._getThemeColorByIndex(bgState.transition.insideThemeIndex, 0);
-					if ((bgIn.r !== bgBase.r || bgIn.g !== bgBase.g || bgIn.b !== bgBase.b || bgIn.a !== bgBase.a) && trans.circleR > 0.01) {
-						glr.setMaskMode(trans.circleR >= trans.maxRadius - 0.01 ? 0 : 1);
-						glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgIn, 1));
+				const bgIn = trans ? this._getThemeColorByIndex(bgState.transition.insideThemeIndex, 0) : null;
+				const bgBaseAlpha = bgBase?.a ?? 255;
+				const bgInAlpha = bgIn ? (bgIn.a ?? 255) : 255;
+				if (bgBaseAlpha < 255 || (trans && bgInAlpha < 255)) {
+					// 半透明主题背景严格对齐官方 VisibleOutsideMask / VisibleInsideMask 互斥绘制。
+					glr.beginFrame(outW, outH, { r: 0, g: 0, b: 0, a: 255 });
+					if (trans) {
+						glr.setMaskCircle(outW / 2, (trans.type === 'entering' ? outH : 0), trans.circleR * scaleR);
+						if (trans.circleR < trans.maxRadius - 0.01 && bgBaseAlpha > 0) {
+							glr.setMaskMode(trans.circleR <= 0.01 ? 0 : -1);
+							glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgBase, 1));
+						}
+						if (trans.circleR > 0.01 && bgInAlpha > 0) {
+							glr.setMaskMode(trans.circleR >= trans.maxRadius - 0.01 ? 0 : 1);
+							glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgIn, 1));
+						}
 						glr.setMaskMode(0);
+					} else if (bgBaseAlpha > 0) {
+						glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgBase, 1));
+					}
+				} else {
+					glr.beginFrame(outW, outH, bgBase);
+					if (trans) {
+						glr.setMaskCircle(outW / 2, (trans.type === 'entering' ? outH : 0), trans.circleR * scaleR);
+						if ((bgIn.r !== bgBase.r || bgIn.g !== bgBase.g || bgIn.b !== bgBase.b || bgIn.a !== bgBase.a) && trans.circleR > 0.01) {
+							glr.setMaskMode(trans.circleR >= trans.maxRadius - 0.01 ? 0 : 1);
+							glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgIn, 1));
+							glr.setMaskMode(0);
+						}
 					}
 				}
 				const scX = Math.round(gameX), scW = Math.max(1, Math.round(gameX + gameW) - scX);
@@ -6956,7 +7073,9 @@
 			const windowValid = Number.isFinite(windowSpeed) && windowSpeed > 0;
 			const windowAhead = windowValid ? nativeF32(8 / windowSpeed) : NaN;
 			const windowBehind = windowValid ? nativeF32(3 / windowSpeed) : NaN;
-			for (const canvasObj of this.canvasInstances) {
+			const canvasList = this._canvasList || this.canvasInstances;
+			for (const canvasObj of canvasList) {
+				if (!canvasObj) continue;
 				canvasObj.update(tick, frameTimeSeconds, frameScale, frameCamX);
 				const floor = windowValid ? canvasObj.nativeJudgedLineFloorAt(tick) : NaN;
 				canvasObj.nativeJudgedLineFloor = floor;
@@ -7014,9 +7133,10 @@
 						? fMin > c0.judgedLineMaxFloor
 						: (fMin > c0.judgedLineMaxFloor && fMax > cN.judgedLineMaxFloor);
 					const pastRing = tick > lineObj.ringMaxTick && fFrameTick > lineObj.fRingMaxTick;
-					if ((belowMin || aboveMax) &&
-						(pastRing || (tick < lineObj.ringMinTick && fFrameTick < lineObj.fRingMinTick))) {
+					if (belowMin || aboveMax) {
 						lineObj._hasVisibleRing = false;
+						lineObj._ringGroupActive = false;
+						lineObj._nativeOuterVisible = false;
 						lineObj.lastAlpha = lineObj.nowAlpha;
 						lineObj.activeSegmentCount = 0;
 						if (canCompactLines && singleCanvas && belowMin && pastRing && c0._monotonicFloor && tick > lineObj._fastEndTick) {
@@ -7034,7 +7154,7 @@
 
 			// Only TopSideBack participates in the two world-depth cuts.
 			this.drawNativeNoteLayer(tick, frameScale, lineFrame.sceneScale,
-				previewFrameDelta !== undefined && !this.exportMode, time, lineFrame, suppressJudgement);
+				previewFrameDelta !== undefined && !this.exportMode, chartTime, lineFrame, suppressJudgement);
 
 			// 第 5 场景中，上遮罩和前下遮罩先于判定环绘制。
 			// 边缘贴图按各自的前景顺序绘制。
@@ -7046,7 +7166,7 @@
 
 			// 第 6 层：在遮罩之后绘制打击特效 (PC 模式稍后画在主画布上)
 			if (!this.pcMode) {
-				this.drawHitEffects(time, tick);
+				this.drawHitEffects(chartTime, tick);
 			}
 
 			// 导出可以在画面效果处理后再绘制未翻转的曲目信息。
@@ -7057,7 +7177,7 @@
 					glr.setScissor(false);
 					glr.setMaskMode(0);
 					this.drawPCSideParticles(time, tick, mainCanvas.width, mainCanvas.height);
-					this.drawHitEffects(time, tick);
+					this.drawHitEffects(chartTime, tick);
 					this.canvas = mainCanvas;
 					this.ctx = mainCtx;
 				}
@@ -7080,7 +7200,7 @@
 			} else if (this.pcMode && mainCanvas) {
 				this.canvas = mainCanvas;
 				this.ctx = mainCtx;
-				this._compositePC(tick, time, deferExportWatermark);
+				this._compositePC(tick, chartTime, deferExportWatermark, time);
 			}
 			if (!this.exportMode && this._songProgressTicks != null) this.updateSongProgressTheme(tick);
 			if (!this.exportMode && this._watchHud && !this._watchPhase && this.watchOption('hud')) {
@@ -7101,7 +7221,8 @@
 			const region = state.transition ? this.getTransitionInfo(tick) : null;
 			const outside = !!region && region.circleR < region.maxRadius - .01;
 			const inside = !!region && region.circleR > .01;
-			const single = !region && state.activeChallengeIndex >= 0 ? NOTE_TAP_IN : NOTE_TAP_OUT;
+			const rearEvent = !region ? this.rearMaskEventAt(tick) : null;
+			const single = !region && rearEvent?.entering ? NOTE_TAP_IN : NOTE_TAP_OUT;
 			const materials = this._nativeNoteMaterials ||= {};
 			materials.region = outside && inside ? region : null;
 			materials.outside = this._getThemeColorByIndex(state.transition?.outsideThemeIndex ?? state.activeThemeIndex, 1);
@@ -7126,6 +7247,10 @@
 			else if (this._lastNoteCompactTick && tick < this._lastNoteCompactTick) {
 				this._aliveNotes = this.noteInstances.slice();
 				this._lastNoteCompactTick = tick;
+				for (let ni = 0; ni < this.noteInstances.length; ni++) {
+					const n = this.noteInstances[ni];
+					n._nativeActivated = n.info.type === 2 && tick > n.info.time;
+				}
 			}
 			const noteFrame = this._noteFrameGeom ||= {};
 			noteFrame.cvs = this.canvas;
@@ -7217,23 +7342,61 @@
 		}
 
 		rearMaskEventAt(tick) {
-			// Outside is the default. Returning to an underlying palette is still
-			// an exit, so its settled physical mask is zero, not the active palette.
+			// 对齐官方 ChallengeTimeControl.Update + <ChangeTheme>d__13.MoveNext：
+			// 1. 同一边界先按谱面顺序压栈所有 start <= t 的挑战区间（允许 start === end）；
+			// 2. 栈顶变化时，若未过期则以当前活跃项 prev 为外侧进入新主题，若已过期则产生 1 帧进入→退出收缩脉冲；
+			// 3. 栈顶到期时弹出并连带清理所有 below.end <= popped.end 的被埋区间，露出新栈顶 next。
 			if (!this._rearMaskTimeline || this._rearMaskTimeline.chart !== this.chart) {
-				const challenges = this.chart?.challengeTimes || [], boundaries = new Set();
-				for (const c of challenges) {
-					const start = Number(c.start), end = Number(c.end);
-					if (!Number.isFinite(start) || !Number.isFinite(end) || !(end > start)) continue;
-					boundaries.add(start); boundaries.add(end);
+				const challenges = this.chart?.challengeTimes || [];
+				const entries = [];
+				const boundarySet = new Set();
+				let effectiveStart = -Infinity;
+				for (let i = 0; i < challenges.length; i++) {
+					const c = challenges[i];
+					const start = Number(c?.start), end = Number(c?.end);
+					if (!Number.isFinite(start) || !Number.isFinite(end) || !(end >= start)) continue;
+					// 官方 Update 用单调游标 nowIndex 按数组顺序压栈；遇乱序 start 时随前序项同时入栈。
+					const pushAt = Math.max(effectiveStart, start);
+					effectiveStart = pushAt;
+					entries.push({ idx: i, start, end, pushAt });
+					boundarySet.add(pushAt);
+					boundarySet.add(end);
 				}
-				let before = -1;
+				const sortedBoundaries = Array.from(boundarySet).sort((a, b) => a - b);
+				const stack = [];
 				const events = [];
-				for (const t of Array.from(boundaries).sort((a, b) => a - b)) {
-					const next = this._findTopChallengeIndexAt(t);
-					if (next === before) continue; // buried start/end cannot replace the live mask
-					const entering = next >= 0 && Number(challenges[next].start) === t;
-					events.push({ tick: t, entering, index: entering ? next : before, next });
-					before = next;
+				let pushCursor = 0;
+				let now = -1;
+				for (const t of sortedBoundaries) {
+					while (pushCursor < entries.length && entries[pushCursor].pushAt <= t) {
+						stack.push(entries[pushCursor++]);
+					}
+					if (stack.length > 0) {
+						const top = stack[stack.length - 1];
+						if (top.idx !== now) {
+							if (top.end > t) {
+								events.push({ tick: t, entering: true, index: top.idx, prev: now, next: top.idx });
+								now = top.idx;
+							} else {
+								// start === end 或乱序压入即过期：官方首帧置 now=top 后下一帧即触发退出收缩脉冲。
+								const popped = stack.pop();
+								while (stack.length > 0 && (popped.end >= stack[stack.length - 1].end || stack[stack.length - 1].end <= t)) {
+									stack.pop();
+								}
+								const next = stack.length > 0 ? stack[stack.length - 1].idx : -1;
+								events.push({ tick: t, entering: false, index: popped.idx, prev: popped.idx, next });
+								now = next;
+							}
+						} else if (top.end <= t) {
+							const popped = stack.pop();
+							while (stack.length > 0 && (popped.end >= stack[stack.length - 1].end || stack[stack.length - 1].end <= t)) {
+								stack.pop();
+							}
+							const next = stack.length > 0 ? stack[stack.length - 1].idx : -1;
+							events.push({ tick: t, entering: false, index: popped.idx, prev: popped.idx, next });
+							now = next;
+						}
+					}
 				}
 				this._rearMaskTimeline = { chart: this.chart, events };
 			}
@@ -7353,7 +7516,7 @@
 			}
 		}
 
-		_compositePC(tick, time, deferExportWatermark = false) {
+		_compositePC(tick, time, deferExportWatermark = false, particleTime = time) {
 			const ctx = this.ctx;
 			const cvs = this.canvas;
 			const gc = this.gameCanvas;
@@ -7377,7 +7540,7 @@
 			ctx.drawImage(gc, gameX, 0, gameW, cvs.height);
 
 			// 2.5 Steam 25977441 Level6-ParticlePlayer (LoopPartical Left/Right): 在侧栏绘制环境散景圆粒子
-			this.drawPCSideParticles(time, tick, cvs.width, cvs.height);
+			this.drawPCSideParticles(particleTime, tick, cvs.width, cvs.height);
 
 			// 3. 在主画布绘制打击特效，使其可以延伸到两侧
 			// 临时将 this.canvas 指向谱面画布，让特效按谱面尺寸缩放，
@@ -7420,7 +7583,7 @@
 			const leftX0 = outW / 2 - 8.0 * gmScale * wuPx;
 			const rightX0 = outW / 2 + 8.0 * gmScale * wuPx;
 			const originY = outH * 0.5 + 2.84 * gmScale * wuPx;
-			const t = Math.max(0, Number(time) || 0);
+			const t = Math.max(0, (Number(time) || 0) + NATIVE_PRE_ROLL_SECONDS);
 			const glr = this._activeGl;
 			const ctx = glr ? null : this.ctx;
 			if (!glr && !ctx) return;
@@ -7653,7 +7816,8 @@
 			const activeThemeIndex = this._getChallengeThemeIndex(activeChallengeIndex);
 			let transition = null;
 			if (event) {
-				const transTime = Number(this.chart.challengeTimes[event.index].transTime);
+				const rawTransTime = this.chart.challengeTimes[event.index]?.transTime;
+				const transTime = (rawTransTime === undefined || rawTransTime === null) ? 0.5 : Number(rawTransTime);
 				if (Number.isFinite(transTime) && transTime > 0) {
 					const { bpmShifts, bPM } = this.chart;
 					const elapsed = tickToSeconds(tick, bpmShifts, bPM) -
@@ -7664,7 +7828,7 @@
 							eventTime: event.tick,
 							challengeIndex: event.index,
 							transTime,
-							progress: Math.min(1, elapsed / transTime)
+							progress: Math.min(1, Math.max(0, elapsed / transTime))
 						};
 					}
 				}
@@ -7672,11 +7836,7 @@
 
 			if (transition) {
 				const challengeThemeIndex = this._getChallengeThemeIndex(transition.challengeIndex);
-				const underlyingChallengeIndex = this._findTopChallengeIndexAt(
-					transition.eventTime,
-					transition.challengeIndex,
-					transition.type === 'entering' ? transition.challengeIndex : -1
-				);
+				const underlyingChallengeIndex = event.entering ? event.prev : event.next;
 				const underlyingThemeIndex = this._getChallengeThemeIndex(underlyingChallengeIndex);
 				// 进入和退出都使用 InLevel.GetEase 的 2 号缓动。
 				const easedForward = getEaseValue(2, transition.progress);
@@ -8377,7 +8537,12 @@
 				this.cancelPreviewHitSounds();
 				this._exitBuffering();
 				if (this.useHtml5Audio && this.html5Audio) {
-					this.pauseTime = this.html5Audio.currentTime;
+					if (this._preRollActive) {
+						this.pauseTime = Math.min(0, this._preRollStartSongTime + Math.max(0, (performance.now() - this._preRollWallStart) / 1000) * this.playbackRate);
+						this._preRollActive = false;
+					} else {
+						this.pauseTime = this.html5Audio.currentTime;
+					}
 					this.html5Audio.pause();
 				} else {
 					this.pauseTime = Math.max(this.pauseTime, this.pauseTime + Math.max(0, this.audioContext.currentTime - this._startCtxTime - this.getAudioOutputLatencySeconds()) * this.playbackRate);
@@ -8397,8 +8562,9 @@
 		}
 
 		formatTime(seconds) {
-			const mins = Math.floor(seconds / 60);
-			const secs = Math.floor(seconds % 60);
+			const safe = Math.max(0, Number(seconds) || 0);
+			const mins = Math.floor(safe / 60);
+			const secs = Math.floor(safe % 60);
 			return `${mins}:${secs.toString().padStart(2, '0')}`;
 		}
 
@@ -8430,6 +8596,7 @@
 			}
 
 			// 重置状态
+			this._preRollActive = false;
 			this.isPlaying = false;
 			this.isPaused = false;
 			this.pauseTime = 0;
@@ -8442,12 +8609,15 @@
 			// 保持遮盖层隐藏，从头播放
 			this.overlay.classList.add('hidden');
 			if (!skipWatchIntro && this.beginWatchPhase('intro', { showControls: true })) return;
+			this.pauseTime = -NATIVE_PRE_ROLL_SECONDS;
+			this.updateNoteStatesForSeek(this.pauseTime);
 			this.start({ preserveControls: skipWatchIntro });
 		}
 
 		seekTo(time) {
 			if (!this.chart || this._progressScrub) return;
 			this._watchHudNeedsPaint = true;
+			this._preRollActive = false;
 			this.resetPreviewFrameClock();
 
 			// 把时间限制在有效范围内
@@ -8531,6 +8701,7 @@
 			this._watchOutroNoteEnds = null;
 			this._nativeNoteDepthPrevious = null;
 			this.canvasInstances = [];
+			this._canvasList = [];
 			this.lineInstances = [];
 			this.judgedLineDepthPlan = [];
 			this.noteInstances = [];
@@ -8577,6 +8748,7 @@
 
 		stop(reachedEnd = false, preserveWatchControls = false) {
 			this._pendingPreviewPreparation?.abort();
+			this._preRollActive = false;
 			this.cancelWatchPhase();
 			this.cancelPreviewHitSounds();
 			this._audioHitCursor = 0;
@@ -9227,8 +9399,11 @@
 			const displayMeta = { ...meta, coverUrl: cover?.state === 'ready' ? cover.url : '',
 				designer: meta?.chartDesigners?.[watchChartCreditKey(this.normalDiffs[this.currentDiffIndex])] };
 			const accent = this.chart?.themes?.length ? this.getStaticSongThemeColor() : undefined;
+			const introTick = phase?.type === 'intro' && this.chart
+				? secondsToTick(watchIntroSceneTime(phase.elapsed) - getChartDelaySeconds(this.chart), this.chart.bpmShifts, this.chart.bPM)
+				: this.currentTick;
 			const hudAccent = this.chart?.themes?.length
-				? this.getDynamicUiThemeColor(phase?.type === 'intro' ? 0 : this.currentTick)
+				? this.getDynamicUiThemeColor(introTick)
 				: undefined;
 			this._lastLiveWatchHudColor = hudAccent;
 			if (showHud) {
@@ -9248,7 +9423,9 @@
 				const songTime = this._progressScrub?.time ?? (this.isPaused ? this.pauseTime : this.getCurrentTime());
 				const revealTime = phase?.type === 'intro' ? phase.elapsed - revealStart :
 					phase?.type === 'outro' ? WATCH_HUD_REVEAL_DURATION :
-					Math.max(0, Number(songTime) || 0) + (this.watchOption('intro') ? WATCH_HUD_REVEAL_LEAD : 0);
+					this.watchOption('intro')
+						? Math.max(0, (Number(songTime) || 0) + WATCH_POST_INTRO_PRE_ROLL) + WATCH_HUD_REVEAL_LEAD
+						: Math.max(0, (Number(songTime) || 0) + NATIVE_PRE_ROLL_SECONDS);
 				this._watchHud.paint(true, revealTime, { ...meta, hudColor: hudAccent }, geometry);
 			} else {
 				this._watchHud?.paint(false);
@@ -9285,15 +9462,16 @@
 				element.onended = element.onwaiting = element.onplaying = null;
 				if (!keepTailAudio) element.pause();
 			}
-			const time = type === 'intro' ? 0 : this.audioDuration;
+			const limit = type === 'intro' ? WATCH_INTRO : WATCH_OUTRO;
+			const initElapsed = Math.max(0, Math.min(limit, options.elapsed || 0));
+			const time = type === 'intro' ? watchIntroSceneTime(initElapsed) : this.audioDuration;
 			this.pauseTime = time;
 			this.getWatchMetadata(true);
 			const artwork = this._watchCoverEntry;
-			const limit = type === 'intro' ? WATCH_INTRO : WATCH_OUTRO;
 			const phase = this._watchPhase = { type, chart: this.chart,
 				naturalEnd: type === 'outro' && options.naturalEnd === true,
 				nativeOutro, sceneTime: nativeOutro ? options.sceneTime : time,
-				elapsed: Math.max(0, Math.min(limit, options.elapsed || 0)), last: null, raf: null,
+				elapsed: initElapsed, last: null, raf: null,
 				coverWaitUntil: !options.paused && options.primeAudio !== false && type === 'intro' && artwork?.state === 'pending' ?
 					performance.now() + 240 : 0 };
 			this.hideSongProgress();
@@ -9368,8 +9546,15 @@
 				if (phase.nativeOutro) {
 					this.applyWatchOutroAudioGain(phase.elapsed);
 					this.render(phase.sceneTime, undefined, false, true);
+				} else if (phase.type === 'intro') {
+					const nextSceneTime = watchIntroSceneTime(phase.elapsed);
+					if (nextSceneTime !== phase.sceneTime) {
+						phase.sceneTime = nextSceneTime;
+						this.pauseTime = nextSceneTime;
+						this.render(nextSceneTime, undefined, false, false);
+					}
 				}
-				this.updateWatchPlaybackProgress(time, true);
+				this.updateWatchPlaybackProgress(Math.max(0, phase.sceneTime), true);
 				this.paintWatchDisplay();
 				if (phase.elapsed >= limit && !this.isPaused) this.finishWatchPhase(phase);
 				else if (!this.isPaused) phase.raf = requestAnimationFrame(frame);
@@ -9459,11 +9644,14 @@
 				this.stop(true, true);
 				return;
 			}
-			this.pauseTime = 0;
-			this.initRenderObjects();
+			const handoffTime = watchIntroSceneTime(WATCH_INTRO);
+			this.pauseTime = handoffTime;
 			this._watchIntroStarted = true;
 			if (!paused) this.start({ preserveControls: true });
-			else this.updateWatchPlaybackProgress(0, true);
+			else {
+				this.updateWatchPlaybackProgress(0, true);
+				this.render(handoffTime, undefined, false, true);
+			}
 		}
 
 		handleWatchNaturalEnd(sceneTime = this.audioDuration) {
@@ -10620,9 +10808,11 @@
 			const effectiveTime = phase?.type === 'intro' ? 0 : (phase?.type === 'outro' ? this.audioDuration : time);
 			const entryClock = phase?.type === 'intro'
 				? phase.elapsed - introRevealStart
-				: (this._progressScrub || (this.isPaused && !(effectiveTime > 0)))
+				: (this._progressScrub || (this.isPaused && !(effectiveTime > 0) && effectiveTime >= 0))
 					? 1
-					: Math.max(0, effectiveTime) + (this.watchOption('intro') ? WATCH_HUD_REVEAL_LEAD : 0);
+					: this.watchOption('intro')
+						? Math.max(0, effectiveTime + WATCH_POST_INTRO_PRE_ROLL) + WATCH_HUD_REVEAL_LEAD
+						: Math.max(0, effectiveTime + NATIVE_PRE_ROLL_SECONDS);
 			const outroElapsed = phase?.type === 'outro' ? phase.elapsed : null;
 			this._songProgressEntryClock = entryClock;
 			this._songProgressOutroElapsed = outroElapsed;
@@ -10641,7 +10831,7 @@
 				track.setAttribute('aria-valuenow', String(percent));
 			}
 			if (initial) {
-				const tickAt = phase?.type === 'intro' ? 0 : (Number.isFinite(this.currentTick) ? this.currentTick : 0);
+				const tickAt = Number.isFinite(this.currentTick) ? this.currentTick : (phase?.type === 'intro' ? -1 : 0);
 				this.updateSongProgressTheme(tickAt);
 				track.style.display = 'block';
 				this.layoutSongProgress();
@@ -10687,8 +10877,9 @@
 					shortHoldThreshold = Math.max(shortHoldThreshold, watchShortHoldThreshold(chart, profile, note.time, tail));
 				}
 			}
-			const shortHoldEnd = Number.isFinite(shortHoldThreshold) ? firstWatchTimePastJudgeThreshold(shortHoldThreshold) : -Infinity;
-			const authoredEnd = Number.isFinite(lastTick) ? tickToSeconds(lastTick, chart.bpmShifts, chart.bPM) : 0;
+			const chartDelay = getChartDelaySeconds(chart);
+			const shortHoldEnd = Number.isFinite(shortHoldThreshold) ? firstWatchTimePastJudgeThreshold(shortHoldThreshold) + chartDelay : -Infinity;
+			const authoredEnd = Number.isFinite(lastTick) ? tickToSeconds(lastTick, chart.bpmShifts, chart.bPM) + chartDelay : 0;
 			return this._watchOutroNoteEnds = { chart, lines: chart?.lines, base, shortHoldEnd, notesEnd: Math.max(authoredEnd, shortHoldEnd) };
 		}
 
@@ -10697,7 +10888,13 @@
 		}
 
 		getExportWatchDurations() {
-			return { intro: WATCH_INTRO, outro: WATCH_OUTRO };
+			return {
+				intro: WATCH_INTRO,
+				outro: WATCH_OUTRO,
+				preRoll: NATIVE_PRE_ROLL_SECONDS,
+				introReveal: WATCH_INTRO_REVEAL,
+				introSlide: WATCH_INTRO_SLIDE
+			};
 		}
 
 		async createExportWatchPainter(ctx, width, height, options = {}) {
@@ -10772,7 +10969,9 @@
 			return (fraction, songTime, outroElapsed = null, introElapsed = null) => {
 				const entryClock = Number.isFinite(introElapsed)
 					? Math.max(0, introElapsed - (WATCH_INTRO - WATCH_HUD_REVEAL_LEAD))
-					: (Number.isFinite(songTime) ? Math.max(0, songTime) : 0) + (hasIntro ? WATCH_HUD_REVEAL_LEAD : 0);
+					: hasIntro
+						? Math.max(0, (Number.isFinite(songTime) ? songTime : 0) + WATCH_POST_INTRO_PRE_ROLL) + WATCH_HUD_REVEAL_LEAD
+						: Math.max(0, (Number.isFinite(songTime) ? songTime : 0) + NATIVE_PRE_ROLL_SECONDS);
 				const { alpha, offset } = songProgressEntry(entryClock, false, outroElapsed);
 				if (alpha <= 0) return;
 				const progress = Math.max(0, Math.min(1, fraction));
@@ -11521,9 +11720,12 @@
 
 		getCurrentTime() {
 			if (this._progressScrub) return this._progressScrub.time;
-			if (this._watchPhase) return this._watchPhase.type === 'intro' ? 0 : this.audioDuration;
+			if (this._watchPhase) return this._watchPhase.type === 'intro' ? (this._watchPhase.sceneTime ?? -NATIVE_PRE_ROLL_SECONDS) : this.audioDuration;
 			if (this._watchFinished) return this.audioDuration;
 			if (this.useHtml5Audio && this.html5Audio) {
+				if (this._preRollActive) {
+					return Math.min(0, this._preRollStartSongTime + Math.max(0, (performance.now() - this._preRollWallStart) / 1000) * this.playbackRate);
+				}
 				return this.html5Audio.currentTime;
 			} else if (this.audioContext && this.isPlaying && !this.isPaused) {
 				return Math.max(this.pauseTime, this.pauseTime + Math.max(0, this.audioContext.currentTime - this._startCtxTime - this.getAudioOutputLatencySeconds()) * this.playbackRate);
@@ -11572,9 +11774,28 @@
 			const oldRate = this.playbackRate;
 			this.playbackRate = Math.max(0.25, Math.min(2, rate));
 			// 先记录当前播放位置，变更倍速后仍可按正确的时间基准计算。
-			if (!this._watchPhase && this.isPlaying && !this.isPaused && !this.useHtml5Audio && this.audioContext) {
-				this.pauseTime = this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * oldRate;
-				this._startCtxTime = this.audioContext.currentTime;
+			if (!this._watchPhase && this.isPlaying && !this.isPaused) {
+				if (this.useHtml5Audio && this.html5Audio && this._preRollActive) {
+					const nowMs = performance.now();
+					this._preRollStartSongTime = Math.min(0, this._preRollStartSongTime + Math.max(0, (nowMs - this._preRollWallStart) / 1000) * oldRate);
+					this._preRollWallStart = nowMs;
+					this.pauseTime = this._preRollStartSongTime;
+				} else if (!this.useHtml5Audio && this.audioContext) {
+					this.pauseTime = this.pauseTime + (this.audioContext.currentTime - this._startCtxTime) * oldRate;
+					this._startCtxTime = this.audioContext.currentTime;
+					if (this.pauseTime < 0 && this.audioBuffer) {
+						if (this.audioSource) {
+							try { this.audioSource.stop(); } catch (_) {}
+							this.audioSource = null;
+						}
+						const source = this.audioSource = this.audioContext.createBufferSource();
+						source.buffer = this.audioBuffer;
+						source.playbackRate.value = this.playbackRate;
+						source.connect(this.previewMusicOutput());
+						source.start(this._startCtxTime + (-this.pauseTime) / this.playbackRate, 0);
+						this.bindBufferEnd(source);
+					}
+				}
 			}
 			if (this.audioSource && this.audioSource.playbackRate) {
 				this.audioSource.playbackRate.value = this.playbackRate;
@@ -11584,7 +11805,7 @@
 			}
 			if (!this._watchPhase && this.isPlaying && !this.isPaused) {
 				const cur = (this.useHtml5Audio && this.html5Audio)
-					? (Number(this.html5Audio.currentTime) || 0)
+					? (this._preRollActive ? this._preRollStartSongTime : (Number(this.html5Audio.currentTime) || 0))
 					: this.pauseTime;
 				this.resetPreviewAudioHitSchedule(cur, true);
 				this.pumpPreviewAudioHits(cur, Boolean(this.useHtml5Audio && this.html5Audio), this.getAudioOutputLatencySeconds());
@@ -11652,12 +11873,12 @@
 	// ============================================================
 
 	class CanvasObject {
-		constructor(player, index) {
+		constructor(player, index, moveData = null) {
 			this.player = player;
 			this.index = index;
 
 			// 查找该画布的移动数据
-			this.moveData = player.chart.canvasMoves.find(m => m.index === index) || {
+			this.moveData = moveData || player.chart.canvasMoves.find(m => m.index === index) || {
 				xPositionKeyPoints: [],
 				speedKeyPoints: []
 			};
@@ -12197,7 +12418,7 @@
 
 	let _guideSecNx = new Float32Array(256), _guideSecNy = new Float32Array(256), _guideSecLen = new Float32Array(256);
 
-	function nativeStaticGuideSections(xs, ys, out = null) {
+	function nativeStaticGuideSections(xs, ys, out = null, width = GAME_LINE_WIDTH) {
 		const count = xs.length;
 		if (count > _guideSecNx.length) {
 			const nextCap = Math.max(count, _guideSecNx.length * 2);
@@ -12206,7 +12427,7 @@
 			_guideSecLen = new Float32Array(nextCap);
 		}
 		const nx = _guideSecNx, ny = _guideSecNy, lengths = _guideSecLen, f = nativeF32;
-		const width = GAME_LINE_WIDTH, radius = width / 2;
+		const radius = width / 2;
 		// 保留重复顶点：过短边借用后一条边或上次有效边的方向。
 		let lastDx = -1, lastDy = 0, minChordLen = Infinity;
 		for (let i = 0; i < count; i++) {
@@ -12464,6 +12685,8 @@
 
 		update(tick, scale, frameGeometry) {
 			this._hasVisibleRing = false;
+			this._ringGroupActive = false;
+			this._nativeOuterVisible = false;
 			this.updateAlpha();
 			const frame = ++this.judgedlineFrame;
 			
@@ -12492,10 +12715,12 @@
 			const activeRingSeg = inRingLife ? findActiveRingSegmentIndex(this.points, tick) : -1;
 			const outer = judgedLineWindowOverlaps(firstPoint, finalPoint,
 				canvases[firstPoint?.canvasIndex], canvases[finalPoint?.canvasIndex]);
-			if (outer === false && (tick < this.ringMinTick && ringTick < this.fRingMinTick ||
-				tick > this.ringMaxTick && ringTick > this.fRingMaxTick)) {
+			// 官方 LineControl.SetRing 先做与 SetLineColor 相同的 [-3/speed, +8/speed] 地板窗口检查；窗口外同时隐藏线段与判定环。
+			if (outer === false) {
 				return;
 			}
+			this._ringGroupActive = true;
+			this._nativeOuterVisible = outer;
 			if (outer !== true && frameGeometry?.rejectable && this.lineBoundCanvas !== null) {
 				const base = this.player.canvasInstances[this.lineBoundCanvas]?.fp;
 				if (Number.isFinite(base)) {
@@ -12533,7 +12758,7 @@
 						lineVisible = judgedLineWindowOverlaps(point, nextPoint, canvasObj, nextCanvasObj);
 					}
 				}
-				// 判定环按 LineControl.SetRing 严格仅在当前唯一活动段激活。
+				// 判定环按 LineControl.SetRing 严格仅在当前唯一活动段激活，不按屏幕 Y 投影二次裁剪。
 				const ringAtTick = (i === activeRingSeg);
 				if (lineVisible === false && !ringAtTick) continue;
 
@@ -12555,7 +12780,7 @@
 				const y2 = -(nextPoint.fp - nextCanvasObj.fp) * height * sceneScale * speed * scale;
 
 				const oldProjectionVisible = !(Math.max(y1, y2) < topCull || Math.min(y1, y2) > height);
-				const ringVisible = ringAtTick && oldProjectionVisible;
+				const ringVisible = ringAtTick && (outer === true || (outer === null && oldProjectionVisible));
 				// 缺失画布 / floor 数据的旧谱面才退回原有屏幕范围。
 				lineVisible ??= oldProjectionVisible;
 				if (!lineVisible && !ringVisible) continue;
@@ -12624,9 +12849,10 @@
 			const first = curveStrideForEndpoints(seg.point, seg.nextPoint, f, cv, cv);
 			const second = curveStrideForEndpoints(next.point, next.nextPoint, f, cv, cv);
 			const unit = cvs.height / CAMERA_HEIGHT;
+			const worldWidth = getGuideLineWorldWidth(cvs);
 			if (!(unit > 0) || !Number.isFinite(a+b+c+d+unit)) return false;
 			// Quantize only the shape cache key at a scale far below a raster sample.
-			const key = [Math.round(a*1e6),Math.round(b*1e6),Math.round(c*1e6),Math.round(d*1e6),first,second,unit].join('/');
+			const key = [Math.round(a*1e6),Math.round(b*1e6),Math.round(c*1e6),Math.round(d*1e6),first,second,unit,worldWidth].join('/');
 			let mesh = group.rightAngleMesh;
 			if (!mesh || mesh.key !== key) {
 				const xs=[], ys=[];
@@ -12638,7 +12864,7 @@
 				};
 				append(0,0,a,b,first);
 				append(a,b,c,d,second); // explicitly includes the joint twice
-				const n = nativeStaticGuideSections(xs,ys);
+				const n = nativeStaticGuideSections(xs, ys, null, worldWidth);
 				// Only collapse spans with identical normals and collinear centers, after native join smoothing.
 				// Uniform color and a transverse-only texture give the same geometry and UV after the merge.
 				const keep=[0];
@@ -12680,7 +12906,8 @@
 			const xUnit = seg.joinUnitX ?? (scale * getPlayfieldWidth(cvs) / GAME_SCENE_WIDTH);
 			const floorUnit = seg.joinFloorUnit ?? (cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale);
 			const camUnit = cvs.height / CAMERA_HEIGHT;
-			if (!(speed > 0 && xUnit > 0 && floorUnit > 0 && camUnit > 0) || !Number.isFinite(speed + xUnit + floorUnit + camUnit)) return false;
+			const absXUnit = Math.abs(xUnit), absFloorUnit = Math.abs(floorUnit);
+			if (!(speed > 0 && absXUnit > 0 && absFloorUnit > 0 && camUnit > 0) || !Number.isFinite(speed + xUnit + floorUnit + camUnit)) return false;
 			if (color.a === 0) return true;
 			let geometry = group.nativeGeometry;
 			if (!geometry || geometry.speed !== speed) {
@@ -12713,24 +12940,30 @@
 			const x = seg.x1 + (anchor.xPosition - seg.point.xPosition) * (xUnit * GAME_SCENE_WIDTH);
 			const y = seg.y1 - (anchor.fp - seg.point.fp) * floorUnit;
 			const yUnit = floorUnit / speed;
+			const absYUnit = Math.abs(yUnit);
 			if (!Number.isFinite(x + y + yUnit)) return false;
+			const worldWidth = getGuideLineWorldWidth(cvs);
 			const fullWidth = getGuideLineWidth(cvs);
-			const widthScale = fullWidth / (GAME_LINE_WIDTH * xUnit);
-			const pad = 1.5 * fullWidth * Math.max(1, yUnit / xUnit) + 1;
-			if (x + geometry.right * xUnit + pad < -halfWidth || x + geometry.left * xUnit - pad > halfWidth
-				|| y + geometry.high * yUnit + pad < top || y + geometry.low * yUnit - pad > bottom) return true;
+			const widthScale = fullWidth / (GAME_LINE_WIDTH * absXUnit);
+			const pad = 1.5 * fullWidth * Math.max(1, absYUnit / absXUnit) + 1;
+			const gMinX = Math.min(geometry.left * xUnit, geometry.right * xUnit);
+			const gMaxX = Math.max(geometry.left * xUnit, geometry.right * xUnit);
+			const gMinY = Math.min(geometry.low * yUnit, geometry.high * yUnit);
+			const gMaxY = Math.max(geometry.low * yUnit, geometry.high * yUnit);
+			if (x + gMaxX + pad < -halfWidth || x + gMinX - pad > halfWidth
+				|| y + gMaxY + pad < top || y + gMinY - pad > bottom) return true;
 
-			const spanW = (geometry.right - geometry.left) * xUnit + fullWidth * 2;
-			const spanH = (geometry.high - geometry.low) * yUnit + fullWidth * 2;
+			const spanW = (geometry.right - geometry.left) * absXUnit + fullWidth * 2;
+			const spanH = (geometry.high - geometry.low) * absYUnit + fullWidth * 2;
 			const allowRaster2D = color.a === 255 && (group.nativeCircUV || (geometry.mesh.xs.length <= 384 && spanW <= 2048 && spanH <= 2048 && spanW * spanH <= GUIDE_ARC_SINGLE_PIXELS));
 			if (allowRaster2D) {
 				const sxScale = xUnit / camUnit, syScale = yUnit / camUnit;
 				let mesh = geometry.textured;
-				if (!mesh || mesh.sxScale !== sxScale || mesh.syScale !== syScale || mesh.camUnit !== camUnit) {
+				if (!mesh || mesh.sxScale !== sxScale || mesh.syScale !== syScale || mesh.camUnit !== camUnit || mesh.worldWidth !== worldWidth) {
 					const m = geometry.mesh, nRaw = m.xs.length;
 					const wxs = new Float64Array(nRaw), wys = new Float64Array(nRaw);
 					for (let k = 0; k < nRaw; k++) { wxs[k] = m.xs[k] * sxScale; wys[k] = m.ys[k] * syScale; }
-					const sec = nativeStaticGuideSections(wxs, wys);
+					const sec = nativeStaticGuideSections(wxs, wys, null, worldWidth);
 					const keep = [0];
 					for (let j = 1; j + 1 < nRaw; j++) {
 						const k = keep[keep.length - 1], l = j + 1;
@@ -12745,8 +12978,8 @@
 					keep.push(nRaw - 1);
 					const num = keep.length;
 					const sig = geometry.shapeKey || group.order;
-					const key = (group.nativeCircUV ? 'staticCircUV|' : 'staticJoin|') + [sxScale, syScale, camUnit, sig].join('/');
-					mesh = geometry.textured = { key, num, sxScale, syScale, camUnit, radius: fullWidth / 2,
+					const key = (group.nativeCircUV ? 'staticCircUV|' : 'staticJoin|') + [sxScale, syScale, camUnit, worldWidth, sig].join('/');
+					mesh = geometry.textured = { key, num, sxScale, syScale, camUnit, worldWidth, radius: fullWidth / 2,
 						xs: keep.map(idx => wxs[idx] * camUnit), ys: keep.map(idx => wys[idx] * camUnit),
 						nxs: keep.map(idx => sec.nxs[idx] * camUnit), nys: keep.map(idx => sec.nys[idx] * camUnit),
 						edges: keep.map((_, idx) => idx / Math.max(1, num - 1)) };
@@ -12805,10 +13038,11 @@
 			const speed = this.player.nativeCurveFrame?.speed;
 			const cvs = this.player.canvas;
 			const scale = seg.scale;
+			const absScale = Math.abs(scale);
 			const xUnit = seg.joinUnitX ?? (scale * getPlayfieldWidth(cvs) / GAME_SCENE_WIDTH);
 			const floorUnit = seg.joinFloorUnit ?? (cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale);
 			const unit = cvs.height / CAMERA_HEIGHT;
-			if (!(speed > 0 && xUnit > 0 && floorUnit > 0 && unit > 0) || !Number.isFinite(speed + xUnit + floorUnit + unit)) return false;
+			if (!(speed > 0 && Math.abs(xUnit) > 0 && Math.abs(floorUnit) > 0 && unit > 0) || !Number.isFinite(speed + xUnit + floorUnit + unit)) return false;
 			if (color.a === 0) return true;
 
 			let basePts = group._glBasePoints;
@@ -12840,18 +13074,23 @@
 			const oy = seg.y1 - (anchor.fp - seg.point.fp) * floorUnit;
 			if (!Number.isFinite(ox + oy)) return false;
 			const yUnit = floorUnit / speed;
-			const cullMargin = GAME_LINE_WIDTH * unit * 3 + 4;
-			if (ox + basePts.rMaxX * xUnit + cullMargin < -halfWidth ||
-				ox + basePts.rMinX * xUnit - cullMargin > halfWidth ||
-				oy + basePts.rMaxY * yUnit + cullMargin < top ||
-				oy + basePts.rMinY * yUnit - cullMargin > bottom) return true;
+			const worldWidth = getGuideLineWorldWidth(cvs);
+			const cullMargin = worldWidth * unit * 3 + 4;
+			const bMinX = Math.min(basePts.rMinX * xUnit, basePts.rMaxX * xUnit);
+			const bMaxX = Math.max(basePts.rMinX * xUnit, basePts.rMaxX * xUnit);
+			const bMinY = Math.min(basePts.rMinY * yUnit, basePts.rMaxY * yUnit);
+			const bMaxY = Math.max(basePts.rMinY * yUnit, basePts.rMaxY * yUnit);
+			if (ox + bMaxX + cullMargin < -halfWidth ||
+				ox + bMinX - cullMargin > halfWidth ||
+				oy + bMaxY + cullMargin < top ||
+				oy + bMinY - cullMargin > bottom) return true;
 
-			const invScale = scale > 0 ? 1 / scale : 1;
+			const invScale = scale !== 0 ? 1 / scale : 1;
 			const baseSx = (xUnit * invScale) / unit, baseSy = (yUnit * invScale) / unit;
 			let uMesh = group._glScaledMesh;
-			if (!uMesh || uMesh.baseSx !== baseSx || uMesh.baseSy !== baseSy || uMesh.unit !== unit) {
+			if (!uMesh || uMesh.baseSx !== baseSx || uMesh.baseSy !== baseSy || uMesh.unit !== unit || uMesh.worldWidth !== worldWidth) {
 				const shapeKey = basePts.shapeKey;
-				const scaledKey = shapeKey ? (shapeKey + '|' + baseSx + '|' + baseSy + '|' + unit) : null;
+				const scaledKey = shapeKey ? (shapeKey + '|' + baseSx + '|' + baseSy + '|' + unit + '|' + worldWidth) : null;
 				const scaledCache = scaledKey ? (this.player._glJoinedScaledCache ||= new Map()) : null;
 				uMesh = scaledCache?.get(scaledKey) || null;
 				if (!uMesh) {
@@ -12861,7 +13100,7 @@
 						wxs[k] = rxs[k] * baseSx;
 						wys[k] = rys[k] * baseSy;
 					}
-					const sec = nativeStaticGuideSections(wxs, wys);
+					const sec = nativeStaticGuideSections(wxs, wys, null, worldWidth);
 					const keep = [0];
 					for (let j = 1; j + 1 < nRaw; j++) {
 						const k = keep[keep.length - 1], l = j + 1;
@@ -12888,9 +13127,9 @@
 						if (py < minY1) minY1 = py; if (py > maxY1) maxY1 = py;
 					}
 					const built = buildLocalGlTriTemplate(pxs, pys, pnxs, pnys, mLen);
-					const pad = GAME_LINE_WIDTH * unit * 2 + 4;
+					const pad = worldWidth * unit * 2 + 4;
 					uMesh = {
-						baseSx, baseSy, unit, mLen,
+						baseSx, baseSy, unit, worldWidth, mLen,
 						pxs, pys, pnxs, pnys,
 						tpl: built.tpl, nVerts: built.nVerts,
 						minX1, maxX1, minY1, maxY1, pad
@@ -12903,14 +13142,19 @@
 				group._glScaledMesh = uMesh;
 			}
 
-			if (ox + uMesh.maxX1 * scale + uMesh.pad < -halfWidth || ox + uMesh.minX1 * scale - uMesh.pad > halfWidth ||
-				oy + uMesh.maxY1 * scale + uMesh.pad < top || oy + uMesh.minY1 * scale - uMesh.pad > bottom) return true;
+			const uMinX = Math.min(uMesh.minX1 * scale, uMesh.maxX1 * scale);
+			const uMaxX = Math.max(uMesh.minX1 * scale, uMesh.maxX1 * scale);
+			const uMinY = Math.min(uMesh.minY1 * scale, uMesh.maxY1 * scale);
+			const uMaxY = Math.max(uMesh.minY1 * scale, uMesh.maxY1 * scale);
+			if (ox + uMaxX + uMesh.pad < -halfWidth || ox + uMinX - uMesh.pad > halfWidth ||
+				oy + uMaxY + uMesh.pad < top || oy + uMinY - uMesh.pad > bottom) return true;
 
 			const rgba = glPackColorAlpha(color, 1);
 			if (Math.abs(scale - 1) < 1e-6) {
 				glr.emitLineTemplate(uMesh.tpl, uMesh.nVerts, ox, oy, rgba);
 			} else {
-				const qScale = Math.max(0.05, Math.round(scale * 64) / 64);
+				const sign = scale < 0 ? -1 : 1;
+				const qScale = sign * Math.max(0.05, Math.round(absScale * 64) / 64);
 				let zNorm = uMesh.zoomedNormals;
 				if (!zNorm || zNorm.qScale !== qScale) {
 					const rxs = basePts.xs, rys = basePts.ys, nRaw = rxs.length;
@@ -12920,7 +13164,7 @@
 						zxs[k] = rxs[k] * zxMul;
 						zys[k] = rys[k] * zyMul;
 					}
-					const zSec = nativeStaticGuideSections(zxs, zys);
+					const zSec = nativeStaticGuideSections(zxs, zys, null, worldWidth);
 					const keep = [0];
 					for (let j = 1; j + 1 < nRaw; j++) {
 						const k = keep[keep.length - 1], l = j + 1;
@@ -13112,18 +13356,18 @@
 
 		drawCurve(ctx, point, x1, y1, x2, y2, color1, color2, scale, fadeAlpha = 1, stride = 1, nextPoint = null, activeRadius, visTop = -Infinity, visBot = Infinity) {
 			const glr = this.player._activeGl;
+			const easeType = point.easeType;
+			const stepHorizontal = (easeType === 13 || easeType === 14) && y1 === y2;
+			const degenerate = (x1 === x2 && y1 === y2) || stepHorizontal;
+			const dotX = easeType === 14 ? x2 : x1;
 			if (glr) {
 				const width = activeRadius ?? getGuideLineWidth(this.player.canvas) / 2;
-				if (x1 === x2 && y1 === y2) {
-					if (this.points.length !== 2 || !nextPoint || point.canvasIndex !== nextPoint.canvasIndex
-						|| point.time !== nextPoint.time
-						|| point.xPosition !== nextPoint.xPosition || !Number.isFinite(point.fp) || point.fp !== nextPoint.fp
-						|| color1.a === 0 || color1.a !== color2.a || color1.r !== color2.r
-						|| color1.g !== color2.g || color1.b !== color2.b) return;
-					glr.emitLineDot(x1, y1, width, color1, fadeAlpha);
+				if (degenerate) {
+					if (color1.a === 0 && color2.a === 0) return;
+					glr.emitLineDot(dotX, y1, width, color1, fadeAlpha, color2);
 					return;
 				}
-				const dx = x2 - x1, easeType = point.easeType;
+				const dx = x2 - x1;
 				const table = easeTable[easeType] || easeTable[0];
 				const straight = dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14;
 				if (straight) {
@@ -13141,15 +13385,16 @@
 						const unitDx = isStatic && fGeom ? (nextPoint.xPosition - point.xPosition) * fGeom.fieldWidth : dx;
 						const unitDy = isStatic && fGeom ? -(nextPoint.fp - point.fp) * fGeom.floorUnit : (y2 - y1);
 						const ox = isStatic ? x1 : 0, oy = isStatic ? y1 : 0;
+						const worldWidth = getGuideLineWorldWidth(this.player.canvas);
 						const arc = isStatic
-							? getGlStaticGuideArc(this.player, table, easeType, stride, unitDx, unitDy, width, input, fGeom ? this.player.nativeCurveFrame.xyScale : input.zoom)
-							: (buildGlGuideArcMesh(scratch, table, stride, x1, y1, x2, y2, width, input) ? scratch : null);
+							? getGlStaticGuideArc(this.player, table, easeType, stride, unitDx, unitDy, width, input, fGeom ? this.player.nativeCurveFrame.xyScale : input.zoom, worldWidth)
+							: (buildGlGuideArcMesh(scratch, table, stride, x1, y1, x2, y2, width, input, worldWidth) ? scratch : null);
 						if (arc) {
 							let arcScale = 1, customNxs = null, customNys = null;
 							if (isStatic && fGeom && Math.abs(scale - 1) >= 1e-6) {
 								arcScale = scale;
 								const minC = arc.minChordLen1 ?? Infinity;
-								if (minC < 2 * GAME_LINE_WIDTH || minC * scale < 2 * GAME_LINE_WIDTH) {
+								if (scale < 0 || minC < 2 * worldWidth || minC * Math.abs(scale) < 2 * worldWidth) {
 									const zn = getGlZoomArcNormals(arc, scale);
 									customNxs = zn.nxs;
 									customNys = zn.nys;
@@ -13170,14 +13415,11 @@
 				}
 				return;
 			}
-			if (x1 === x2 && y1 === y2) {
-				// 同一谱面端点写两次时，原版仍绘制两个圆角线帽。
-				// 不把跨画布或不同时间的投影重合当作谱面圆点。
-				if (this.points.length !== 2 || !nextPoint || point.canvasIndex !== nextPoint.canvasIndex
-					|| point.time !== nextPoint.time
-					|| point.xPosition !== nextPoint.xPosition || !Number.isFinite(point.fp) || point.fp !== nextPoint.fp
-					|| color1.a === 0 || color1.a !== color2.a || color1.r !== color2.r
-					|| color1.g !== color2.g || color1.b !== color2.b) return;
+			const uniform = color1.r === color2.r && color1.g === color2.g &&
+				color1.b === color2.b && color1.a === color2.a;
+			if (degenerate) {
+				// 官方 LineRenderer 对任意重合段及水平阶跃段 (easeType 13/14, y1 === y2) 均绘制两端圆角线帽。
+				if (color1.a === 0 && color2.a === 0) return;
 
 				const radius = (activeRadius ?? getGuideLineWidth(this.player.canvas) / 2) * 0.8965;
 				const diagonal = radius * Math.SQRT1_2;
@@ -13185,25 +13427,38 @@
 					ctx.save();
 					ctx.globalAlpha = fadeAlpha;
 				}
-				ctx.fillStyle = getRGBAString(color1);
-				ctx.beginPath();
-				ctx.moveTo(x1 + radius, y1);
-				ctx.lineTo(x1 + diagonal, y1 + diagonal);
-				ctx.lineTo(x1, y1 + radius);
-				ctx.lineTo(x1 - diagonal, y1 + diagonal);
-				ctx.lineTo(x1 - radius, y1);
-				ctx.lineTo(x1 - diagonal, y1 - diagonal);
-				ctx.lineTo(x1, y1 - radius);
-				ctx.lineTo(x1 + diagonal, y1 - diagonal);
-				ctx.closePath();
-				ctx.fill();
+				if (uniform) {
+					ctx.fillStyle = getRGBAString(color1);
+					ctx.beginPath();
+					ctx.moveTo(dotX + radius, y1);
+					ctx.lineTo(dotX + diagonal, y1 + diagonal);
+					ctx.lineTo(dotX, y1 + radius);
+					ctx.lineTo(dotX - diagonal, y1 + diagonal);
+					ctx.lineTo(dotX - radius, y1);
+					ctx.lineTo(dotX - diagonal, y1 - diagonal);
+					ctx.lineTo(dotX, y1 - radius);
+					ctx.lineTo(dotX + diagonal, y1 - diagonal);
+					ctx.closePath();
+					ctx.fill();
+				} else {
+					if (color1.a > 0) {
+						ctx.fillStyle = getRGBAString(color1);
+						ctx.beginPath();
+						appendJudgedLineCap(ctx, dotX, y1, 0, -radius, true);
+						ctx.fill();
+					}
+					if (color2.a > 0) {
+						ctx.fillStyle = getRGBAString(color2);
+						ctx.beginPath();
+						appendJudgedLineCap(ctx, dotX, y1, 0, radius, true);
+						ctx.fill();
+					}
+				}
 				if (activeRadius === undefined) ctx.restore();
 				return;
 			}
 
-			const uniform = color1.r === color2.r && color1.g === color2.g &&
-				color1.b === color2.b && color1.a === color2.a;
-			const dx = x2 - x1, easeType = point.easeType;
+			const dx = x2 - x1;
 			const table = easeTable[easeType] || easeTable[0];
 			const width = activeRadius ?? getGuideLineWidth(this.player.canvas) / 2;
 			if (dx !== 0 && table !== easeTable[0] && easeType !== 13 && easeType !== 14 && nextPoint) {
@@ -13221,7 +13476,7 @@
 					let arc = null;
 					if (key && guideArcCache.has(key)) {
 						arc = scratch;
-					} else if (useScaledCache) {
+					} else if (useScaledCache && scale > 0) {
 						const unitDx = (nextPoint.xPosition - point.xPosition) * fGeom.fieldWidth;
 						const unitDy = -(nextPoint.fp - point.fp) * fGeom.floorUnit;
 						const unitArc = getStaticGuideArc(this.player, scratch, table, easeType, stride, unitDx, unitDy, width, input, this.player.nativeCurveFrame.xyScale);
@@ -13262,11 +13517,13 @@
 				}
 			}
 			const straight = dx === 0 || table === easeTable[0] || easeType === 13 || easeType === 14;
+			const gx1 = easeType === 14 ? x2 : x1;
+			const gx2 = easeType === 13 ? x1 : x2;
 			if (straight && !uniform) {
 				if (activeRadius === undefined) { ctx.save(); ctx.globalAlpha = fadeAlpha; }
 				const painted = paintGradientStraightGuide(ctx, this.player.canvas,
-					easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2, width,
-					x1, y1, x2, y2, color1, color2);
+					gx1, y1, gx2, y2, width,
+					gx1, y1, gx2, y2, color1, color2);
 				if (activeRadius === undefined) ctx.restore();
 				if (painted) return;
 			}
@@ -13274,8 +13531,8 @@
 			if (uniform) {
 				style = getRGBAString(color1);
 			} else {
-				// Preserve the existing projected endpoint gradient.
-				const gradient = ctx.createLinearGradient(x1, y1, x2, y2);
+				// 阶跃缓动 (easeType 13/14) 的渐变轴对齐竖直段自身端点，与 WebGL 及官方一致。
+				const gradient = ctx.createLinearGradient(straight ? gx1 : x1, y1, straight ? gx2 : x2, y2);
 				gradient.addColorStop(0, getRGBAString(color1));
 				gradient.addColorStop(1, getRGBAString(color2));
 				style = gradient;
@@ -13288,7 +13545,7 @@
 			if (straight) {
 				ctx.fillStyle = style;
 				// 直段可用一次横向渐变采样原横截面；不同颜色的曲线不套用一张直线遮罩。
-				fillStraightJudgedLine(ctx, easeType === 14 ? x2 : x1, y1, easeType === 13 ? x1 : x2, y2,
+				fillStraightJudgedLine(ctx, gx1, y1, gx2, y2,
 					width, uniform ? color1 : null);
 				if (activeRadius === undefined) ctx.restore();
 				return;
@@ -13374,21 +13631,22 @@
 
 		drawJudgeRing(ctx, tick, segment) {
 			const glr = this.player._activeGl;
+			const { point, nextPoint, x1, y1, x2, y2, scale } = segment;
+			const absScale = Math.abs(scale);
+			if (!(absScale > 0) || !Number.isFinite(absScale)) return;
 			if (glr) {
 				const cvs = this.player.canvas;
-				const { point, nextPoint, x1, y1, x2, y2, scale } = segment;
 				const x = segment._cachedRingX !== undefined ? segment._cachedRingX : getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
 				const ringColor = getCurrentJudgeRingColor(this.judgeRingColor, tick, this.ringColorIndex);
 				if (!ringColor || ringColor.a === 0) return;
-				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
+				const ringRadius = 0.5 * ((532 / 100) * (15 / 128)) * absScale * getSceneUnit(cvs);
 				const rgba = glPackColorAlpha(ringColor, this.nowAlpha);
 				const ringTex = this.player.texReady('Ring_40px') ? glr.getSpriteTex(this.player.textures.Ring_40px, 'Ring_40px', true) : null;
 				if (ringTex) glr.emitQuadCentered(ringTex.tex, x - ringRadius, -ringRadius, x + ringRadius, ringRadius, 0, 0, 1, 1, rgba);
-				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), rgba);
+				else glr.emitRingStrokeCentered(x, 0, 0.5 * ((472 / 100) * (15 / 128)) * absScale * getSceneUnit(cvs), ((40 / 100) * (15 / 128)) * absScale * getSceneUnit(cvs), rgba);
 				return;
 			}
 			const cvs = this.player.canvas;
-			const { point, nextPoint, x1, y1, x2, y2, scale } = segment;
 			const x = segment._cachedRingX !== undefined ? segment._cachedRingX : getLineXAtJudge(point, nextPoint, tick, x1, y1, x2, y2);
 			const y = 0; // 判定线始终在 y=0
 
@@ -13398,12 +13656,12 @@
 			// 判定环直接使用谱面的环颜色，轨道颜色不参与混合。
 			if (!ringColor || ringColor.a === 0) return;
 
-			const ringRadius = 0.5 * JUDGE_RING_WORLD_DIAMETER * scale * getSceneUnit(cvs);
+			const ringRadius = 0.5 * JUDGE_RING_WORLD_DIAMETER * absScale * getSceneUnit(cvs);
 
 			ctx.save();
-			ctx.globalAlpha = ringColor.a / 255;
 			// 有 Ring_40px.png 就使用该贴图
 			if (this.player.texReady('Ring_40px')) {
+				ctx.globalAlpha *= ringColor.a / 255;
 				const sz = ringRadius * 2;
 				const tex = this.player.textures.Ring_40px;
 				const rasterSize = Math.min(
@@ -13415,8 +13673,8 @@
 			} else {
 				ctx.beginPath();
 				ctx.strokeStyle = getRGBAString(ringColor);
-				ctx.lineWidth = ((40 / 100) * (15 / 128)) * scale * getSceneUnit(cvs);
-				ctx.arc(x, y, 0.5 * ((472 / 100) * (15 / 128)) * scale * getSceneUnit(cvs), 0, Math.PI * 2);
+				ctx.lineWidth = ((40 / 100) * (15 / 128)) * absScale * getSceneUnit(cvs);
+				ctx.arc(x, y, 0.5 * ((472 / 100) * (15 / 128)) * absScale * getSceneUnit(cvs), 0, Math.PI * 2);
 				ctx.stroke();
 			}
 			ctx.restore();
@@ -13429,12 +13687,13 @@
 	// ============================================================
 
 	class NoteObject {
-		constructor(player, index, info, lineInfo, emissionIndex = index, holdProfile) {
+		constructor(player, index, info, lineInfo, emissionIndex = index, holdProfile, ownerLine = null) {
 			this.player = player;
 			this.index = index;
 			this.emissionIndex = emissionIndex;
 			this.info = info;
 			this.lineInfo = lineInfo;
+			this.ownerLine = ownerLine;
 			this.points = lineInfo.linePoints || [];
 			this.otherInfo = info.otherInformations || [];
 			this.holdTailSeconds = info.type === 2 && Number.isFinite(this.otherInfo[0])
@@ -13446,6 +13705,7 @@
 			this.isPlayHit = false;
 			this.isBad = false;
 			this.isTailHit = false; // 长按尾部命中标记
+			this._nativeActivated = false; // 官方 NoteControl.ActiveNotes 单向激活锁存
 			if (this.holdTailSeconds !== null && holdProfile) {
 				const gate = watchShortHoldThreshold(player.chart, holdProfile, info.time, this.otherInfo[0]);
 				if (Number.isFinite(gate)) {
@@ -13459,6 +13719,7 @@
 			this.nativeNoteOwner = nativeNoteOwner(this.points, info.time);
 			this.nativeHoldLocalDepth = null;
 			const segment = this.nativeNoteOwner.segmentIndex;
+			this.ownerGroup = ownerLine?.judgedLineGroups?.[segment] || null;
 			this.foundPoints = this.points.length
 				? [this.points[segment], this.points[segment + 1] || this.points[segment]]
 				: [null, null];
@@ -13518,7 +13779,27 @@
 
 		isHoldTailDue(tick, time) {
 			return this.shortHoldTailEffectTime === undefined
-				? tick >= this.otherInfo[0] : time >= this.shortHoldTailEffectTime;
+				? tick > this.otherInfo[0] : time >= this.shortHoldTailEffectTime;
+		}
+
+		isNativeOwnerLineVisible() {
+			const line = this.ownerLine;
+			if (!line) return true;
+			const outer = line._nativeOuterVisible;
+			if (outer === false) return false;
+			if (outer !== true) return true;
+			const group = this.ownerGroup;
+			const canvases = this.player.canvasInstances;
+			if (group && group.first !== group.last) {
+				if (group.windowFrame === line.judgedlineFrame) return group.windowVisible !== false;
+				const gStart = this.points[group.first], gEnd = this.points[group.last + 1];
+				const vis = judgedLineWindowOverlaps(gStart, gEnd, canvases[gStart?.canvasIndex], canvases[gEnd?.canvasIndex]);
+				return vis !== false;
+			}
+			const p0 = this.foundPoints[0], p1 = this.foundPoints[1];
+			if (!p0 || !p1) return true;
+			const vis = judgedLineWindowOverlaps(p0, p1, canvases[p0.canvasIndex], canvases[p1.canvasIndex]);
+			return vis !== false;
 		}
 
 		prepare(tick, scale, headScale = this.getHoldHeadScale(tick), suppressJudgement = false, timeSeconds, frameGeom = null) {
@@ -13551,9 +13832,33 @@
 			const height = frameGeom ? frameGeom.height : (cvs.height * getSceneScale(cvs) * floorSpeed * scale);
 			const topCull = frameGeom ? frameGeom.topCull : (-cvs.height * 1.5);
 			let y = -(this.fp - canvasObj.fp) * height;
-			if (tick < this.info.time && !tailDue) {
-				if ((!isHold && !this.nativeNoteOwner.moving && Number.isFinite(nativeSpeed) && nativeSpeed > 0 &&
-					(this.fp - canvasObj.fp) * nativeSpeed >= 8) || y < topCull) return;
+
+			// 对齐官方 NoteControl.ActiveNotes：先检查所属线段 lineInformation.isVisible，再按静态/动态/Hold 分支执行单向激活锁存。
+			if (!this._nativeActivated) {
+				if (isHold && tick > this.info.time) {
+					this._nativeActivated = true;
+				} else if (this.isNativeOwnerLineVisible()) {
+					if (isHold || !(Number.isFinite(nativeSpeed) && nativeSpeed > 0)) {
+						this._nativeActivated = true;
+					} else {
+						const f = nativeF32;
+						const ahead = f(8 / nativeSpeed);
+						if (!this.nativeNoteOwner.moving) {
+							if (f(ahead + f(canvasObj.fp)) > f(this.fp)) this._nativeActivated = true;
+						} else {
+							const p0 = points[0], p1 = points[1];
+							const c1 = nextCanvasObj ?? canvasObj;
+							if (f(ahead + f(canvasObj.fp)) > f(p0.fp) || (p1 && f(ahead + f(c1.fp)) > f(p1.fp))) {
+								this._nativeActivated = true;
+							}
+						}
+					}
+				}
+			}
+
+			if (tick <= this.info.time && !tailDue) {
+				if (!this._nativeActivated) return;
+				if (!isHold && y < topCull) return;
 			}
 
 			const width = frameGeom ? frameGeom.width : (scale * getPlayfieldWidth(cvs));
@@ -13563,37 +13868,39 @@
 			if (points[1] && points[0] !== points[1]) {
 				const nextCanvas = nextCanvasObj ?? canvasObj;
 				const x2 = points[1].xPosition * width + nextCanvas.x;
-				const timeDiff = points[1].time - points[0].time;
 				const y1 = -(points[0].fp - canvasObj.fp) * height;
 				const y2 = -(points[1].fp - nextCanvas.fp) * height;
 				const renderedSpan = y2 - y1;
-				// 在音符头的实际高度求它与渲染轨迹的交点。
-				// 退化线段和旧谱面仍按原来的时间逻辑回退。
+				// 对齐官方 NoteControl.SetNotes / GetEaseWithProgress：零高水平段 (y1 === y2) 回退至 table[0]。
 				const progress = Number.isFinite(renderedSpan) && renderedSpan !== 0
 					? (y - y1) / renderedSpan
-					: timeDiff > 0 ? (this.info.time - points[0].time) / timeDiff : 0;
+					: 0;
 				x = x1 + getEaseValue(points[0].easeType, progress) * (x2 - x1);
 			}
 
-			// 正在按住的 Hold 跟随判定环的同一交点。
-			if (this.info.type === 2 && tick >= this.info.time) {
-				const [currentPoint, nextPoint] = this.findPoints(tick);
-				const curCanvas = this.player.canvasInstances[currentPoint?.canvasIndex];
-				const nextCanvas = this.player.canvasInstances[nextPoint?.canvasIndex];
-				if (curCanvas && nextCanvas) {
-					const cx1 = currentPoint.xPosition * width + curCanvas.x;
-					const cx2 = nextPoint.xPosition * width + nextCanvas.x;
-					const cy1 = -(currentPoint.fp - curCanvas.fp) * height;
-					const cy2 = -(nextPoint.fp - nextCanvas.fp) * height;
-					x = getLineXAtJudge(currentPoint, nextPoint, tick, cx1, cy1, cx2, cy2);
+			// 正在按住的 Hold 跟随判定环的同一交点；官方 HoldControl.Update 在线组离开地板窗口时钉回所属段起点 X。
+			if (this.info.type === 2 && tick > this.info.time) {
+				if (this.ownerLine && this.ownerLine._ringGroupActive === false) {
+					x = x1;
+				} else {
+					const [currentPoint, nextPoint] = this.findPoints(tick);
+					const curCanvas = this.player.canvasInstances[currentPoint?.canvasIndex];
+					const nextCanvas = this.player.canvasInstances[nextPoint?.canvasIndex];
+					if (curCanvas && nextCanvas) {
+						const cx1 = currentPoint.xPosition * width + curCanvas.x;
+						const cx2 = nextPoint.xPosition * width + nextCanvas.x;
+						const cy1 = -(currentPoint.fp - curCanvas.fp) * height;
+						const cy2 = -(nextPoint.fp - nextCanvas.fp) * height;
+						x = getLineXAtJudge(currentPoint, nextPoint, tick, cx1, cy1, cx2, cy2);
+					}
 				}
 			}
 
 			// 延长的是头部可见时间，不在补帧、延迟回调或冷启时补放旧的 Hold 打击特效。
 			const canEmitHit = !suppressJudgement &&
 				(this.info.type !== 2 || !(tick >= this.otherInfo[0] + .5));
-			// 处理命中状态
-			if (canEmitHit && (!isHold || headScale > 0) && !this.isHit && !this.isPlayHit && tick >= this.info.time) {
+			// 处理命中状态（官方 NoteJudgeControl 使用严格 > 边界）
+			if (canEmitHit && (!isHold || headScale > 0) && !this.isHit && !this.isPlayHit && tick > this.info.time) {
 				this.player.addHitEffect(this.getHitEffectX(this.info.time, x), tick, this.isBad, this.info.time, this.emissionIndex * 2);
 				if (!this.isBad && !this.isAudioHit) {
 					this.player.playHitSound(this.info.type);
@@ -13617,15 +13924,23 @@
 			}
 			if (isHold && !(headScale > 0)) return;
 
-			if (tick >= this.info.time) {
+			if (tick > this.info.time) {
 				if (!suppressJudgement) this.isHit = true;
 				// 先生成本次打击特效和音效，再从同一帧移除 Tap/Drag。
 				if (!isHold) return;
 				y = 0;
 			}
 
-			// 在屏幕外则跳过
-			if (y < topCull) return;
+			// 在屏幕外则跳过；Hold 需同时检查头部与尾端区间，避免反方向 Hold 头部在 -1.5H 上方时整条漏画。
+			if (isHold) {
+				if (y < topCull) {
+					const holdGeom = this.getHoldBodyGeometry(cvs, y, scale, tick);
+					const yEnd = holdGeom ? (y + holdGeom.height) : y;
+					if (Math.max(y, yEnd) < topCull) return;
+				}
+			} else if (y < topCull) {
+				return;
+			}
 
 			this.frameTick = tick;
 			this.frameCanvas = cvs;
@@ -13640,7 +13955,7 @@
 
 		rememberNativeHoldDepth(tick, scene, previous, headScale) {
 			if (!this.nativeNoteOwner.moving || this.info.type !== 2 || this.nativeHoldLocalDepth != null ||
-				!(tick >= this.info.time) ||
+				!(tick > this.info.time) ||
 				!Number.isFinite(this.otherInfo[0]) || !((headScale ?? this.getHoldHeadScale(tick)) > 0)) return;
 			// 动态 Hold 命中时保留最后已放置的局部 Z，之后继续跟随同一 Game 根缩放。
 			// 跳转、首次加载和离线导出没有原始帧历史，以音符起点的镜头缩放重建。
@@ -13673,7 +13988,7 @@
 				if (!(alpha > 0)) return;
 				const pl = this.player;
 				if (part === NOTE_HOLD_BACK || part === NOTE_HOLD_BLACK || part === NOTE_HOLD_WHITE) {
-					const unit = getSceneUnit(cvs) * zoom * this.frameNativeHoldHeadScale;
+					const unit = getSceneUnit(cvs) * Math.abs(zoom) * this.frameNativeHoldHeadScale;
 					if (!(unit > 0) || !Number.isFinite(unit)) return;
 					if (part === NOTE_HOLD_BACK) {
 						const r = HOLD_HEAD_BACKGROUND_DIAMETER * unit * 0.5;
@@ -13721,7 +14036,7 @@
 					}
 					return;
 				}
-				const unit = getSceneUnit(cvs) * zoom;
+				const unit = getSceneUnit(cvs) * Math.abs(zoom);
 				if (!(unit > 0) || !Number.isFinite(unit)) return;
 				if (part === NOTE_DRAG) {
 					const r = DRAG_SPRITE_WORLD_DIAMETER * unit * 0.5;
@@ -13830,7 +14145,7 @@
 		}
 
 		drawNativeHoldHead(ctx, canvas, x, y, cameraZoom, tick, fadeAlpha, part = 'all', headScale = this.getHoldHeadScale(tick)) {
-			const unit = getSceneUnit(canvas) * cameraZoom * headScale;
+			const unit = getSceneUnit(canvas) * Math.abs(cameraZoom) * headScale;
 			if (!(unit > 0) || !Number.isFinite(unit) || !(fadeAlpha > 0)) return;
 
 			const player = this.player;
@@ -13883,7 +14198,7 @@
 		}
 
 		drawNativeTapDragHead(ctx, canvas, noteType, x, y, cameraZoom, noteColor, part = 'all') {
-			const unit = getSceneUnit(canvas) * cameraZoom;
+			const unit = getSceneUnit(canvas) * Math.abs(cameraZoom);
 			if (!(unit > 0) || !Number.isFinite(unit)) return;
 			const disk = (r, fill) => {
 				if (!(r > 0)) return;
@@ -13969,9 +14284,11 @@
 			}
 
 			const endY = (canvasObj.fp - endFp) * cvs.height * getSceneScale(cvs) * visualFloorSpeed(this.player) * scale;
+			// 对齐官方 HoldControl.Update (VA 0x1803D2D70)：仅除以 gameSceneCanvas.localScale.x、未除 cameraControl.localScale.x，
+			// 因此 Hold 条身随镜头缩放呈 cameraZoom² 二次方变化。
 			return {
-				height: endY - y,
-				holdWidth: HOLD_STRIP_WORLD_WIDTH * getSceneUnit(cvs) * scale
+				height: (endY - y) * scale,
+				holdWidth: HOLD_STRIP_WORLD_WIDTH * getSceneUnit(cvs) * Math.abs(scale)
 			};
 		}
 

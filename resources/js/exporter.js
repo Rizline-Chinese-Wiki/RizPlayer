@@ -1219,33 +1219,45 @@
 		return { supported: true };
 	}
 
-	// 将 tick 转成秒，规则与 player.js 一致。
+	// Steam PC Chart.get_ChartDelay (VA 0x1803D0350)：仅读取 chartDelayMs / 1000；APK 2.8.0 忽略旧版 chart.offset。
+	function getChartDelaySeconds(chart) {
+		const ms = chart?.chartDelayMs;
+		if (ms === undefined || ms === null || ms === '') return 0;
+		const value = Number(ms);
+		return Number.isFinite(value) ? value / 1000 : 0;
+	}
+
+	// 将 tick 转成秒，规则与 player.js / 官方 ProgressControl.ChartTimeToRealTime 完全一致。
 	function tickToSeconds(tick, bpmShifts, baseBPM) {
 		if (!bpmShifts || bpmShifts.length === 0) {
 			return tick * (60 / baseBPM);
 		}
 
-		const first = bpmShifts[0];
-		if (tick <= first.time) {
-			return tick * (60 / (baseBPM * first.value));
-		}
-
-		for (let i = 1; i < bpmShifts.length; i++) {
-			const curr = bpmShifts[i];
-			if (tick <= curr.time) {
-				const prev = bpmShifts[i - 1];
-				const ratio = (tick - prev.time) / (curr.time - prev.time);
-				const secStart = prev.floorPosition;
-				const secEnd = curr.floorPosition;
-				return secStart + ratio * (secEnd - secStart);
+		let idx = 0;
+		const len = bpmShifts.length;
+		if (len > 8) {
+			let lo = 0, hi = len - 1;
+			while (lo <= hi) {
+				const mid = (lo + hi) >>> 1;
+				if (bpmShifts[mid].time <= tick) {
+					idx = mid;
+					lo = mid + 1;
+				} else {
+					hi = mid - 1;
+				}
+			}
+		} else {
+			for (let i = len - 1; i >= 0; i--) {
+				if (bpmShifts[i].time <= tick) {
+					idx = i;
+					break;
+				}
 			}
 		}
-
-		// 超出最后一个变速段。
-		const last = bpmShifts[bpmShifts.length - 1];
-		const extraTicks = tick - last.time;
-		const extraSeconds = extraTicks * (60 / (baseBPM * last.value));
-		return last.floorPosition + extraSeconds;
+		const key = bpmShifts[idx];
+		const val = key.value || 1;
+		const fp = Number.isFinite(key.floorPosition) ? key.floorPosition : 0;
+		return fp + (tick - key.time) * (60 / (baseBPM * val));
 	}
 
 	/**
@@ -1997,10 +2009,17 @@
 			const supports = this.supportsExportWatchTransitions();
 			const enabled = supports && (dialog?.querySelector('.rizplayer-export-watch-transitions')?.checked ?? this.includeWatchTransitions);
 			const sourceEnd = this.player.audioDuration;
-			const d = enabled ? this.player.getExportWatchDurations() : null;
+			const durations = typeof this.player.getExportWatchDurations === 'function' ? this.player.getExportWatchDurations() : null;
+			const d = enabled ? durations : null;
 			const count = t => Number.isFinite(t) && t > 0 ? Math.ceil(t * fps - 1e-9) : 0;
-			// 任意裁剪只在实际包含曲首/曲尾时保留对应的动效，不给中段另造开头结尾。
+			const preRoll = Number.isFinite(durations?.preRoll) ? durations.preRoll : 3.0;
+			const introReveal = Number.isFinite(durations?.introReveal) ? durations.introReveal : 2.5;
+			const introSlide = Number.isFinite(durations?.introSlide) ? durations.introSlide : 2.5;
+			// 任意裁剪只在实际包含曲首/曲尾时保留对应的动效与官方 3 秒前滚，不给中段另造开头结尾。
 			const headFrames = start <= 1e-7 ? count(d?.intro) : 0;
+			const preRollFrames = start <= 1e-7
+				? count(headFrames > 0 ? Math.max(0, preRoll - introSlide) : preRoll)
+				: 0;
 			const tailFrames = Number.isFinite(sourceEnd) && end >= sourceEnd - 1e-7 ? count(d?.outro) : 0;
 			let bodyFrames = Math.ceil(bodyDuration * fps), nativeOutro = false;
 			// 原版由音频时间与剩余判定共同触发，退场可覆盖 BGM 的最后一段。
@@ -2017,9 +2036,11 @@
 					nativeOutro = true;
 				}
 			}
-			const totalFrames = headFrames + bodyFrames + tailFrames;
-			const active = headFrames > 0 || tailFrames > 0;
-			return { start, end, fps, active, bodyDuration, headFrames, bodyFrames, tailFrames, totalFrames, nativeOutro,
+			const totalFrames = headFrames + preRollFrames + bodyFrames + tailFrames;
+			const hasWatchOverlay = headFrames > 0 || tailFrames > 0;
+			const active = hasWatchOverlay || preRollFrames > 0;
+			return { start, end, fps, active, hasWatchOverlay, bodyDuration, headFrames, preRollFrames,
+				preRoll, introReveal, introSlide, bodyFrames, tailFrames, totalFrames, nativeOutro,
 				duration: active ? totalFrames / fps : bodyDuration };
 		}
 
@@ -2293,7 +2314,7 @@
 				this.seedExportNoteStates(exportStart);
 
 				this._exportWatchTimeline = watchTimeline.active ? watchTimeline : null;
-				if (watchTimeline.active) {
+				if (watchTimeline.hasWatchOverlay) {
 					this.updateProgress(2, '正在准备片头片尾...');
 					const signal = this.abortController.signal;
 					this._exportWatchPainter = await createFallbackWaits(signal).run(() =>
@@ -2451,16 +2472,17 @@
 		seedExportNoteStates(exportStart) {
 			const { bpmShifts, bPM } = this.player.chart;
 			const baseBPM = bPM || 120; // 与打击音混音使用同一个时间基准。
+			const chartStart = exportStart - getChartDelaySeconds(this.player.chart);
 			for (const note of this.player.noteInstances) {
 				// 只跳过裁剪起点前的判定；恰好在起点的判定留给第一帧。
-				if (tickToSeconds(note.info.time, bpmShifts, baseBPM) < exportStart) {
+				if (tickToSeconds(note.info.time, bpmShifts, baseBPM) < chartStart) {
 					note.isHit = true;
 					note.isPlayHit = true;
 				}
 				// Hold 头尾独立：跨过起点的尾判定仍正常触发。
 				const tailTick = note.otherInfo[0];
 				if (note.info.type === 2 && Number.isFinite(tailTick) &&
-					(note.shortHoldTailEffectTime ?? tickToSeconds(tailTick, bpmShifts, baseBPM)) < exportStart) {
+					(note.shortHoldTailEffectTime ?? tickToSeconds(tailTick, bpmShifts, baseBPM)) < chartStart) {
 					note.isTailHit = true;
 				}
 			}
@@ -2472,13 +2494,21 @@
 			const watch = this._exportWatchTimeline;
 			let phase, elapsed, progressFrame = frameNum, progressCount = totalFrames;
 			if (watch) {
-				const bodyFrame = frameNum - watch.headFrames;
-				progressFrame = bodyFrame;
+				const preRollFrames = watch.preRollFrames || 0;
+				const leadFrames = watch.headFrames + preRollFrames;
+				const bodyFrame = frameNum - leadFrames;
+				progressFrame = Math.max(0, bodyFrame);
 				progressCount = watch.bodyFrames;
-				if (bodyFrame < 0) {
+				if (frameNum < watch.headFrames) {
 					phase = 'intro';
 					elapsed = frameNum / watch.fps;
-					songTime = watch.start;
+					const preRoll = Number.isFinite(watch.preRoll) ? watch.preRoll : 3.0;
+					const introReveal = Number.isFinite(watch.introReveal) ? watch.introReveal : 2.5;
+					const introSlide = Number.isFinite(watch.introSlide) ? watch.introSlide : 2.5;
+					songTime = -preRoll + Math.max(0, Math.min(introSlide, elapsed - introReveal));
+					if (frameNum === 0) this.player.updateNoteStatesForSeek?.(songTime);
+				} else if (frameNum < leadFrames) {
+					songTime = -((leadFrames - frameNum) / watch.fps);
 					if (frameNum === 0) this.player.updateNoteStatesForSeek?.(songTime);
 				} else if (bodyFrame >= watch.bodyFrames) {
 					phase = 'outro';
@@ -2491,7 +2521,7 @@
 					}
 				} else {
 					songTime = watch.start + bodyFrame / watch.fps;
-					if (bodyFrame === 0 && watch.headFrames) {
+					if (bodyFrame === 0 && watch.headFrames && preRollFrames === 0) {
 						// 冻结片头的谱面状态不能影响正片第一帧的判定和特效。
 						this.player.initRenderObjects();
 						this.player.hitSoundEvents = [];
@@ -2533,7 +2563,7 @@
 					this._activeExportFrameSource = (glCanvas && !needs2DOverlay) ? glCanvas : this.player.canvas;
 				}
 			}
-			if (phase) {
+			if (phase && this._exportWatchPainter) {
 				if (phase === 'outro' && this._exportProgressPainter && elapsed < 0.35) {
 					this._exportProgressPainter(1, songTime, elapsed);
 				}
@@ -3584,13 +3614,15 @@
 			const sampleRate = bgmBuffer.sampleRate;
 			const startSample = Math.floor(exportStart * sampleRate);
 			const bodySamples = Math.max(1, Math.floor(exportDuration * sampleRate));
-			const padding = watch ? Math.round(watch.headFrames / watch.fps * sampleRate) : 0;
+			const leadFrames = watch ? ((watch.headFrames || 0) + (watch.preRollFrames || 0)) : 0;
+			const padding = watch ? Math.round(leadFrames / watch.fps * sampleRate) : 0;
 			const bodyEnd = padding + bodySamples;
 			const totalSamples = watch ? Math.max(bodyEnd, Math.floor(watch.totalFrames * sampleRate / watch.fps)) : bodySamples;
 			const outroTime = watch?.nativeOutro ? watch.bodyFrames / watch.fps : Infinity;
 			const outroSample = outroTime * sampleRate;
 			const soundEnd = watch?.nativeOutro ? totalSamples : bodyEnd;
-			const mixHit = at => at >= 0 && (watch?.nativeOutro ? at <= outroTime : at < exportDuration);
+			const preRollSec = watch ? (watch.preRollFrames || 0) / watch.fps : 0;
+			const mixHit = at => at >= -preRollSec && (watch?.nativeOutro ? at <= outroTime : at < exportDuration);
 
 			// 逐采样混音，不创建 OfflineAudioContext。
 			// 减少长谱面为每个打击音调度 BufferSource
@@ -3620,6 +3652,7 @@
 					const chart = this.player.chart;
 					const bpmShifts = chart.bpmShifts || [];
 					const baseBPM = chart.bPM || 120;
+					const chartDelay = getChartDelaySeconds(chart);
 
 					if (chart.lines) {
 						for (const line of chart.lines) {
@@ -3628,8 +3661,8 @@
 									// 导出直接读取谱面，只混入 Tap、Drag 和 Hold。
 									const type = note?.type;
 									if (type !== 0 && type !== 1 && type !== 2) continue;
-									// 将 tick 转成秒。
-									const timeInSeconds = tickToSeconds(note.time, bpmShifts, baseBPM);
+									// 将 tick 转成秒并叠加 Steam PC chartDelayMs 偏移。
+									const timeInSeconds = tickToSeconds(note.time, bpmShifts, baseBPM) + chartDelay;
 
 									const at = timeInSeconds - exportStart;
 									if (!mixHit(at)) continue;
