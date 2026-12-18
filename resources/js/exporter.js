@@ -1189,9 +1189,11 @@
 		}
 		const tl = target.getChannelData(0);
 		const tr = target.numberOfChannels > 1 ? target.getChannelData(1) : null;
+		const iStart = start < 0 ? -start : 0;
 		const total = Math.min(target.length - start, endSample - start, Math.floor(len / ratio));
+		if (iStart >= total) return;
 
-		for (let i = 0; i < total; i++) {
+		for (let i = iStart; i < total; i++) {
 			const spos = i * ratio;
 			const i0 = Math.floor(spos);
 			const i1 = Math.min(i0 + 1, len - 1);
@@ -2039,8 +2041,9 @@
 			const totalFrames = headFrames + preRollFrames + bodyFrames + tailFrames;
 			const hasWatchOverlay = headFrames > 0 || tailFrames > 0;
 			const active = hasWatchOverlay || preRollFrames > 0;
+			const intro = Number.isFinite(d?.intro) ? d.intro : 5.0;
 			return { start, end, fps, active, hasWatchOverlay, bodyDuration, headFrames, preRollFrames,
-				preRoll, introReveal, introSlide, bodyFrames, tailFrames, totalFrames, nativeOutro,
+				intro, preRoll, introReveal, introSlide, bodyFrames, tailFrames, totalFrames, nativeOutro,
 				duration: active ? totalFrames / fps : bodyDuration };
 		}
 
@@ -2216,6 +2219,7 @@
 			const originalPcMode = this.player.pcMode;
 			const originalGameCanvas = this.player.gameCanvas;
 			const originalGameCtx = this.player.gameCtx;
+			const originalMirrored = Boolean(this.player._chartMirrored);
 
 			// 预览尺寸观察和手势不能改动导出画布。
 			this.player.exportMode = true;
@@ -2307,7 +2311,8 @@
 				}
 				this.player.hitSoundEvents = [];
 
-				// 用导出设置重建渲染对象。
+				// 按官方 Chart.Mirror 仅翻转谱面 X 坐标，再用导出设置重建渲染对象。
+				this.player.setChartMirrored?.(Boolean(visualOptions.mirror));
 				this.player.initRenderObjects();
 				this._exportGlCanvas = useHwGl ? this.player.initExportWebGL(width, height) : null;
 				this._activeExportFrameSource = this._exportGlCanvas || exportCanvas;
@@ -2442,6 +2447,7 @@
 				this._exportGlCanvas = null;
 				this._activeExportFrameSource = null;
 				this.player.exportMode = false;
+				this.player.setChartMirrored?.(originalMirrored);
 				this.player.clearExportHitFx?.();
 				this.player._exportPcParticles = undefined;
 				this.player.exportArtistName = '';
@@ -2533,7 +2539,7 @@
 			const needs2DOverlay = !!(
 				phase ||
 				this._exportProgressPainter ||
-				(visual && (visual.mirror || visual.brightness < 100 || (visual.songInfo && !phase)))
+				(visual && (visual.brightness < 100 || (visual.songInfo && !phase)))
 			);
 			if (visual && typeof this.player.renderExportChart === 'function') {
 				this.player.renderExportChart(songTime, watch?.nativeOutro && phase === 'outro' && elapsed > 0);
@@ -2564,7 +2570,12 @@
 				}
 			}
 			if (phase && this._exportWatchPainter) {
-				if (phase === 'outro' && this._exportProgressPainter && elapsed < 0.35) {
+				if (phase === 'intro' && this._exportProgressPainter) {
+					const introDur = Number.isFinite(watch?.intro) ? watch.intro : 5.0;
+					if (elapsed >= introDur - 0.2 - 1e-6) {
+						this._exportProgressPainter(0, songTime, null, elapsed);
+					}
+				} else if (phase === 'outro' && this._exportProgressPainter && elapsed < 0.35) {
 					this._exportProgressPainter(1, songTime, elapsed);
 				}
 				this._exportWatchPainter(phase, elapsed);
@@ -2574,29 +2585,21 @@
 			}
 		}
 
-		drawExportVisualOptions({ mirror, songInfo, brightness }, drawSongInfo = true) {
+		drawExportVisualOptions({ songInfo, brightness }, drawSongInfo = true) {
 			const player = this.player;
 			const { canvas, ctx } = player;
 			const pc = player.pcMode && player.gameCanvas?.height > 0;
 			const fieldWidth = pc ? player.gameCanvas.width * (canvas.height / player.gameCanvas.height) : canvas.width;
 			const fieldLeft = (canvas.width - fieldWidth) / 2;
-			if (mirror || brightness < 100) {
+			if (brightness < 100) {
 				ctx.save();
 				try {
 					ctx.globalAlpha = 1;
-					if (mirror) {
-						// 同画布绘制按 Canvas 规范先复制源像素；copy 不会将半透明像素叠加两次。
-						ctx.setTransform(-1, 0, 0, 1, canvas.width, 0);
-						ctx.globalCompositeOperation = 'copy';
-						ctx.drawImage(canvas, 0, 0);
-					}
-					if (brightness < 100) {
-						// 与预览一致，PC 两侧不受谱面亮度影响。
-						ctx.setTransform(1, 0, 0, 1, 0, 0);
-						ctx.globalCompositeOperation = 'source-atop';
-						ctx.fillStyle = 'rgba(0,0,0,' + ((100 - brightness) / 100) + ')';
-						ctx.fillRect(fieldLeft, 0, fieldWidth, canvas.height);
-					}
+					// 与预览一致，PC 两侧不受谱面亮度影响。
+					ctx.setTransform(1, 0, 0, 1, 0, 0);
+					ctx.globalCompositeOperation = 'source-atop';
+					ctx.fillStyle = 'rgba(0,0,0,' + ((100 - brightness) / 100) + ')';
+					ctx.fillRect(fieldLeft, 0, fieldWidth, canvas.height);
 				} finally {
 					ctx.restore();
 				}
@@ -3621,7 +3624,11 @@
 			const outroTime = watch?.nativeOutro ? watch.bodyFrames / watch.fps : Infinity;
 			const outroSample = outroTime * sampleRate;
 			const soundEnd = watch?.nativeOutro ? totalSamples : bodyEnd;
-			const preRollSec = watch ? (watch.preRollFrames || 0) / watch.fps : 0;
+			const preRollSec = watch
+				? (watch.start <= 1e-7 && watch.headFrames > 0
+					? (Number.isFinite(watch.preRoll) ? watch.preRoll : 3.0)
+					: (watch.preRollFrames || 0) / watch.fps)
+				: 0;
 			const mixHit = at => at >= -preRollSec && (watch?.nativeOutro ? at <= outroTime : at < exportDuration);
 
 			// 逐采样混音，不创建 OfflineAudioContext。
@@ -3680,29 +3687,38 @@
 					// 按时间排序，确保混音顺序一致。
 					hitEvents.sort((a, b) => a.time - b.time);
 
-					for (const event of hitEvents) {
-						const buffer = hitBuffers[event.type] || hitBuffers[0];
-						if (!buffer) continue;
+					if (hitEvents.length > 0) {
+						// 独立 SFX 总线做 0.85 tanh 软限幅，再叠加到未失真的原曲 BGM 上（避免压损干净原曲峰值）。
+						const sfxBuffer = new AudioBuffer({ numberOfChannels: 2, length: totalSamples, sampleRate });
+						for (const event of hitEvents) {
+							const buffer = hitBuffers[event.type] || hitBuffers[0];
+							if (!buffer) continue;
 
-						const hitTime = event.time - exportStart;
-						if (!mixHit(hitTime)) continue;
+							const hitTime = event.time - exportStart;
+							if (!mixHit(hitTime)) continue;
 
-						addBufferSamples(mixedBuffer, sampleRate, buffer, hitTime, this.sfxVolume * 1.5, padding, soundEnd);
+							addBufferSamples(sfxBuffer, sampleRate, buffer, hitTime, this.sfxVolume * 1.5, padding, soundEnd);
+						}
+						for (let c = 0; c < 2; c++) {
+							const sfxCh = sfxBuffer.getChannelData(c);
+							const dstCh = mixedBuffer.getChannelData(c);
+							for (let i = 0; i < sfxCh.length; i++) {
+								let sv = sfxCh[i];
+								const asv = sv < 0 ? -sv : sv;
+								if (asv > 0.85) {
+									sv = (sv < 0 ? -1 : 1) * (0.85 + 0.14 * Math.tanh((asv - 0.85) / 0.14));
+								}
+								let v = dstCh[i] + sv;
+								const av = v < 0 ? -v : v;
+								if (av > 0.98) {
+									v = (v < 0 ? -1 : 1) * (0.98 + 0.019 * Math.tanh((av - 0.98) / 0.019));
+								}
+								dstCh[i] = v;
+							}
+						}
 					}
 				} catch (e) {
 					if (signal?.aborted) throw new Error('Export cancelled');
-				}
-			}
-
-			// 快速原地软限幅，避免高密度多押导出削波破音
-			for (let c = 0; c < mixedBuffer.numberOfChannels; c++) {
-				const ch = mixedBuffer.getChannelData(c);
-				for (let i = 0; i < ch.length; i++) {
-					const v = ch[i];
-					const av = v < 0 ? -v : v;
-					if (av > 0.85) {
-						ch[i] = (v < 0 ? -1 : 1) * (0.85 + 0.14 * Math.tanh((av - 0.85) / 0.14));
-					}
 				}
 			}
 

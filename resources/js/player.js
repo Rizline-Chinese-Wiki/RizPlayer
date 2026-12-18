@@ -18,14 +18,21 @@
 	// 对齐官方 NoteJudgeControl (0x1D000AC / 0x1CFF6FC): hitFXVolume * 1.5f
 	const NATIVE_HITFX_GAIN_SCALE = 1.5;
 
+	// 预览 WaveShaperNode 默认输入域仅 [-1, +1]；前置 1/K 衰减并在 [-K, +K] 映射同一软限幅曲线，
+	// 保留 0ms 零延迟同时避免单颗 drag (1.14x) 或多押 (2x+) 触发平顶硬削波。
+	const SOFT_CLIP_HEADROOM = 8;
+
 	function createZeroLatencySoftClipper(audioCtx) {
-		if (!audioCtx || typeof audioCtx.createWaveShaper !== 'function') return null;
+		if (!audioCtx || typeof audioCtx.createWaveShaper !== 'function' || typeof audioCtx.createGain !== 'function') return null;
 		try {
+			const preGain = audioCtx.createGain();
+			preGain.gain.value = 1 / SOFT_CLIP_HEADROOM;
 			const ws = audioCtx.createWaveShaper();
-			const n = 2048;
+			const n = 8192;
 			const curve = new Float32Array(n);
 			for (let i = 0; i < n; i++) {
-				const x = (i * 2) / (n - 1) - 1;
+				const u = (i * 2) / (n - 1) - 1;
+				const x = u * SOFT_CLIP_HEADROOM;
 				const ax = Math.abs(x);
 				curve[i] = ax <= 0.85
 					? x
@@ -33,7 +40,8 @@
 			}
 			ws.curve = curve;
 			ws.oversample = 'none';
-			return ws;
+			preGain.connect(ws);
+			return { input: preGain, output: ws };
 		} catch (_) {
 			return null;
 		}
@@ -1572,6 +1580,22 @@
 			r.count += 6;
 		}
 
+		function emitQuadCenteredVGrad(tex, x0, y0, x1, y1, rgba0, rgba1) {
+			ensureVerts(6);
+			const r = selectRun(tex);
+			const px0 = x0 * trScale + trOX, py0 = y0 * trScale + trOY;
+			const px1 = x1 * trScale + trOX, py1 = y1 * trScale + trOY;
+			let o = vertCount * 5;
+			f32[o]=px0; f32[o+1]=py0; f32[o+2]=0.5; f32[o+3]=0.5; u32[o+4]=rgba0;
+			f32[o+5]=px1; f32[o+6]=py0; f32[o+7]=0.5; f32[o+8]=0.5; u32[o+9]=rgba0;
+			f32[o+10]=px1; f32[o+11]=py1; f32[o+12]=0.5; f32[o+13]=0.5; u32[o+14]=rgba1;
+			f32[o+15]=px0; f32[o+16]=py0; f32[o+17]=0.5; f32[o+18]=0.5; u32[o+19]=rgba0;
+			f32[o+20]=px1; f32[o+21]=py1; f32[o+22]=0.5; f32[o+23]=0.5; u32[o+24]=rgba1;
+			f32[o+25]=px0; f32[o+26]=py1; f32[o+27]=0.5; f32[o+28]=0.5; u32[o+29]=rgba1;
+			vertCount += 6;
+			r.count += 6;
+		}
+
 		function emitQuadTopLeftHGrad(tex, rx0, ry0, rx1, ry1, rgbaLeft, rgbaRight) {
 			ensureVerts(6);
 			const r = selectRun(tex);
@@ -2258,6 +2282,7 @@
 			getSpriteTex,
 			emitScreenRect,
 			emitQuadCentered,
+			emitQuadCenteredVGrad,
 			emitQuadTopLeftUV,
 			emitQuadTopLeftHGrad,
 			emitDiskCentered,
@@ -3191,11 +3216,37 @@
 	 * @param {number} fallback - 空数组时的默认值
 	 * @returns {number} 插值后的数值
 	 */
+	const _eventsSortedCache = new WeakMap();
+
+	function isKeyPointsTimeSorted(events) {
+		const len = events.length;
+		const cached = _eventsSortedCache.get(events);
+		if (cached && cached.len === len) return cached.sorted;
+		let sorted = true;
+		for (let i = 1; i < len; i++) {
+			if (events[i].time < events[i - 1].time) {
+				sorted = false;
+				break;
+			}
+		}
+		_eventsSortedCache.set(events, { len, sorted });
+		return sorted;
+	}
+
 	function findValue(tick, events, fallback = 0) {
 		if (!events || events.length === 0) return fallback;
 		const len = events.length;
 		let seg = 0;
-		if (tick > events[len - 1].time) {
+		if (!isKeyPointsTimeSorted(events)) {
+			// 对齐官方 CameraControl.SetScale / SetXPosition 与 CanvasControl.GetInformations：
+			// 对乱序关键帧数组从末尾倒序扫描首个 kp.time < tick。
+			for (let i = len - 1; i >= 0; i--) {
+				if (events[i].time < tick) {
+					seg = i;
+					break;
+				}
+			}
+		} else if (tick > events[len - 1].time) {
 			seg = len - 1;
 		} else if (tick > events[0].time) {
 			let lo = 0, hi = len - 1;
@@ -3605,9 +3656,88 @@
 		return f((t - f(key.time)) / f(key.value) / bpm * 60 + f(key.floorPosition));
 	}
 
+	// 对齐官方 Steam PC LevelControl.Start (VA 0x1803D4720)：
+	// 预处理 challengeTimes：start < 0 钳位为 0；(end - start) < 1e-4f 置为 float.MaxValue（Infinity）禁用。
+	const _normalizedChallengeTimesCache = new WeakMap();
+	const NATIVE_CHALLENGE_MIN_DURATION = nativeF32(1e-4);
+
+	function getNormalizedChallengeTimes(chart) {
+		const raw = chart?.challengeTimes;
+		if (!Array.isArray(raw) || raw.length === 0) return [];
+		const cached = _normalizedChallengeTimesCache.get(raw);
+		if (cached && cached.len === raw.length) return cached.list;
+		const list = new Array(raw.length);
+		for (let i = 0; i < raw.length; i++) {
+			const c = raw[i];
+			let start = nativeF32(Number(c?.start));
+			let end = nativeF32(Number(c?.end));
+			let disabled = false;
+			if (!Number.isFinite(start) || !Number.isFinite(end)) {
+				start = Infinity;
+				end = Infinity;
+				disabled = true;
+			} else {
+				if (start < 0) start = 0;
+				if (nativeF32(end - start) < NATIVE_CHALLENGE_MIN_DURATION) {
+					start = Infinity;
+					end = Infinity;
+					disabled = true;
+				}
+			}
+			list[i] = { start, end, disabled, transTime: c?.transTime };
+		}
+		_normalizedChallengeTimesCache.set(raw, { len: raw.length, list });
+		return list;
+	}
+
+	// 对齐官方 InLevel.Chart.Mirror (VA 0x1803CFC40)：
+	// 仅对 LinePoint.xPosition、CanvasMove.xPositionKeyPoints[].value、CameraMove.xPositionKeyPoints[].value 取反。
+	const _chartMirrorState = new WeakMap();
+
+	function applyChartMirror(chart, wantMirror) {
+		if (!chart) return false;
+		const target = Boolean(wantMirror);
+		const current = Boolean(_chartMirrorState.get(chart));
+		if (current === target) return false;
+		if (Array.isArray(chart.lines)) {
+			for (let i = 0; i < chart.lines.length; i++) {
+				const pts = chart.lines[i]?.linePoints;
+				if (!Array.isArray(pts)) continue;
+				for (let j = 0; j < pts.length; j++) {
+					const p = pts[j];
+					if (p && Number.isFinite(p.xPosition)) p.xPosition = -p.xPosition;
+				}
+			}
+		}
+		if (Array.isArray(chart.canvasMoves)) {
+			for (let i = 0; i < chart.canvasMoves.length; i++) {
+				const xk = chart.canvasMoves[i]?.xPositionKeyPoints;
+				if (!Array.isArray(xk)) continue;
+				for (let j = 0; j < xk.length; j++) {
+					const kp = xk[j];
+					if (kp && Number.isFinite(kp.value)) kp.value = -kp.value;
+				}
+			}
+		}
+		const camX = chart.cameraMove?.xPositionKeyPoints;
+		if (Array.isArray(camX)) {
+			for (let i = 0; i < camX.length; i++) {
+				const kp = camX[i];
+				if (kp && Number.isFinite(kp.value)) kp.value = -kp.value;
+			}
+		}
+		_chartMirrorState.set(chart, target);
+		return true;
+	}
+
 	function watchHoldJudgeProfile(chart, base) {
 		const [ordinary, challenge] = (watchJudgeWindows[base] || watchJudgeWindows.fallback).map(nativeF32);
-		const intervals = (chart.challengeTimes || []).map(c => [nativeF32(c.start), nativeF32(c.end)]);
+		const intervals = [];
+		const normalized = getNormalizedChallengeTimes(chart);
+		for (let i = 0; i < normalized.length; i++) {
+			const c = normalized[i];
+			if (!c.disabled) intervals.push([c.start, c.end]);
+		}
 		return { ordinary, challenge, intervals };
 	}
 
@@ -6210,14 +6340,14 @@
 				}
 				if (!this._hitLimiter) {
 					this._hitLimiter = createZeroLatencySoftClipper(this.audioContext);
-					if (this._hitLimiter) this._hitLimiter.connect(this.masterGainNode);
+					if (this._hitLimiter) this._hitLimiter.output.connect(this.masterGainNode);
 				}
 				this.hitGainNode = this.audioContext.createGain();
 				this.hitGainNode.gain.value = this.hitVolume * NATIVE_HITFX_GAIN_SCALE;
-				this.hitGainNode.connect(this._hitLimiter || this.masterGainNode);
+				this.hitGainNode.connect(this._hitLimiter ? this._hitLimiter.input : this.masterGainNode);
 			}
 
-			// 解码内嵌无损 WAV（或兜底 Base64）并裁去前导静音，实现 0ms 瞬时起振
+			// 1. 先立即解码内嵌无损 WAV（0ms 就绪不阻塞首拍）并裁去前导静音
 			const sfx = window.RIZPLAYER_SFX || {};
 			const names = ['hit', 'drag'];
 			for (let i = 0; i < names.length; i++) {
@@ -6235,6 +6365,24 @@
 				} catch (e) {
 					// 打击音保持静音
 				}
+			}
+
+			// 2. 后台升级为与导出同源的原生双声道立体声 WAV（resources/audio/{hit,drag}.wav），不阻塞首拍播放
+			if (this.assetsPath && this.audioContext && typeof fetch === 'function' && !this._stereoHitUpgradeStarted) {
+				this._stereoHitUpgradeStarted = true;
+				const ctx = this.audioContext;
+				const base = this.assetsPath;
+				names.forEach((sound, idx) => {
+					fetch(base + '/audio/' + sound + '.wav')
+						.then(res => (res.ok ? res.arrayBuffer() : null))
+						.then(ab => (ab && this.audioContext === ctx && ctx.state !== 'closed' ? ctx.decodeAudioData(ab) : null))
+						.then(decoded => {
+							if (decoded && this.audioContext === ctx && ctx.state !== 'closed') {
+								this.hitBuffers[idx] = trimAudioBufferLeadingSilence(ctx, decoded);
+							}
+						})
+						.catch(() => {});
+				});
 			}
 		}
 
@@ -6317,6 +6465,7 @@
 			if (!this.chart.canvasMoves) this.chart.canvasMoves = [];
 			if (!this.chart.lines) this.chart.lines = [];
 			if (!this.chart.bpmShifts) this.chart.bpmShifts = [];
+			applyChartMirror(this.chart, Boolean(this._chartMirrored));
 
 			// 创建 Canvas 实例（按真实 canvasMoves[k].index 索引，兼容稀疏/乱序 ID）并标记单调正流速画布
 			this._canvasList = [];
@@ -6325,10 +6474,22 @@
 				const idx = Number.isInteger(move?.index) && move.index >= 0 ? move.index : i;
 				const co = new CanvasObject(this, idx, move);
 				const sk = co.sK;
-				let mono = true;
-				if (Array.isArray(sk)) {
+				let mono = Boolean(co._speedTimeSorted);
+				if (mono && Array.isArray(sk)) {
 					for (let k = 0; k < sk.length; k++) {
-						if (!(Number(sk[k]?.value) >= 0)) { mono = false; break; }
+						const v = Number(sk[k]?.value);
+						const fp = Number(sk[k]?.fp);
+						if (!(v >= 0) || !Number.isFinite(fp)) { mono = false; break; }
+						if (k > 0) {
+							const prevFp = Number(sk[k - 1]?.fp);
+							const prevV = Number(sk[k - 1]?.value);
+							const dt = co.speedTimes[k] - co.speedTimes[k - 1];
+							const prevEndFp = prevFp + prevV * dt;
+							if (fp < prevFp - 1e-6 || fp < prevEndFp - 1e-4) {
+								mono = false;
+								break;
+							}
+						}
 					}
 				}
 				co._monotonicFloor = mono;
@@ -7023,13 +7184,17 @@
 				const bgIn = trans ? this._getThemeColorByIndex(bgState.transition.insideThemeIndex, 0) : null;
 				const bgBaseAlpha = bgBase?.a ?? 255;
 				const bgInAlpha = bgIn ? (bgIn.a ?? 255) : 255;
+				const steadyOut = !trans && bgState.steadyOutsideThemeIndex !== null
+					? this._getThemeColorByIndex(bgState.steadyOutsideThemeIndex, 0) : null;
 				if (bgBaseAlpha < 255 || (trans && bgInAlpha < 255)) {
-					// 半透明主题背景严格对齐官方 VisibleOutsideMask / VisibleInsideMask 互斥绘制。
-					glr.beginFrame(outW, outH, { r: 0, g: 0, b: 0, a: 255 });
+					// 对齐官方 level5/level6：Main Camera 清屏为纯白 (1,1,1,0)；
+					// Mask/Background (z=800) 为 m_MaskInteraction=0 (None) 全屏绘制，
+					// Mask (1)/Background (z=799.9) 为 m_MaskInteraction=1 (VisibleInsideMask) 叠在圆内（进入完成后全屏保持叠加）。
+					glr.beginFrame(outW, outH, { r: 255, g: 255, b: 255, a: 255 });
 					if (trans) {
 						glr.setMaskCircle(outW / 2, (trans.type === 'entering' ? outH : 0), trans.circleR * scaleR);
-						if (trans.circleR < trans.maxRadius - 0.01 && bgBaseAlpha > 0) {
-							glr.setMaskMode(trans.circleR <= 0.01 ? 0 : -1);
+						glr.setMaskMode(0);
+						if (bgBaseAlpha > 0) {
 							glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgBase, 1));
 						}
 						if (trans.circleR > 0.01 && bgInAlpha > 0) {
@@ -7037,8 +7202,14 @@
 							glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgIn, 1));
 						}
 						glr.setMaskMode(0);
-					} else if (bgBaseAlpha > 0) {
-						glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgBase, 1));
+					} else {
+						glr.setMaskMode(0);
+						if (steadyOut && (steadyOut.a ?? 255) > 0) {
+							glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(steadyOut, 1));
+						}
+						if (bgBaseAlpha > 0) {
+							glr.emitScreenRect(0, 0, outW, outH, glPackColorAlpha(bgBase, 1));
+						}
 					}
 				} else {
 					glr.beginFrame(outW, outH, bgBase);
@@ -7063,8 +7234,10 @@
 				ctx.setTransform(1, 0, 0, 1, 0, 0);
 				ctx.translate(cvs.width / 2, cvs.height / 2 + judgeOffset);
 
-				// 绘制背景 (全屏，不裁剪)
-				this.drawBackground(tick);
+				// 仅竖屏 2D 在当前画布绘底色；PC 2D 的透明离屏 gameCanvas 只绘前景谱面，由 _compositePC 统一铺底，避免半透明双重混合。
+				if (!(this.pcMode && mainCanvas)) {
+					this.drawBackground(tick);
+				}
 			}
 
 
@@ -7342,19 +7515,21 @@
 		}
 
 		rearMaskEventAt(tick) {
-			// 对齐官方 ChallengeTimeControl.Update + <ChangeTheme>d__13.MoveNext：
-			// 1. 同一边界先按谱面顺序压栈所有 start <= t 的挑战区间（允许 start === end）；
-			// 2. 栈顶变化时，若未过期则以当前活跃项 prev 为外侧进入新主题，若已过期则产生 1 帧进入→退出收缩脉冲；
-			// 3. 栈顶到期时弹出并连带清理所有 below.end <= popped.end 的被埋区间，露出新栈顶 next。
+			// 对齐官方 Steam PC LevelControl.Start + ChallengeTimeControl.Update + <ChangeTheme>d__14.MoveNext：
+			// 1. 预处理 start < 0 -> 0，end - start < 1e-4f -> Infinity（禁用，并在单调游标处停止后续推进）；
+			// 2. 同一边界先按谱面顺序压栈所有 start <= t 的挑战区间；
+			// 3. 栈顶变化时进入新主题（乱序压入即过期则产生退栈收缩），到期时弹出并连带清理 below.end <= popped.end。
 			if (!this._rearMaskTimeline || this._rearMaskTimeline.chart !== this.chart) {
-				const challenges = this.chart?.challengeTimes || [];
+				const challenges = getNormalizedChallengeTimes(this.chart);
 				const entries = [];
 				const boundarySet = new Set();
 				let effectiveStart = -Infinity;
 				for (let i = 0; i < challenges.length; i++) {
 					const c = challenges[i];
-					const start = Number(c?.start), end = Number(c?.end);
-					if (!Number.isFinite(start) || !Number.isFinite(end) || !(end >= start)) continue;
+					// 官方 ChallengeTimeControl.Update 单调游标遇 nowBeat < ct.start 即 break；
+					// 被 Steam PC LevelControl.Start 置为 float.MaxValue 的退化项会在此停止后续推进。
+					if (c.disabled) break;
+					const start = c.start, end = c.end;
 					// 官方 Update 用单调游标 nowIndex 按数组顺序压栈；遇乱序 start 时随前序项同时入栈。
 					const pushAt = Math.max(effectiveStart, start);
 					effectiveStart = pushAt;
@@ -7412,7 +7587,7 @@
 
 		saveRearFootprintClip(top, bottom) {
 			if (this._activeGl) {
-				const outH = (this.mainCanvas || this.canvas).height;
+				const outH = this._activeGl.canvas?.height || (this.mainCanvas || this.canvas).height;
 				const s = this.pcMode ? (outH / this.canvas.height) : 1;
 				this._activeGl.setClipY(top * s, bottom * s);
 				return;
@@ -7426,7 +7601,88 @@
 			ctx.setTransform(t.a, t.b, t.c, t.d, t.e, t.f);
 		}
 
+		_drawRearDepthNegativeZoom(tick, zoom, region, commands, materials) {
+			// 对齐官方 CameraControl.SetScale (VA 0x1803CD9E0)：cameraScale < 0 时 Game.localScale.z 为负，
+			// judgedLineDepthPlan 按相机空间深度反转为单调递减，且线与音符可能任意交错；
+			// 在此低频负缩放分支中，反向收集活跃线组并与已排序的 commands 按真实 cameraDepth 归并绘制。
+			const plan = this.judgedLineDepthPlan;
+			const words = this._activePlanWords;
+			const lines = this._negZoomLines ||= [];
+			lines.length = 0;
+			if (!words) {
+				for (let i = plan.length - 1; i >= 0; i--) {
+					const group = plan[i];
+					if (group.frame === group.line.judgedlineFrame) lines.push(group);
+				}
+			} else {
+				for (let wIdx = words.length - 1; wIdx >= 0; wIdx--) {
+					let w = words[wIdx];
+					if (w === 0) continue;
+					const base = wIdx << 5;
+					while (w !== 0) {
+						const hi = 31 - Math.clz32(w);
+						w &= ~(1 << hi);
+						const idx = base + hi;
+						if (idx < plan.length) {
+							const group = plan[idx];
+							if (group.frame === group.line.judgedlineFrame) lines.push(group);
+						}
+					}
+				}
+			}
+			const drawMerged = (maxDepth, st) => {
+				while (st.li < lines.length || st.ni < commands.length) {
+					const lk = st.li < lines.length ? rearLineKey(lines[st.li], zoom) : Infinity;
+					const nk = st.ni < commands.length ? commands[st.ni].cameraDepth : Infinity;
+					const lOk = lk <= maxDepth;
+					const nOk = nk < maxDepth;
+					if (!lOk && !nOk) break;
+					if (lOk && (!nOk || lk <= nk)) {
+						const g = lines[st.li++];
+						g.line.draw(tick, false, g.begin, g.end);
+					} else {
+						const cmd = commands[st.ni++];
+						cmd.note.drawNativeNotePart(cmd.part, materials);
+					}
+				}
+			};
+			const unit = getSceneUnit(this.canvas);
+			const bottom = this.canvas.height;
+			const y = Math.max(0, Math.min(bottom, Math.floor(getSceneOriginY(this.canvas) - JUDGE_WORLD_Y * unit - unit / 2)));
+			if (y > 0) {
+				this.saveRearFootprintClip(0, y);
+				drawMerged(Infinity, { li: 0, ni: 0 });
+				if (this._activeGl) this._activeGl.clearClipY();
+				else this.ctx.restore();
+			}
+			if (y >= bottom) return;
+			this.saveRearFootprintClip(y, bottom);
+			const event = this.rearMaskEventAt(tick);
+			const outside = region ? region.circleR < region.maxRadius - .01 : !event?.entering;
+			const inside = region ? region.circleR > .01 : !outside;
+			const split = outside && inside;
+			const st = { li: 0, ni: 0 };
+			if (split) {
+				drawMerged(REAR_OUT_DEPTH, st);
+				this._clipOutsideRiztimeMask(this.ctx, region, () =>
+					this.paintVerticalCovers(REAR_COVERS, this._getThemeColorByIndex(region.outsideThemeIndex, 0), true));
+				drawMerged(REAR_IN_DEPTH, st);
+				this._clipToRiztimeMask(this.ctx, region, () =>
+					this.paintVerticalCovers(REAR_COVERS, this._getThemeColorByIndex(region.insideThemeIndex, 0), true));
+			} else {
+				drawMerged(outside || !inside ? REAR_OUT_DEPTH : REAR_IN_DEPTH, st);
+				this.drawLineBottomCover(tick, true);
+			}
+			drawMerged(Infinity, st);
+			if (this._activeGl) this._activeGl.clearClipY();
+			else this.ctx.restore();
+		}
+
 		drawRearDepthLayer(tick, zoom, region, lineFrame, commands, materials) {
+			if (zoom < 0) {
+				this._drawRearDepthNegativeZoom(tick, zoom, region, commands, materials);
+				return;
+			}
 			const plan = this.judgedLineDepthPlan, endLine = plan.length, endNote = commands.length;
 			const lastGroup = plan[lineFrame.lastRearDepthOrder];
 			const lastLineKey = lastGroup ? rearLineKey(lastGroup, zoom) : -Infinity;
@@ -7725,7 +7981,8 @@
 			drawRole(songText, padding, bottomY, titlePt, titleBoxW, 'left', effectColorStr);
 
 			if (maxRightW > 0) {
-				drawRole(`©${new Date().getFullYear()} Pigeon Games`, cvs.width - padding, bottomY, 24, Math.min(maxRightW, 333.10168 * s), 'right', 'rgba(0,0,0,.2980392)');
+				const copyright = this._watchMetadata?.copyright || watchText(this.container?.dataset?.watchCopyright) || '©2026 Pigeon Games';
+				drawRole(copyright, cvs.width - padding, bottomY, 24, Math.min(maxRightW, 333.10168 * s), 'right', 'rgba(0,0,0,.2980392)');
 			}
 
 			ctx.restore();
@@ -7768,15 +8025,16 @@
 		}
 
 		_findTopChallengeIndexAt(tick, excludeIndex = -1, enteringIndex = -1) {
-			const challengeTimes = this.chart?.challengeTimes || [];
+			const challengeTimes = getNormalizedChallengeTimes(this.chart);
 			let bestIndex = -1;
 			let bestStart = -Infinity;
 
 			for (let i = 0; i < challengeTimes.length; i++) {
-				if (i === excludeIndex) continue;
 				const challenge = challengeTimes[i];
-				const start = Number(challenge.start);
-				const end = Number(challenge.end);
+				if (challenge.disabled) break;
+				if (i === excludeIndex) continue;
+				const start = challenge.start;
+				const end = challenge.end;
 				if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
 				// Rizline 的 ChallengeTime 使用左闭右开区间 [start, end)。
 				// 到共同结束的 tick 时，先移除所有已结束的层；
@@ -7785,7 +8043,7 @@
 
 				// 同一 tick 开始的挑战按谱面顺序入栈。
 				if (enteringIndex >= 0) {
-					const enteringStart = Number(challengeTimes[enteringIndex]?.start);
+					const enteringStart = challengeTimes[enteringIndex]?.start;
 					if (start === enteringStart && i > enteringIndex) continue;
 				}
 
@@ -7859,7 +8117,9 @@
 				}
 			}
 
-			const state = { activeChallengeIndex, activeThemeIndex, transition };
+			const steadyOutsideThemeIndex = (!transition && event?.entering)
+				? this._getChallengeThemeIndex(event.prev) : null;
+			const state = { activeChallengeIndex, activeThemeIndex, transition, steadyOutsideThemeIndex };
 			this._riztimeThemeStateCache = { chart: this.chart, tick, state };
 			return state;
 		}
@@ -7886,15 +8146,18 @@
 			return 'rgb(' + r + ',' + g + ',' + b + ')';
 		}
 
-		// APK 2.8.0 ChallengeTimeControl.<ChangeTheme>d__14 & NormalModeInLevelController.SetUiColor:
-		// UI 文本/进度条在进入 Riztime 第 0 帧即切换为 insideTheme[2]，退出过渡结束才切回 outsideTheme[2]，不随 HitFX 做每帧渐变。
+		// APK 2.8.0 ChallengeTimeControl.<ChangeTheme>d__14 & NormalModeInLevelController.SetUiColor (VA 0x1803AD6B0):
+		// UI 文本/进度条在进入 Riztime 第 0 帧即切换为 insideTheme[2]，退出过渡结束才切回 outsideTheme[2]，并完整保留 RGBA 透明度。
 		getDynamicUiThemeColor(tick = this.currentTick) {
 			const safeTick = Number.isFinite(tick) ? tick : 0;
 			const c = this.chart?.themes?.length ? this.getUiThemeColor(safeTick) : SONG_PROGRESS_THEME_FALLBACK;
 			const r = Number.isFinite(c?.r) ? Math.round(c.r) : SONG_PROGRESS_THEME_FALLBACK.r;
 			const g = Number.isFinite(c?.g) ? Math.round(c.g) : SONG_PROGRESS_THEME_FALLBACK.g;
 			const b = Number.isFinite(c?.b) ? Math.round(c.b) : SONG_PROGRESS_THEME_FALLBACK.b;
-			return 'rgb(' + r + ',' + g + ',' + b + ')';
+			const a = Number.isFinite(c?.a) ? Math.max(0, Math.min(255, Math.round(c.a))) : 255;
+			return a < 255
+				? 'rgba(' + r + ',' + g + ',' + b + ',' + (a / 255) + ')'
+				: 'rgb(' + r + ',' + g + ',' + b + ')';
 		}
 
 		// APK 2.8.0 ChallengeTimeControl.<ChangeTheme>d__13 & NormalModeInLevelController.SetUiColor:
@@ -8061,13 +8324,30 @@
 		_drawRiztimeBackground(tick, draw, options) {
 			const state = this._getRiztimeThemeState(tick);
 			if (!state.transition) {
-				draw(this._getThemeColorByIndex(state.activeThemeIndex, 0));
+				const active = this._getThemeColorByIndex(state.activeThemeIndex, 0);
+				if ((active?.a ?? 255) < 255) {
+					draw({ r: 255, g: 255, b: 255, a: 255 });
+					if (state.steadyOutsideThemeIndex !== null) {
+						const steadyOut = this._getThemeColorByIndex(state.steadyOutsideThemeIndex, 0);
+						if ((steadyOut?.a ?? 255) > 0) draw(steadyOut);
+					}
+					if ((active?.a ?? 255) > 0) draw(active);
+				} else {
+					draw(active);
+				}
 				return;
 			}
 			const outside = this._getThemeColorByIndex(state.transition.outsideThemeIndex, 0);
 			const inside = this._getThemeColorByIndex(state.transition.insideThemeIndex, 0);
-			if (outside.a !== 255 || inside.a !== 255) {
-				this._drawWithRiztimeColors(tick, 0, draw, options);
+			const translucent = (outside?.a ?? 255) < 255 || (inside?.a ?? 255) < 255;
+			if (translucent) {
+				// 对齐官方 level5/level6：纯白清屏 -> Mask/Background (mask=0) 全屏 -> Mask (1)/Background (mask=1) 圆内叠加。
+				draw({ r: 255, g: 255, b: 255, a: 255 });
+				if ((outside?.a ?? 255) > 0) draw(outside);
+				if ((inside?.a ?? 255) > 0) {
+					const transition = this.getTransitionInfo(tick, options);
+					if (transition) this._clipToRiztimeMask(this.ctx, transition, () => draw(inside));
+				}
 				return;
 			}
 
@@ -8284,7 +8564,7 @@
 			const height = cvs.height;
 			if (width > 0 && height > 0) {
 				const title = this.songName || 'Untitled', artist = this.exportArtistName || '';
-				const copyright = `©${new Date().getFullYear()} Pigeon Games`;
+				const copyright = this._watchMetadata?.copyright || watchText(this.container?.dataset?.watchCopyright) || '©2026 Pigeon Games';
 				const fonts = this._exportSongInfoFonts || WATCH_HUD_FONTS;
 				let slot = portraitHudPainters.get(ctx);
 				if (!slot || slot.width !== width || slot.height !== height || slot.title !== title ||
@@ -8390,20 +8670,22 @@
 
 		exportCanDrawPerfectSpray(timeline) {
 			const chart = this.chart;
-			if (!timeline || !chart?.challengeTimes?.length || !this.noteInstances?.length) return false;
+			const challenges = getNormalizedChallengeTimes(chart);
+			if (!timeline || !challenges.length || !this.noteInstances?.length) return false;
 			const { start, fps, bodyFrames, tailFrames, nativeOutro } = timeline;
 			const lastJudgeFrame = nativeOutro ? bodyFrames : bodyFrames - 1;
 			const lastPaintFrame = bodyFrames + (nativeOutro ? tailFrames : 0) - 1;
 			if (lastJudgeFrame < 0 || lastPaintFrame < 0) return false;
 			const lastPossibleHit = start + Math.min(lastJudgeFrame / fps, lastPaintFrame / fps - 1 / PERFECT_SPRAY_RATE);
+			const chartDelay = getChartDelaySeconds(chart);
 			const inRange = tick => {
 				if (!Number.isFinite(tick)) return false;
-				const time = tickToSeconds(tick, chart.bpmShifts, chart.bPM || 120);
+				const time = tickToSeconds(tick, chart.bpmShifts, chart.bPM || 120) + chartDelay;
 				return time >= start && time <= lastPossibleHit + 1e-9;
 			};
 			return this.noteInstances.some(note => (inRange(note.info.time) ||
 				(note.info.type === 2 && inRange(note.otherInfo?.[0]))) &&
-				chart.challengeTimes.some(c => c.start < note.info.time && note.info.time <= c.end));
+				challenges.some(c => !c.disabled && c.start < note.info.time && note.info.time <= c.end));
 		}
 
 		async prepareExportHitFx(signal, quality = this.hitFxQuality, timeline = null) {
@@ -8689,7 +8971,28 @@
 			}
 		}
 
+		setChartMirrored(wantMirror) {
+			const target = Boolean(wantMirror);
+			this._chartMirrored = target;
+			if (!this.chart) return false;
+			const changed = applyChartMirror(this.chart, target);
+			if (changed) {
+				this.guideArcGeometry = null;
+				this._glGuideArcGeometry = null;
+				this._glJoinedBaseCache = null;
+				this._glJoinedScaledCache = null;
+				this._nativeJoinedGeomCache = null;
+				if (Array.isArray(this.hitEffects)) {
+					for (let i = 0; i < this.hitEffects.length; i++) {
+						if (Number.isFinite(this.hitEffects[i]?.x)) this.hitEffects[i].x = -this.hitEffects[i].x;
+					}
+				}
+			}
+			return changed;
+		}
+
 		releaseChartMemory() {
+			if (this.chart) applyChartMirror(this.chart, false);
 			this.chart = null;
 			this._aliveLines = null;
 			this._aliveNotes = null;
@@ -8743,6 +9046,7 @@
 				this._hitLimiter = null;
 				this._watchMusicGain = null;
 				this.hitBuffers = {};
+				this._stereoHitUpgradeStarted = false;
 			}
 		}
 
@@ -9217,12 +9521,16 @@
 			}
 			const mirror = this.watchOption('mirror');
 			const canvas = this.mainCanvas || this.canvas;
-			if (this._watchMirror !== mirror) canvas.classList.toggle('riz-watch-mirrored', mirror);
+			canvas.classList.remove('riz-watch-mirrored');
 			if (this._fillLayout && this.isOwnedFullscreen() && (mirror || this._watchMirror)) {
-				// 内联全屏样式优先于 CSS，因此在这里同步舞台的镜像状态。
-				this.setFullscreenStyles(canvas, { scale: mirror ? '-1 1' : 'none' });
+				this.setFullscreenStyles(canvas, { scale: 'none' });
 			}
 			this._watchMirror = mirror;
+			const mirrorChanged = !this.exportMode && this.setChartMirrored(mirror);
+			if (mirrorChanged && this.chart && (!this.isPlaying || this.isPaused)) {
+				const t = this.getCurrentTime();
+				this.render(Number.isFinite(t) ? t : 0, undefined, false, true);
+			}
 			const active = this._watchPhase;
 			if (active && !this.watchOption(active.type)) {
 				this.finishWatchPhase(active);
@@ -10839,16 +11147,21 @@
 		}
 
 		getSongProgressRailColors(tick) {
-			// APK 2.8.0 NormalModeInLevelController.SetUiColor: 顶部进度条按进入即切、退出收口再切的 UI 主题色更新
+			// APK 2.8.0 NormalModeInLevelController.SetUiColor (VA 0x1803AD6B0): 顶部进度条按进入即切、退出收口再切的 UI 主题色更新（含 alpha）。
 			const color = this.chart?.themes?.length ? this.getUiThemeColor(tick) : SONG_PROGRESS_THEME_FALLBACK;
 			const r = Number.isFinite(color?.r) ? Math.round(color.r) : SONG_PROGRESS_THEME_FALLBACK.r;
 			const g = Number.isFinite(color?.g) ? Math.round(color.g) : SONG_PROGRESS_THEME_FALLBACK.g;
 			const b = Number.isFinite(color?.b) ? Math.round(color.b) : SONG_PROGRESS_THEME_FALLBACK.b;
-			const key = ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+			const a = Number.isFinite(color?.a) ? Math.max(0, Math.min(255, Math.round(color.a))) : 255;
+			const key = ((((a & 255) << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)) >>> 0);
 			if (this._songProgressRailColors?.key === key) return this._songProgressRailColors;
-			const pale = [r, g, b].map(value => Math.round((value * 46 + 255 * 209) / 255));
+			const a01 = a / 255;
+			const tintW = 46 * a01;
+			const pale = [r, g, b].map(value => Math.round((value * tintW + 255 * (255 - tintW)) / 255));
 			return this._songProgressRailColors = {
-				key, fill: 'rgb(' + r + ',' + g + ',' + b + ')', track: 'rgb(' + pale.join(',') + ')'
+				key,
+				fill: a < 255 ? 'rgba(' + r + ',' + g + ',' + b + ',' + a01 + ')' : 'rgb(' + r + ',' + g + ',' + b + ')',
+				track: 'rgb(' + pale.join(',') + ')'
 			};
 		}
 
@@ -11494,7 +11807,7 @@
 			this.setFullscreenStyles(this.canvas, {
 				...independentBox, width: w + 'px', height: h + 'px',
 				top: y + 'px', left: x + 'px', right: 'auto', bottom: 'auto',
-				scale: this.watchOption('mirror') ? '-1 1' : 'none',
+				scale: 'none',
 				...(customAspect ? {
 					'padding-top': '0', 'padding-right': '0', 'padding-bottom': '0', 'padding-left': '0',
 					'border-top-width': '0', 'border-right-width': '0', 'border-bottom-width': '0', 'border-left-width': '0'
@@ -11886,13 +12199,18 @@
 			this.xM = this.moveData.xPositionKeyPoints || [];
 			this.sK = this.moveData.speedKeyPoints || [];
 			this.speedTimes = new Float64Array(this.sK.length);
+			let speedSorted = true;
 			for (let i = 0; i < this.sK.length; i++) {
 				this.speedTimes[i] = tickToSeconds(
 					this.sK[i].time,
 					this.player.chart.bpmShifts,
 					this.player.chart.bPM
 				);
+				if (i > 0 && (nativeF32(this.sK[i].time) < nativeF32(this.sK[i - 1].time) || this.speedTimes[i] < this.speedTimes[i - 1])) {
+					speedSorted = false;
+				}
 			}
+			this._speedTimeSorted = speedSorted;
 
 			// 重新计算速度关键帧的 floor 位置
 			this.recalculateFloorPositions();
@@ -11928,6 +12246,18 @@
 		speedToFP(timeSeconds) {
 			const len = this.speedTimes.length;
 			if (len === 0) return 0;
+			if (!this._speedTimeSorted) {
+				// 对齐官方 CanvasControl.GetInformations (VA 0x1803CE1D0)：乱序速度关键帧倒序扫描首个 time < t。
+				let targetIndex = 0;
+				for (let i = len - 1; i >= 0; i--) {
+					if (this.speedTimes[i] < timeSeconds) {
+						targetIndex = i;
+						break;
+					}
+				}
+				const current = this.sK[targetIndex];
+				return current.fp + (timeSeconds - this.speedTimes[targetIndex]) * current.value;
+			}
 			const hint = this._speedCursor | 0;
 			if (hint >= 0 && hint < len && (hint === 0 || this.speedTimes[hint] < timeSeconds)) {
 				if (hint + 1 >= len || this.speedTimes[hint + 1] >= timeSeconds) {
@@ -11958,13 +12288,21 @@
 		nativeJudgedLineFloorAt(tick) {
 			if (!this.sK.length) return 0;
 			const f = nativeF32, t = f(tick);
-			let lo = 0, hi = this.sK.length;
-			while (lo < hi) {
-				const i = (lo + hi) >>> 1;
-				if (f(this.sK[i].time) < t) lo = i + 1;
-				else hi = i;
+			let targetIdx = 0;
+			if (!this._speedTimeSorted) {
+				for (let i = this.sK.length - 1; i >= 0; i--) {
+					if (f(this.sK[i].time) < t) { targetIdx = i; break; }
+				}
+			} else {
+				let lo = 0, hi = this.sK.length;
+				while (lo < hi) {
+					const i = (lo + hi) >>> 1;
+					if (f(this.sK[i].time) < t) lo = i + 1;
+					else hi = i;
+				}
+				targetIdx = Math.max(0, lo - 1);
 			}
-			const key = this.sK[Math.max(0, lo - 1)], start = f(key.time);
+			const key = this.sK[targetIdx], start = f(key.time);
 			const { bpmShifts, bPM } = this.player.chart;
 			const bpm = f(bPM);
 			let elapsed;
@@ -11989,13 +12327,21 @@
 			// SetNotes 的门限用原版单精度 floor；同一时刻仍取前一个速度点。
 			const f = nativeF32;
 			const t = f(tick);
-			let lo = 0, hi = this.sK.length;
-			while (lo < hi) {
-				const i = (lo + hi) >>> 1;
-				if (f(this.sK[i].time) < t) lo = i + 1;
-				else hi = i;
+			let targetIdx = 0;
+			if (!this._speedTimeSorted) {
+				for (let i = this.sK.length - 1; i >= 0; i--) {
+					if (f(this.sK[i].time) < t) { targetIdx = i; break; }
+				}
+			} else {
+				let lo = 0, hi = this.sK.length;
+				while (lo < hi) {
+					const i = (lo + hi) >>> 1;
+					if (f(this.sK[i].time) < t) lo = i + 1;
+					else hi = i;
+				}
+				targetIdx = Math.max(0, lo - 1);
 			}
-			const key = this.sK[Math.max(0, lo - 1)], keyTick = f(key.time);
+			const key = this.sK[targetIdx], keyTick = f(key.time);
 			const { bpmShifts, bPM } = this.player.chart;
 			const elapsed = bpmShifts.length <= 1
 				? (t - keyTick) * (60 / (f(bPM) * (bpmShifts.length ? f(bpmShifts[0].value) : 1)))
@@ -14026,11 +14372,17 @@
 						}
 					} else {
 						pl._drawWithRiztimeColors(tick, 1, color => {
-							const bodyRgba = glPackColorAlpha(color, alpha);
 							if (stripEntry) {
+								const bodyRgba = glPackColorAlpha(color, alpha);
 								glr.emitQuadCentered(stripEntry.tex, x - halfW, yTail, x + halfW, yHead, 0, 0, 1, 1, bodyRgba);
 							} else {
-								glr.emitQuadCentered(glr.texWhite, x - halfW, yTail, x + halfW, yHead, 0.5, 0.5, 0.5, 0.5, bodyRgba);
+								// 无贴图回退对齐 2D 渐变：0% -> 1.0，70% -> 0.8，100% -> 0.0。
+								const yMid70 = yHead + (yTail - yHead) * 0.7;
+								const cHead = glPackColorAlpha(color, alpha);
+								const cMid = glPackColorAlpha(color, alpha * 0.8);
+								const cTail = glPackColorAlpha(color, 0);
+								glr.emitQuadCenteredVGrad(glr.texWhite, x - halfW, yHead, x + halfW, yMid70, cHead, cMid);
+								glr.emitQuadCenteredVGrad(glr.texWhite, x - halfW, yMid70, x + halfW, yTail, cMid, cTail);
 							}
 						});
 					}
@@ -14253,10 +14605,16 @@
 			}
 			if (part === 'background') return;
 			if (this.player.texReady('Circle')) {
-				const tex = this.player.textures.Circle;
-				const tintSize = Math.min(tex.naturalWidth || 512, Math.max(64, Math.ceil(coreWidth * 1.5)));
-				const tinted = tintImgCached(tex, noteColor, tintSize, tintSize);
-				ctx.drawImage(tinted, x - rCore, y - rCore, coreWidth, coreWidth);
+				const colorAlpha = (noteColor?.a ?? 255) / 255;
+				if (colorAlpha > 0) {
+					const tex = this.player.textures.Circle;
+					const tintSize = Math.min(tex.naturalWidth || 512, Math.max(64, Math.ceil(coreWidth * 1.5)));
+					const tinted = tintImgCached(tex, noteColor, tintSize, tintSize);
+					const prevAlpha = ctx.globalAlpha;
+					ctx.globalAlpha = prevAlpha * colorAlpha;
+					ctx.drawImage(tinted, x - rCore, y - rCore, coreWidth, coreWidth);
+					ctx.globalAlpha = prevAlpha;
+				}
 			} else {
 				disk(rCore, getRGBAString(noteColor));
 			}
@@ -14606,10 +14964,10 @@
 
 			if (!this.isBad) this.baseParticles = createBaseHitParticles(judgementTick, emissionKey);
 
-			// NoteJudgeControl 将 (start, end] 内的音符归入 Perfect 池。
+			// NoteJudgeControl 将 (start, end] 内的音符归入 Perfect 池（使用 Steam PC 预处理后的 challengeTimes）。
 			// 自动播放预览假定挑战保持完成状态。
-			const perfect = !this.isBad && player.chart.challengeTimes?.some(challenge =>
-				challenge.start < judgementTick && judgementTick <= challenge.end
+			const perfect = !this.isBad && getNormalizedChallengeTimes(player.chart).some(challenge =>
+				!challenge.disabled && challenge.start < judgementTick && judgementTick <= challenge.end
 			);
 			if (perfect) {
 				if (!player.exportMode && player.assetsPath) player.preparePerfectCirclePreview();
